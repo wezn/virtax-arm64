@@ -422,6 +422,7 @@ pub async fn run(
     }
 
     if dry_run {
+        preflight_refusal(ingress_beside_worker(&spec, &hosts_by_target(&spec)))?;
         print_dry_run(&spec, &state, &rendered);
         println!(
             "virtax-install: a dry run reaches no host: the hosts were not looked at, nor whether each service runs its file's program, and the cluster's rules were not asked, so whether the release can follow them is not known"
@@ -785,6 +786,7 @@ async fn preflight(
     let listening = listens(spec)?;
     failed.extend(listens_by_host(&hosts, &listening));
     failed.extend(reached_by_host(&hosts, &addresses(spec), &listening));
+    failed.extend(ingress_beside_worker(spec, &hosts));
     if !strict.is_empty() {
         let known = known_of(base_url, &installed, &manifest.version).await;
         failed.extend(strict_refusals(
@@ -1465,6 +1467,65 @@ pub(crate) fn listens_by_host(
 /// `at`) while they listen at two, both named with the address: the others reach each node at the cluster's ports for
 /// the nodes and the replicas of the address it is at, so they would reach one of the two for both. Two that also
 /// listen at one address are [`listens_by_host`]'s to refuse, once; a single node is never refused.
+/// Each ingress node and worker the hosts say are on one host, outside a single node, both named with the host: only a
+/// single node sets its ingress node apart from its worker, and on a host of a cluster of several the two would set up
+/// one network over each other, so the second would not start. A single node (every node on one host) is never
+/// refused, and an ingress node beside a control node alone is taken.
+pub(crate) fn ingress_beside_worker(
+    spec: &ClusterSpec,
+    hosts: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let names: Vec<&str> = spec
+        .control
+        .iter()
+        .map(|node| node.name.as_str())
+        .chain(spec.worker.iter().map(|node| node.name.as_str()))
+        .chain(spec.ingress.iter().map(|node| node.name.as_str()))
+        .collect();
+    let said: Vec<&str> = names
+        .iter()
+        .filter_map(|name| hosts.get(*name).map(String::as_str))
+        .collect();
+    if said.len() == names.len() && crate::one_host::all_on_one(&said) {
+        return Vec::new();
+    }
+    let mut refusals = Vec::new();
+    for ingress in &spec.ingress {
+        for worker in &spec.worker {
+            let (Some(host), Some(other)) = (hosts.get(&ingress.name), hosts.get(&worker.name))
+            else {
+                continue;
+            };
+            if host == other && host.starts_with("machine ") {
+                refusals.push(format!(
+                    "ingress node '{}' and worker '{}' are on one host, the host at {}: an ingress node shares a host with a worker only on a single node, where it is set apart; on a host of a cluster of several the two set up one network over each other and the second does not start. Put the ingress node on a host of its own, or beside the control node",
+                    ingress.name, worker.name, ingress.ssh
+                ));
+            }
+        }
+    }
+    refusals
+}
+
+/// Each node's host as a dry run knows it, by the target it is reached at: nodes reached at one target are on one
+/// host.
+pub(crate) fn hosts_by_target(spec: &ClusterSpec) -> BTreeMap<String, String> {
+    spec.control
+        .iter()
+        .map(|node| (node.name.clone(), format!("machine at {}", node.ssh)))
+        .chain(
+            spec.worker
+                .iter()
+                .map(|node| (node.name.clone(), format!("machine at {}", node.ssh))),
+        )
+        .chain(
+            spec.ingress
+                .iter()
+                .map(|node| (node.name.clone(), format!("machine at {}", node.ssh))),
+        )
+        .collect()
+}
+
 pub(crate) fn reached_by_host(
     hosts: &BTreeMap<String, String>,
     addresses: &[(String, String)],

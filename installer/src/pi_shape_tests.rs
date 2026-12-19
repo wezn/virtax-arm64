@@ -14,8 +14,9 @@ use crate::spec::ClusterSpec;
 use crate::state::ClusterState;
 use crate::stubs::executable;
 use crate::up::{
-    ReleaseManifest, addresses, addresses_by_host, control_probe_script, host_check, listens,
-    listens_by_host, reached_by_host, worker_probe_script,
+    ReleaseManifest, addresses, addresses_by_host, control_probe_script, host_check,
+    hosts_by_target, ingress_beside_worker, listens, listens_by_host, reached_by_host,
+    worker_probe_script,
 };
 
 const VERSION: &str = "0.1.15";
@@ -360,4 +361,64 @@ fn a_single_node_is_not_refused_for_its_one_address_to_be_reached_at() {
         .map(|(name, at)| ((*name).to_owned(), at.parse().expect("an address")))
         .collect();
     assert!(reached_by_host(&hosts, &reached, &listening).is_empty());
+}
+
+/// The Pi's shape with an ingress node on host `machine`'s, reached at `ssh`.
+fn with_ingress(ssh: &str) -> ClusterSpec {
+    let file = format!(
+        "{}\n[[ingress]]\nname = \"ingress-0\"\nssh = \"{ssh}\"\nat = \"10.0.0.4\"\naddresses = [\"203.0.113.10\"]\n",
+        pi_shape()
+    );
+    ClusterSpec::parse(&file).expect("the file is taken as a file")
+}
+
+/// An ingress node beside a worker on one host of a cluster of several is refused, naming both and the host; beside
+/// the control node alone it is taken.
+#[test]
+fn an_ingress_node_beside_a_worker_outside_a_single_node_is_refused_and_beside_the_control_node_taken()
+ {
+    let spec = with_ingress("ubuntu@10.0.0.1");
+    let mut hosts = hosts_of(&["ctl-0", "worker-0", "worker-1"]);
+    hosts.insert("ingress-0".to_owned(), "machine 1111 boot-a".to_owned());
+    assert_eq!(
+        ingress_beside_worker(&spec, &hosts),
+        [
+            "ingress node 'ingress-0' and worker 'worker-0' are on one host, the host at ubuntu@10.0.0.1: an ingress node shares a host with a worker only on a single node, where it is set apart; on a host of a cluster of several the two set up one network over each other and the second does not start. Put the ingress node on a host of its own, or beside the control node"
+        ]
+    );
+    let mut beside_control = hosts_of(&["ctl-0", "worker-1"]);
+    beside_control.insert("worker-0".to_owned(), "machine 3333 boot-c".to_owned());
+    beside_control.insert("ingress-0".to_owned(), "machine 1111 boot-a".to_owned());
+    assert!(
+        ingress_beside_worker(&spec, &beside_control).is_empty(),
+        "beside the control node alone"
+    );
+}
+
+/// A single node, every node on one host, is never refused: it sets its ingress node apart.
+#[test]
+fn a_single_node_is_not_refused_for_its_ingress_node_beside_its_worker() {
+    let file = "[[control]]\nname = \"ctl-0\"\nssh = \"u@h\"\nat = \"192.0.2.10\"\n[[worker]]\nname = \"worker-0\"\nssh = \"u@h\"\nat = \"192.0.2.10\"\n[worker.storage.pools.local]\nfile = \"/var/lib/virtax/pool.img\"\nsize = \"32GiB\"\n[[ingress]]\nname = \"ingress-0\"\nssh = \"u@h\"\nat = \"192.0.2.10\"\naddresses = [\"192.0.2.10\"]\n";
+    let spec = ClusterSpec::parse(file).expect("a single node's file");
+    let one: BTreeMap<String, String> = ["ctl-0", "worker-0", "ingress-0"]
+        .iter()
+        .map(|name| ((*name).to_owned(), "machine 5555 boot-e".to_owned()))
+        .collect();
+    assert!(ingress_beside_worker(&spec, &one).is_empty());
+    assert!(
+        ingress_beside_worker(&spec, &hosts_by_target(&spec)).is_empty(),
+        "nor in the dry run"
+    );
+}
+
+/// The dry run knows the hosts by the target each node is reached at: an ingress node and a worker reached at one
+/// target, beside others elsewhere, are refused there too.
+#[test]
+fn the_dry_run_refuses_an_ingress_node_reached_at_a_worker_s_target() {
+    let beside = with_ingress("ubuntu@10.0.0.1");
+    let said = ingress_beside_worker(&beside, &hosts_by_target(&beside));
+    assert_eq!(said.len(), 1);
+    assert!(said[0].starts_with("ingress node 'ingress-0' and worker 'worker-0' are on one host, the host at ubuntu@10.0.0.1:"), "{}", said[0]);
+    let apart = with_ingress("ubuntu@10.0.0.4");
+    assert!(ingress_beside_worker(&apart, &hosts_by_target(&apart)).is_empty());
 }
