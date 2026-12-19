@@ -5771,28 +5771,10 @@ dependencies = [
  "virtax-vmm",
  "virtio-bindings",
  "virtio-queue",
- "vm-fdt",
  "vm-memory",
  "vm-superio",
  "vmm-sys-util",
  "zerocopy",
-]
-
-[[package]]
-name = "virtax-vmm-arm64"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "kvm-bindings",
- "kvm-ioctls",
- "prost",
- "protox",
- "tokio",
- "tonic-prost-build",
- "tracing",
- "vm-memory",
- "vm-superio",
- "vmm-sys-util",
 ]
 
 [[package]]
@@ -5872,12 +5854,6 @@ dependencies = [
  "vm-memory",
  "vmm-sys-util",
 ]
-
-[[package]]
-name = "vm-fdt"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e21282841a059bb62627ce8441c491f09603622cd5a21c43bfedc85a2952f23"
 
 [[package]]
 name = "vm-memory"

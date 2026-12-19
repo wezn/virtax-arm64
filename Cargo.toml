@@ -36,7 +36,6 @@ members = [
     "worker/storage/pool/try",
     "worker/try/stand-in",
     "worker/vmm",
-    "worker/vmm/arm64",
     "worker/vmm/try/channel-guest",
 ]
 exclude = ["ingress/ebpf", "worker/ebpf"]

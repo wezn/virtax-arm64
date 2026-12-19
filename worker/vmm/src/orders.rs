@@ -48,6 +48,7 @@ enum Holding {
 }
 
 struct Shared {
+    ram_file: Option<PathBuf>,
     storage: Storage,
     assets: PathBuf,
     holding: Mutex<Holding>,
@@ -526,6 +527,16 @@ impl Orders {
         stopping: CancellationToken,
         telemetry: Option<virtax_program::telemetry::VmmSink>,
     ) -> Self {
+        Self::configured(storage, assets, stopping, telemetry, None)
+    }
+
+    pub fn configured(
+        storage: Storage,
+        assets: PathBuf,
+        stopping: CancellationToken,
+        telemetry: Option<virtax_program::telemetry::VmmSink>,
+        ram_file: Option<PathBuf>,
+    ) -> Self {
         let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
         let (console, _) = broadcast::channel(CONSOLE_BACKLOG);
         let forwarding = console.clone();
@@ -541,6 +552,7 @@ impl Orders {
         let (changes, _) = watch::channel(answer(&holding));
         Self {
             shared: Arc::new(Shared {
+                ram_file,
                 storage,
                 assets,
                 holding: Mutex::new(holding),
@@ -624,6 +636,36 @@ impl Orders {
 }
 
 impl Shared {
+    fn backing(&self, held: &Held) -> anyhow::Result<Backing> {
+        if let Some(path) = &self.ram_file {
+            anyhow::ensure!(
+                held.fittings.memory.is_none(),
+                "cannot combine a local RAM file with module memory"
+            );
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .with_context(|| format!("opening local RAM file {}", path.display()))?;
+            anyhow::ensure!(file.metadata()?.is_file(), "RAM backing must be a regular file");
+            file.try_lock().context("local RAM file is already in use")?;
+            Ok(Backing::File(Arc::new(file)))
+        } else if let Some(name) = &held.fittings.memory
+            && let Some(files) = virtax_storage::memory::files::Files::selected()?
+        {
+            let file = files
+                .take(name.as_str(), false)
+                .context("cannot take the machine's RAM file")?;
+            Ok(Backing::WorkerFile(Arc::new(file)))
+        } else {
+            Ok(held
+                .fittings
+                .memory
+                .clone()
+                .map_or(Backing::Plain, Backing::Module))
+        }
+    }
+
     /// The machine of run `run` let go late of the device `name` whose unplug
     /// was answered NotGivenUp: that unplug is done now, and the change told.
     fn let_go_late(&self, run: u64, kind: crate::proto::saved::Kind, name: &str) {
@@ -668,11 +710,7 @@ impl Shared {
             .context("cannot make the machine's assets")?
             .map(|shown| shown.mapping());
         let shown_us = began.elapsed().as_micros();
-        let memory = held
-            .fittings
-            .memory
-            .clone()
-            .map_or(Backing::Plain, Backing::Module);
+        let memory = self.backing(held)?;
         let setup = Setup {
             machine: &held.machine,
             fittings: &held.fittings,
@@ -717,11 +755,7 @@ impl Shared {
             .shown(&self.assets)
             .context("cannot make the machine's assets")?
             .map(|shown| shown.mapping());
-        let memory = held
-            .fittings
-            .memory
-            .clone()
-            .map_or(Backing::Plain, Backing::Module);
+        let memory = self.backing(held)?;
         let setup = Setup {
             machine: &held.machine,
             fittings: &held.fittings,

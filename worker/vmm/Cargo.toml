@@ -59,7 +59,3 @@ virtio-queue = { workspace = true, features = ["test-utils"] }
 
 [lints]
 workspace = true
-
-[target.'cfg(target_arch = "aarch64")'.dependencies]
-vm-fdt = "0.3"
-
