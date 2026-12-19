@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use vhost::vhost_user::message::VhostUserConfigFlags;
+use vhost::vhost_user::message::{VhostUserConfigFlags, VhostUserInflight};
 use vhost::vhost_user::{
     Error as Broken, Frontend, FrontendReqHandler, HandlerResult, VhostUserFrontend,
     VhostUserFrontendReqHandler, VhostUserProtocolFeatures, VhostUserVirtioFeatures,
@@ -230,6 +230,18 @@ struct Link {
     /// The link's own socket, watched for the storage server hanging up.
     watched: UnixStream,
     watching: bool,
+    /// Whether the storage server keeps what it has in flight in a region
+    /// the vmm holds for it (vhost-user's INFLIGHT_SHMFD).
+    inflight: bool,
+}
+
+/// The region a storage server keeps a block's requests in flight in,
+/// given by the server and held by the vmm, never read or written by it,
+/// so that it outlives the server: each later session of the device is
+/// given it again, and does again exactly what it marks.
+struct Region {
+    description: VhostUserInflight,
+    file: std::fs::File,
 }
 
 impl Link {
@@ -251,8 +263,10 @@ impl Link {
             & (VhostUserProtocolFeatures::MQ
                 | VhostUserProtocolFeatures::CONFIG
                 | VhostUserProtocolFeatures::REPLY_ACK
-                | VhostUserProtocolFeatures::BACKEND_REQ);
+                | VhostUserProtocolFeatures::BACKEND_REQ
+                | VhostUserProtocolFeatures::INFLIGHT_SHMFD);
         frontend.set_protocol_features(wanted)?;
+        let inflight = wanted.contains(VhostUserProtocolFeatures::INFLIGHT_SHMFD);
         let most = if wanted.contains(VhostUserProtocolFeatures::MQ) {
             frontend.get_queue_num()?
         } else {
@@ -283,6 +297,7 @@ impl Link {
             closing: Arc::new(AtomicBool::new(false)),
             watched,
             watching: false,
+            inflight,
         })
     }
 
@@ -464,6 +479,8 @@ struct Started {
 
 pub struct VhostUserBlock {
     link: Option<Link>,
+    /// Kept from the device's first start in this vmm until it resets.
+    region: Option<Region>,
     /// Set when a stop was given up on: refused again until a new session.
     in_flight: Option<InFlight>,
     started: Vec<Started>,
@@ -487,6 +504,7 @@ impl VhostUserBlock {
                 queues: link.queues,
             },
             link: Some(link),
+            region: None,
             in_flight: None,
             started: Vec::new(),
             volume: lease.volume().clone(),
@@ -507,6 +525,7 @@ impl VhostUserBlock {
     ) -> Self {
         Self {
             link: None,
+            region: None,
             in_flight: None,
             started: Vec::new(),
             lease: None,
@@ -565,6 +584,35 @@ impl VhostUserBlock {
             .as_mut()
             .with_context(|| format!("the block {volume} is not joined to the storage server"))?;
         let memory = &activation.memory;
+        if link.inflight {
+            if self.region.is_none() {
+                let size = activation
+                    .queues
+                    .iter()
+                    .flatten()
+                    .map(|active| active.queue.size())
+                    .max()
+                    .unwrap_or(0);
+                match link.frontend.get_inflight_fd(&VhostUserInflight::new(
+                    0,
+                    0,
+                    link.queues,
+                    size,
+                )) {
+                    Ok((description, file)) => self.region = Some(Region { description, file }),
+                    Err(error) => {
+                        tracing::error!(%volume, %error, "the storage server gives no region for the block's requests in flight; the block goes on without one, and a session that ends without a save takes up its rings from the used index alone");
+                    }
+                }
+            }
+            if let Some(region) = &self.region
+                && let Err(error) = link
+                    .frontend
+                    .set_inflight_fd(&region.description, region.file.as_raw_fd())
+            {
+                tracing::error!(%volume, %error, "the storage server refuses the block's region of requests in flight; this session goes on without it, and a session that ends without a save takes up its rings from the used index alone");
+            }
+        }
         link.frontend
             .set_features(activation.features | PROTOCOL_FEATURES)?;
         link.frontend.set_mem_table(&memory::shared(memory))?;
@@ -733,10 +781,14 @@ impl Backend for VhostUserBlock {
         }
     }
 
+    /// Stops the queues; the machine reset the device, so what the storage
+    /// server kept in flight for it is let go: its next start asks for a
+    /// new region.
     fn reset(&mut self) {
         if let Err(error) = self.stop() {
             tracing::warn!(volume = %self.volume, error = format!("{error:#}"), "cannot stop a block's queues");
         }
+        self.region = None;
     }
 
     fn join(&mut self) -> anyhow::Result<()> {
@@ -778,7 +830,10 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use std::sync::mpsc;
 
+    use vmm_sys_util::eventfd::EventFd;
     use vmm_sys_util::sock_ctrl_msg::ScmSocket;
+
+    use crate::vm::virtio::{Activated, Active, Interrupt};
 
     use super::*;
 
@@ -1070,5 +1125,231 @@ mod tests {
         );
         assert!(block.in_flight.is_none());
         serving.join().unwrap();
+    }
+
+    const SET_FEATURES: u32 = 2;
+    const SET_MEM_TABLE: u32 = 5;
+    const SET_VRING_NUM: u32 = 8;
+    const GET_INFLIGHT_FD: u32 = 31;
+    const SET_INFLIGHT_FD: u32 = 32;
+
+    /// What a stub storage server was asked in one session, in order: each
+    /// request, and for SET_INFLIGHT_FD the inode of the region it was given.
+    type Asked = Arc<Mutex<Vec<(u32, Option<u64>)>>>;
+
+    /// A storage server's backend that keeps its requests in flight in a
+    /// region it gives (a new memfd for each GET_INFLIGHT_FD), and refuses
+    /// every SET_INFLIGHT_FD when `refusing`.
+    fn serve_inflight_refusing(mut stream: UnixStream, asked: Asked, refusing: bool) {
+        let offered = PROTOCOL_FEATURES | VERSION_1;
+        let protocol = (VhostUserProtocolFeatures::CONFIG
+            | VhostUserProtocolFeatures::REPLY_ACK
+            | VhostUserProtocolFeatures::INFLIGHT_SHMFD)
+            .bits();
+        loop {
+            let mut head = [0u8; 12];
+            let Ok((12, file)) = stream.recv_with_fd(&mut head) else {
+                return;
+            };
+            let (request, flags) = (word(&head, 0), word(&head, 4));
+            let mut body = vec![0u8; usize::try_from(word(&head, 8)).unwrap()];
+            stream.read_exact(&mut body).unwrap();
+            let inode = file
+                .as_ref()
+                .map(|file| std::os::unix::fs::MetadataExt::ino(&file.metadata().unwrap()));
+            asked.lock().unwrap().push((request, inode));
+            match request {
+                GET_FEATURES => reply(&mut stream, request, &offered.to_le_bytes()),
+                GET_PROTOCOL_FEATURES => reply(&mut stream, request, &protocol.to_le_bytes()),
+                GET_CONFIG => {
+                    let mut config = body[..12].to_vec();
+                    let mut space = [0u8; CONFIG_SIZE];
+                    space[..8].copy_from_slice(&2048u64.to_le_bytes());
+                    config.extend_from_slice(&space[..usize::try_from(word(&body, 4)).unwrap()]);
+                    reply(&mut stream, request, &config);
+                }
+                GET_VRING_BASE => {
+                    let mut state = body[..4].to_vec();
+                    state.extend_from_slice(&0u32.to_le_bytes());
+                    reply(&mut stream, request, &state);
+                }
+                GET_INFLIGHT_FD => {
+                    let region = vmm_sys_util::tempfile::TempFile::new().unwrap();
+                    region.as_file().set_len(4096).unwrap();
+                    let mut answer = header(request, VERSION | REPLY, body.len());
+                    answer.extend_from_slice(&4096u64.to_le_bytes());
+                    answer.extend_from_slice(&0u64.to_le_bytes());
+                    answer.extend_from_slice(&body[16..]);
+                    stream
+                        .send_with_fd(&answer[..], region.as_file().as_raw_fd())
+                        .unwrap();
+                }
+                _ => {}
+            }
+            if flags & NEED_REPLY != 0
+                && ![GET_CONFIG, GET_VRING_BASE, GET_INFLIGHT_FD].contains(&request)
+            {
+                let refused = u64::from(refusing && request == SET_INFLIGHT_FD);
+                reply(&mut stream, request, &refused.to_le_bytes());
+            }
+        }
+    }
+
+    /// The block joined to a new stub session, as after its storage server
+    /// was started again: what that session is asked is in the answer.
+    fn joined(block: &mut VhostUserBlock) -> (Asked, std::thread::JoinHandle<()>) {
+        joined_refusing(block, false)
+    }
+
+    fn joined_refusing(
+        block: &mut VhostUserBlock,
+        refusing: bool,
+    ) -> (Asked, std::thread::JoinHandle<()>) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let asked = Asked::default();
+        let serving = std::thread::spawn({
+            let asked = asked.clone();
+            move || serve_inflight_refusing(theirs, asked, refusing)
+        });
+        block.started.clear();
+        block.link = Some(Link::open(ours, VolumeName::from("kept"), 1).unwrap());
+        (asked, serving)
+    }
+
+    /// What a session was asked, read once the block has let it go and the
+    /// server has taken everything sent.
+    fn closed(
+        block: &mut VhostUserBlock,
+        asked: &Asked,
+        serving: std::thread::JoinHandle<()>,
+    ) -> Vec<(u32, Option<u64>)> {
+        block.link = None;
+        serving.join().unwrap();
+        asked.lock().unwrap().clone()
+    }
+
+    /// Where in what a session was asked `request` first comes.
+    fn at(asked: &[(u32, Option<u64>)], request: u32) -> Option<usize> {
+        asked.iter().position(|(asked, _)| *asked == request)
+    }
+
+    /// The region given to each session's SET_INFLIGHT_FD.
+    fn set_region(asked: &[(u32, Option<u64>)]) -> u64 {
+        asked
+            .iter()
+            .find(|(asked, _)| *asked == SET_INFLIGHT_FD)
+            .and_then(|(_, inode)| *inode)
+            .expect("the region is set, with its fd")
+    }
+
+    /// A block's storage server that keeps its requests in flight in a
+    /// region is asked for it once, at the device's first start, and given
+    /// that same region on every later session before any ring is set; the
+    /// device reset by the machine has a new one.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    #[ignore = "needs /dev/kvm"]
+    fn a_block_s_requests_in_flight_are_kept_across_its_storage_server_s_sessions_until_it_resets()
+    {
+        let kvm = kvm_ioctls::Kvm::new().expect("KVM");
+        let vm = kvm.create_vm().expect("a VM");
+        vm.create_irq_chip().expect("an interrupt chip");
+        let routes = Arc::new(crate::vm::interrupts::Routes::new(Arc::new(vm)).expect("routes"));
+        let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 2).expect("MSI-X"));
+        let backing = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
+        backing.set_len(0x10000).unwrap();
+        let memory = GuestMemoryMmap::from_ranges_with_files([(
+            GuestAddress(0),
+            0x10000,
+            Some(vm_memory::FileOffset::new(backing, 0)),
+        )])
+        .unwrap();
+        let activation = || {
+            let mut queue = Queue::new(256).unwrap();
+            queue.set_size(16);
+            queue.set_desc_table_address(Some(0x1000), Some(0));
+            queue.set_avail_ring_address(Some(0x2000), Some(0));
+            queue.set_used_ring_address(Some(0x3000), Some(0));
+            queue.set_ready(true);
+            Activation {
+                activated: Activated::AfterPause,
+                memory: memory.clone(),
+                features: VERSION_1,
+                queues: vec![Some(Active {
+                    queue,
+                    kick: EventFd::new(0).unwrap(),
+                    interrupt: Interrupt {
+                        msix: msix.clone(),
+                        vector: 0,
+                    },
+                })],
+            }
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut block = VhostUserBlock::pending(
+            crate::storage::Storage::new(
+                std::path::Path::new("/nowhere/blocks.sock"),
+                runtime.handle().clone(),
+            ),
+            VolumeName::from("kept"),
+            virtax_machine::BlockName::from("root"),
+            1,
+            1,
+        );
+
+        let (first, serving) = joined(&mut block);
+        block.start(&activation()).expect("the first start");
+        let first = closed(&mut block, &first, serving);
+        let (get, set) = (at(&first, GET_INFLIGHT_FD), at(&first, SET_INFLIGHT_FD));
+        assert!(get.is_some(), "the region is asked for: {first:?}");
+        assert!(
+            get < set && set < at(&first, SET_FEATURES),
+            "got, set, then the device: {first:?}"
+        );
+        let region = set_region(&first);
+
+        let (again, serving) = joined(&mut block);
+        block
+            .start(&activation())
+            .expect("a start on the server started again");
+        block.reset();
+        let again = closed(&mut block, &again, serving);
+        assert_eq!(
+            at(&again, GET_INFLIGHT_FD),
+            None,
+            "the kept region, not a new one: {again:?}"
+        );
+        let set = at(&again, SET_INFLIGHT_FD);
+        assert!(
+            set.is_some()
+                && set < at(&again, SET_FEATURES)
+                && set < at(&again, SET_MEM_TABLE)
+                && set < at(&again, SET_VRING_NUM),
+            "the region before anything of the device: {again:?}"
+        );
+        assert_eq!(set_region(&again), region, "the very same region");
+
+        let (reset, serving) = joined(&mut block);
+        block
+            .start(&activation())
+            .expect("a start after the machine reset the device");
+        let reset = closed(&mut block, &reset, serving);
+        assert!(
+            at(&reset, GET_INFLIGHT_FD).is_some(),
+            "a new region: {reset:?}"
+        );
+        assert_ne!(set_region(&reset), region, "not the one before the reset");
+
+        let (refusing, serving) = joined_refusing(&mut block, true);
+        block
+            .start(&activation())
+            .expect("a server that refuses the region still has the block's rings");
+        let refusing = closed(&mut block, &refusing, serving);
+        assert!(
+            at(&refusing, SET_INFLIGHT_FD) < at(&refusing, SET_VRING_NUM),
+            "the rings are set after the refused region: {refusing:?}"
+        );
     }
 }
