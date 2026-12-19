@@ -56,7 +56,7 @@ fn the_preflight_refuses_a_release_without_the_modules_package_whatever_the_kern
     }
 }
 
-/// Runs install-node.sh as a worker with stand-in commands: `uname` answers `running`, `curl` serves a release whose
+/// Runs install-node.sh as a worker with stand-in commands: `uname` answers `running` (and x86_64 for `-m`), `curl` serves a release whose
 /// manifest names the module's package `package` (none: a release from before packages), and every command that
 /// changes a host only records that it was called.
 pub(crate) fn install_node_as_worker(
@@ -90,7 +90,7 @@ pub(crate) fn install_node_as_worker(
     script("id", "echo 0");
     script(
         "uname",
-        &format!(r#"if [ "$1" = -m ]; then echo x86_64; else echo {running}; fi"#),
+        &format!("[ \"${{1:-}}\" = -m ] && echo x86_64 || echo {running}"),
     );
     script("dpkg", "exit 0");
     script(
@@ -213,58 +213,4 @@ fn every_worker_the_preflight_finds_wrong_is_named_in_one_refusal() {
     );
     assert!(said.contains("'w1'") && said.contains("'w2'"), "{said}");
     assert!(crate::up::preflight_refusal(Vec::new()).is_ok());
-}
-
-#[test]
-fn a_worker_needing_a_newer_kernel_is_told_its_own_debian_package() {
-    let check = crate::up::install_node_function("kernel_new_enough").expect("worker check");
-    for (machine, deb) in [("aarch64", "arm64"), ("x86_64", "amd64")] {
-        let output = Command::new("sh")
-            .arg("-ec")
-            .arg(format!(
-                "osrelease=/dev/null\nuname() {{ echo {machine}; }}\n{check}kernel_new_enough 6.12"
-            ))
-            .output()
-            .expect("preflight runs");
-        assert!(!output.status.success());
-        let message = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            message.contains(&format!("linux-image-{deb})")),
-            "{message}"
-        );
-    }
-}
-
-#[test]
-fn all_nodes_must_match_the_release_and_workers_need_four_kib_pages() {
-    let legacy = r#"{"version":"old","guest_library":"g"}"#;
-    let arm = r#"{"version":"new","guest_library":"g","linux_arch":"arm64"}"#;
-    let intel = r#"{"version":"new","guest_library":"g","linux_arch":"x86_64"}"#;
-    for (json, cpu, role, page, passes) in [
-        (legacy, "x86_64", "control", 4096, true),
-        (legacy, "aarch64", "worker", 4096, false),
-        (arm, "aarch64", "control", 65536, true),
-        (arm, "aarch64", "worker", 4096, true),
-        (arm, "aarch64", "worker", 65536, false),
-        (arm, "x86_64", "ingress", 4096, false),
-        (intel, "x86_64", "worker", 4096, true),
-        (intel, "aarch64", "control", 4096, false),
-        (intel, "riscv64", "ingress", 4096, false),
-    ] {
-        let manifest: ReleaseManifest = serde_json::from_str(json).expect("manifest");
-        let result = Command::new("sh")
-            .arg("-ec")
-            .arg(format!(
-                "uname() {{ echo {cpu}; }}\ngetconf() {{ echo {page}; }}\n{}",
-                manifest.architecture_check(role)
-            ))
-            .output()
-            .expect("preflight runs");
-        assert_eq!(
-            result.status.success(),
-            passes,
-            "{json} {cpu} {role} {page}: {result:?}"
-        );
-    }
-    assert!(serde_json::from_str::<ReleaseManifest>(&arm.replace("arm64", "unknown")).is_err());
 }

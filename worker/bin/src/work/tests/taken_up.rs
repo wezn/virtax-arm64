@@ -174,6 +174,7 @@ async fn moved_after_a_cut_hold(listing: Listing) {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;

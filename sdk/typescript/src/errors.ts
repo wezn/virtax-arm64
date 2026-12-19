@@ -1,6 +1,6 @@
 import type { Bytes, CertificateId, CredentialId, DiskId, GatewayId, HostId, MachineId, NetworkId, NodeName, PointId, PortId, ServiceName, SshKeyId, StoreId, ZoneId } from "./common.js";
 import type { Rejection } from "./license.js";
-import type { Phase } from "./machine.js";
+import type { Architecture, Lacking, Phase } from "./machine.js";
 import type { RouteTarget, Vni } from "./network.js";
 import type { SecretRef } from "./secret.js";
 
@@ -97,7 +97,11 @@ export type Failure = { readonly message: string } & (
   | { class: "invalid"; code: "not-in-addresses"; range: string; addresses: string }
   | { class: "invalid"; code: "not-of-the-network"; address: string; range: string }
   | { class: "conflict"; code: "range-taken"; range: string; network?: NetworkId; address?: string }
-  | { class: "exhausted"; code: "no-room"; why?: string }
+  | { class: "exhausted"; code: "no-room"; why?: string; lacks?: Lacking[] }
+  | { class: "conflict"; code: "other-architecture"; disk: DiskId; diskArchitecture: Architecture; machine: Architecture }
+  | { class: "unavailable"; code: "no-firmware-there"; architecture: Architecture }
+  | { class: "invalid"; code: "gic-v2-processors"; cpus: number }
+  | { class: "invalid"; code: "no-interrupt-controller-there"; architecture: Architecture }
   | { class: "invalid"; code: "not-a-vni"; vni: number }
   | { class: "invalid"; code: "not-a-target"; target: string }
   | { class: "invalid"; code: "no-targets"; missing: "import" | "export" }

@@ -1,13 +1,14 @@
 # The passes of the host module's gate (worker/kernel/try/gate): one line for each stock kernel the gate ran the
-# module's suite on, all of one package, written by the run that passed and committed with the change it gates:
-# package=<release/package-digest: the source with the dkms.conf and the scripts the package runs as root>
+# module's suite on, by processor (source= is x86-64's or arm64's, of the one package), all of one package, written by
+# the run that passed and committed with the change it gates: package=<release/package-digest: the sources (x86-64's,
+# and arm64's when the package carries its tree) with the dkms.conf and the scripts the package runs as root>
 #   source=<sha256 of the package's source> kernel=<release> compiler=<the kernel's compiler, spaces as _>
-#   commit=<gate's commit>[+changes] hooks=<ran> shipped=<ran> left-out=<n> hooks-log=<sha256> shipped-log=<sha256> [runner=<kvm|tcg>] arch=<guest kernel architecture>
-# hooks= counts the tests that passed on a build of that source with the module's test hooks; shipped= those that
-# passed on the module the package's own build made from that very source, as DKMS builds it on a host, with the
-# left-out= tests that need the hooks skipped by name. release/build publishes the package only when its digest has a
-# line here. Nothing but review keeps this file honest: a reviewer checks that commit= is the change's own base and
-# asks for the two logs (target/virtax-try/gate-logs/<package>-<arch>-<kernel>/), whose sha256 must be hooks-log= and
-# shipped-log=.
-package=0a345bd0b43a33e98e34ad1c2fa3e3f4f6a41324dab27b66bdcfd59d91ee1e8b source=92bc1ef594e6f197e0dca11987b4765c990142dbd72681b05191f71adb295c82 kernel=6.17.0-42-generic compiler=aarch64-linux-gnu-gcc-13_(Ubuntu_13.3.0-6ubuntu2~24.04.1)_13.3.0 commit=8abdaf8cc4077d622651132153b3763a12860b24 hooks=92 shipped=84 left-out=8 hooks-log=784001297c8e67681eaba5da4671f7eb67199a183b54b3c6375d41134e1c1506 shipped-log=a915fc49c45886e44ea4ad14c0d9f93a99b8487f405ebd30f6c2a80f55cce5fc runner=kvm arch=aarch64
-package=0a345bd0b43a33e98e34ad1c2fa3e3f4f6a41324dab27b66bdcfd59d91ee1e8b source=92bc1ef594e6f197e0dca11987b4765c990142dbd72681b05191f71adb295c82 kernel=6.17.0-42-generic compiler=x86_64-linux-gnu-gcc-13_(Ubuntu_13.3.0-6ubuntu2~24.04.1)_13.3.0 commit=49cba85e93fcffcd11410b11cfa10daed923e4f2 hooks=92 shipped=84 left-out=8 hooks-log=01a7bd66209adf01fd3cedff1515f163b2651e13072ac16e556bf7b6478a6dac shipped-log=817295a994cfd46b9608eed65db130c3a859625794efca06e0fd2be95dd1211d runner=tcg arch=x86_64
+#   commit=<gate's commit>[+changes] hooks=<ran> shipped=<ran> left-out=<n> hooks-log=<sha256> shipped-log=<sha256>
+# hooks= counts the tests that passed on a build of that source with the module's test hooks; shipped= those that passed
+# on the module the package's own build made from that very source, as DKMS builds it on a host, with the left-out=
+# tests that need the hooks skipped by name. release/build publishes the package only when each source it carries has a
+# line here under its digest. Nothing but review keeps this file honest: a reviewer checks that commit= is the change's
+# own base and asks for the two logs (target/virtax-try/gate-logs/<package>-<kernel>/), whose sha256 must be hooks-log=
+# and shipped-log=.
+package=42eaf2eedba64c33b568553e6e418f0a35d1d8753d983cc88531df769d3cd4c7 source=5b7bd35a4814320595fe3b185d9e370b0499db61b681d5a56c6b6036241926d8 kernel=6.17.0-42-generic compiler=x86_64-linux-gnu-gcc-13_(Ubuntu_13.3.0-6ubuntu2~24.04.1)_13.3.0 commit=f46047c7ebbfdd7febeef2e6562976d1a3af7e7b hooks=92 shipped=84 left-out=8 hooks-log=833a38f7e9ef3b14c539fb1de2abbf4887c38f5a07acc99bee37d463b5e9f190 shipped-log=e9a70688f990c8e3a21af3de1b48a9c89f4bae913382bee6495819ef9e4a0e55
+package=42eaf2eedba64c33b568553e6e418f0a35d1d8753d983cc88531df769d3cd4c7 source=6a0ae414987dc929a3c5bb5b2a9c85380020f0fd3e6d324cd6356ea277cc718f kernel=6.17.0-42-generic compiler=aarch64-linux-gnu-gcc-13_(Ubuntu_13.3.0-6ubuntu2~24.04.1)_13.3.0 commit=f46047c7ebbfdd7febeef2e6562976d1a3af7e7b hooks=92 shipped=84 left-out=8 hooks-log=1e6d77bc7e1e76b33d9130f6ca32f316d14d79524a7788de03fe8b0dce6652fb shipped-log=b25e7d0ca72948d19b55344cef99ce2dd7904bd4dd2d321d992ab52020bf3940

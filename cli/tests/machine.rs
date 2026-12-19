@@ -34,6 +34,7 @@ fn no_such_machine(machine: &str) -> Status {
 
 fn placed() -> Placed {
     Placed {
+        needs: None,
         arriving: None,
         id: "m-1".to_owned(),
         name: "web".to_owned(),
@@ -444,11 +445,34 @@ impl m::machine_server::Machine for Fake {
         if let Some(shape) = machine.shape.as_mut() {
             shape.devices = request.devices;
         }
-        if let Some(model::start::From::Oci(oci)) = request.start.and_then(|start| start.from)
-            && let (Some(inside), Some(given)) = (machine.inside.as_mut(), oci.inside)
-        {
-            inside.run = given.run;
-            inside.environment = given.environment;
+        match request.start.and_then(|start| start.from) {
+            Some(model::start::From::Oci(oci)) => {
+                if let Some(controller) = oci.interrupt_controller {
+                    note(
+                        &ORDER,
+                        format!("create oci interrupt_controller={controller}"),
+                    );
+                    machine.needs = Some(model::Needs {
+                        architecture: model::Architecture::Arm64.into(),
+                        interrupt_controller: Some(controller),
+                    });
+                }
+                if let (Some(inside), Some(given)) = (machine.inside.as_mut(), oci.inside) {
+                    inside.run = given.run;
+                    inside.environment = given.environment;
+                }
+            }
+            Some(model::start::From::Efi(efi)) => {
+                note(
+                    &ORDER,
+                    format!("create efi architecture={:?}", efi.architecture),
+                );
+                machine.needs = efi.architecture.map(|architecture| model::Needs {
+                    architecture,
+                    interrupt_controller: None,
+                });
+            }
+            _ => {}
         }
         Ok(Response::new(machine))
     }
@@ -857,6 +881,154 @@ fn a_machine_from_a_point_takes_no_size() {
 }
 
 #[test]
+fn an_efi_machine_and_one_from_a_point_take_no_interrupt_controller() {
+    let output = offline(&[
+        "machine",
+        "create",
+        "d-1",
+        "--kind",
+        "efi",
+        "--interrupt-controller",
+        "gic-v2",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        text(&output.stderr),
+        "error: an efi machine has no interrupt controller to choose: --interrupt-controller is for an oci machine\n  flag: --interrupt-controller\n"
+    );
+    let output = offline(&[
+        "machine",
+        "create",
+        "d-1",
+        "--kind",
+        "efi",
+        "--interrupt-controller",
+        "gic-v2",
+        "--",
+        "-x",
+    ]);
+    assert!(
+        text(&output.stderr).contains("  flag: -x\n"),
+        "what an efi machine runs is said first"
+    );
+    let output = offline(&[
+        "machine",
+        "create",
+        "d-1",
+        "--point",
+        "p-1",
+        "--interrupt-controller",
+        "gic-v3",
+        "--cpus",
+        "2",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        text(&output.stderr),
+        "error: a machine made from a point takes its kind, its size and what it runs from the point\n  flag: --interrupt-controller\n",
+        "after --kind and --architecture, before --cpus"
+    );
+    let output = offline(&[
+        "machine",
+        "create",
+        "d-1",
+        "--interrupt-controller",
+        "gic-v4",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "a word that is neither is unreadable"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oci_machine_is_made_with_the_interrupt_controller_said() {
+    let api = serve(42).await;
+    let output = vx(
+        api,
+        &[
+            "machine",
+            "create",
+            "d-1",
+            "--interrupt-controller",
+            "gic-v2",
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout)
+            .contains("\n        Architecture: arm64\nInterrupt controller: gic-v2\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert!(has(&ORDER, "create oci interrupt_controller=1"));
+    let output = vx(api, &["machine", "get", "m-1"], b"").await;
+    assert!(
+        !text(&output.stdout).contains("Interrupt controller"),
+        "an x86-64 machine has none, and no such line"
+    );
+}
+
+#[test]
+fn an_oci_machine_and_one_from_a_point_take_no_architecture() {
+    let output = offline(&["machine", "create", "d-1", "--architecture", "arm64"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        text(&output.stderr),
+        "error: an oci machine is of its boot disk's architecture: --architecture is for an efi machine\n  flag: --architecture\n"
+    );
+    let output = offline(&[
+        "machine",
+        "create",
+        "d-1",
+        "--point",
+        "p-1",
+        "--architecture",
+        "arm64",
+        "--cpus",
+        "2",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        text(&output.stderr),
+        "error: a machine made from a point takes its kind, its size and what it runs from the point\n  flag: --architecture\n",
+        "--architecture comes after --kind and before --cpus in what is named first"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_efi_machine_is_made_of_the_architecture_said() {
+    let api = serve(41).await;
+    let output = vx(
+        api,
+        &[
+            "machine",
+            "create",
+            "d-1",
+            "--kind",
+            "efi",
+            "--architecture",
+            "arm64",
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("\nArchitecture: arm64\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = vx(api, &["machine", "create", "d-1", "--kind", "efi"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(has(&ORDER, "create efi architecture=Some(1)"));
+    assert!(has(&ORDER, "create efi architecture=None"));
+}
+
+#[test]
 fn an_efi_machine_runs_nothing_of_virtax() {
     let output = offline(&["machine", "create", "d-1", "--kind", "efi", "--", "-x"]);
     assert_eq!(output.status.code(), Some(2));
@@ -955,6 +1127,7 @@ async fn get_shows_a_machine() {
         "          ID: m-1
         Name: web
         Kind: oci
+Architecture: x86-64
        Phase: stopped → running
       Worker: worker-1
   Processors: 2 of at most 4
@@ -1150,7 +1323,7 @@ async fn logs_and_a_tunnel_on_standard_streams() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn names_are_given_shown_and_taken_away() {
-    let api = serve(41).await;
+    let api = serve(66).await;
     let output = vx(
         api,
         &[
@@ -1239,7 +1412,7 @@ async fn names_are_given_shown_and_taken_away() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_shows_a_nets_names() {
-    let api = serve(42).await;
+    let api = serve(67).await;
     let output = vx(
         api,
         &[
@@ -1418,7 +1591,7 @@ async fn a_machine_is_made_with_a_stop_signal_and_get_shows_it() {
     .await;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert!(
-        text(&output.stdout).contains("\nStop signal: RTMIN+3\n"),
+        text(&output.stdout).contains("\n Stop signal: RTMIN+3\n"),
         "{}",
         text(&output.stdout)
     );

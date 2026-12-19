@@ -74,6 +74,9 @@ pub struct Control {
     pub cpus: Option<u32>,
     /// How much memory its host has, once it has said.
     pub memory_total: Option<Bytes>,
+    /// The architecture of its host, as it last said; none before the cluster knew architectures, nor for one that
+    /// has not said.
+    pub architecture: Option<crate::Architecture>,
 }
 
 impl Control {
@@ -85,6 +88,11 @@ impl Control {
             applies: control.applies.map(applies),
             cpus: control.cpus,
             memory_total: control.memory_total.map(Bytes::new),
+            architecture: control
+                .has
+                .as_ref()
+                .and_then(crate::Has::from_wire)
+                .map(|has| has.architecture),
         }
     }
 }
@@ -139,6 +147,9 @@ pub struct Worker {
     pub overcommit: Option<Overcommit>,
     /// Its host's endpoint in a fabric, as it last said; `None` on a worker whose host has none.
     pub endpoint: Option<EndpointSeen>,
+    /// What it has of what a machine can need, its architecture first, as it last said; none before the cluster knew
+    /// architectures, nor for one that has not said.
+    pub has: Option<crate::Has>,
 }
 
 /// A host's endpoint in a fabric as the cluster knows it: [`Worker::endpoint`].
@@ -184,6 +195,9 @@ pub struct Ingress {
     pub cpus: Option<u32>,
     /// How much memory its host has, once it has said.
     pub memory_total: Option<Bytes>,
+    /// The architecture of its host, as it last said; none before the cluster knew architectures, nor for one that
+    /// has not said.
+    pub architecture: Option<crate::Architecture>,
 }
 
 /// A member of the cluster: a node that learns every change and never votes.
@@ -224,6 +238,11 @@ impl Member {
                 held: member.held,
                 cpus: member.cpus,
                 memory_total: bytes(member.memory_total),
+                architecture: member
+                    .has
+                    .as_ref()
+                    .and_then(crate::Has::from_wire)
+                    .map(|has| has.architecture),
             }),
             Some(cluster::learner::Kind::Worker(worker)) => Self::Worker(Box::new(Worker {
                 name: worker.name.into(),
@@ -253,6 +272,7 @@ impl Member {
                         cluster::overcommit::Most::Disabled(_) => Overcommit::Disabled,
                     })
                 }),
+                has: member.has.as_ref().and_then(crate::Has::from_wire),
                 endpoint: member.endpoint.map(|endpoint| EndpointSeen {
                     r#as: endpoint.r#as,
                     endpoint: endpoint.endpoint,

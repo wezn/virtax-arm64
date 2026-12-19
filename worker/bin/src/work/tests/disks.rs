@@ -33,6 +33,7 @@ async fn a_disk_made_from_an_image_says_it_fetches_it_and_that_the_pool_has_no_r
                     image: "ghcr.io/boxd-sh/hello:1".into(),
                     size: 0,
                     credentials: None,
+                    architecture: None,
                 }),
                 "worker-0".into(),
             )

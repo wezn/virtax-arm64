@@ -99,6 +99,11 @@ message ExpectRequest {
   // This worker answers Assets for the assets of the machines on it. A
   // worker that does not say so is not asked for them.
   bool assets = 5;
+  // The agreed position at which the asking worker saw the move. A worker
+  // that has not applied it yet waits a while until it has before it
+  // answers, rather than refusing a move it does not know of yet. 0 from a
+  // worker that does not say: answered from what this worker sees.
+  uint64 position = 6;
 }
 
 message ExpectAnswer {

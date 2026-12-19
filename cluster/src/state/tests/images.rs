@@ -219,6 +219,7 @@ fn resolved(disk: &str, digest: &str) -> Reported {
 /// from being forgotten.
 fn waits_for(state: &mut State, disk: &str, digest: &str) {
     let Ok(_) = state.put::<Makings>(proto::Making {
+        architecture: None,
         disk: String::from(disk),
         from: Some(proto::making::From::Image(String::from("alpine:3.20"))),
         credentials: None,
@@ -688,6 +689,10 @@ fn join() -> proto::Change {
             at: String::from("10.0.0.1"),
             kind: proto::NodeKind::Worker as i32,
             applies: Some(crate::proto::Applies { from: 1, to: 5 }),
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     }
 }

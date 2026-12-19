@@ -357,6 +357,48 @@ fn secret_or(oneof: &OneofDescriptor) -> Option<FieldDescriptor> {
     }
 }
 
+/// What a machine or a point needs, which a control node of a build from
+/// before rules 8 never sends: everything made then needs x86-64, and the
+/// answer says so, as the spec's type has it always.
+fn needs_of_old(field: &FieldDescriptor) -> bool {
+    field.name() == "needs"
+        && matches!(
+            field.parent_message().full_name(),
+            "virtax.cluster.Placed" | "virtax.machine.Point"
+        )
+}
+
+/// A list a control node of a build from before it never sends, which a
+/// later one always sends with something in it: an empty one is a build that
+/// says none of it, and is left out, never written as an empty list.
+fn said_when_any(field: &FieldDescriptor) -> bool {
+    matches!(
+        (field.parent_message().full_name(), field.name()),
+        ("virtax.control.cluster.Totals", "by_architecture")
+            | ("virtax.machine.Has", "interrupt_controllers")
+    )
+}
+
+/// A member's `has` is a worker's own field, under that name; for an
+/// ingress node what its host has stands beside the node's other fields, as
+/// it does for a control node.
+fn member_has(field: &FieldDescriptor) -> bool {
+    field.parent_message().full_name() == "virtax.cluster.Member" && field.name() == "has"
+}
+
+fn of_ingress(member: &DynamicMessage) -> bool {
+    let Some(node) = member.descriptor().get_field_by_name("node") else {
+        return false;
+    };
+    let Wire::Message(learner) = member.get_field(&node).into_owned() else {
+        return false;
+    };
+    learner
+        .descriptor()
+        .get_field_by_name("ingress")
+        .is_some_and(|ingress| learner.has_field(&ingress))
+}
+
 fn beside(field: &FieldDescriptor) -> bool {
     let Kind::Message(inner) = field.kind() else {
         return false;
@@ -370,6 +412,7 @@ fn beside(field: &FieldDescriptor) -> bool {
     ) || matches!(
         (field.parent_message().full_name(), field.name()),
         ("virtax.cluster.Member", "node")
+            | ("virtax.cluster.Control", "has")
             | ("virtax.machine.Inside", "run" | "environment")
             | ("virtax.control.inside.ExecStart", "exec")
             | ("virtax.machine.FromOci", "size" | "inside")
@@ -417,6 +460,17 @@ fn snake(name: &str) -> String {
 /// several kinds whose kind is none of those this build has, as from a newer
 /// build, reads back as this kind and nothing beside it.
 const UNKNOWN_KIND: &str = "unknown";
+
+/// The word a tagged case is said by: kebab-case, but for what a worker
+/// lacks, whose key is named as the key of Needs is.
+fn tag_word(case: &FieldDescriptor) -> String {
+    match case.containing_oneof() {
+        Some(oneof) if oneof.parent_message().full_name() == "virtax.machine.Lacking" => {
+            camel(case.name())
+        }
+        _ => kebab(case.name()),
+    }
+}
 
 fn kebab(name: &str) -> String {
     name.replace('_', "-")
@@ -513,10 +567,19 @@ fn fields(message: &DynamicMessage, out: &mut Map<String, Value>) {
         .filter(|field| !in_oneof(field) && !unsaid(field))
     {
         if field.supports_presence() && !message.has_field(&field) {
+            if needs_of_old(&field) {
+                out.insert(
+                    field.json_name().to_owned(),
+                    serde_json::json!({ "architecture": "x86-64" }),
+                );
+            }
+            continue;
+        }
+        if said_when_any(&field) && !message.has_field(&field) {
             continue;
         }
         let value = message.get_field(&field);
-        if beside(&field) {
+        if beside(&field) || (member_has(&field) && of_ingress(message)) {
             if let Wire::Message(inner) = value.as_ref() {
                 fields(inner, out);
             }
@@ -534,7 +597,7 @@ fn fields(message: &DynamicMessage, out: &mut Map<String, Value>) {
         let name = camel(oneof.name());
         match (style(&oneof), &value) {
             (Style::Tagged, Wire::Message(inner)) => {
-                out.insert(name, kebab(case.name()).into());
+                out.insert(name, tag_word(&case).into());
                 fields(inner, out);
             }
             (Style::Keyed, Wire::Message(inner)) => {
@@ -693,7 +756,7 @@ fn take_field(
     field: &FieldDescriptor,
     given: &mut Map<String, Value>,
 ) -> Result<(), ShapeError> {
-    if beside(field) {
+    if beside(field) || (member_has(field) && given.contains_key("architecture")) {
         if let Kind::Message(inner) = field.kind() {
             let before = given.len();
             let part = take(&inner, given)?;
@@ -822,7 +885,7 @@ fn tagged_case(
     })?;
     oneof
         .fields()
-        .find(|case| kebab(case.name()) == word)
+        .find(|case| tag_word(case) == word)
         .and_then(|case| match case.kind() {
             Kind::Message(inner) => Some((case, inner)),
             _ => None,
@@ -1121,6 +1184,10 @@ mod tests {
 
     fn placed() -> cluster::Placed {
         cluster::Placed {
+            needs: Some(machine::Needs {
+                architecture: machine::Architecture::X8664.into(),
+                interrupt_controller: None,
+            }),
             arriving: None,
             id: "mac-1".into(),
             waiting: None,
@@ -1188,6 +1255,7 @@ mod tests {
             "labels": {"team": "web"},
             "tags": [],
             "made": "2026-11-30T01:03:12Z",
+            "needs": {"architecture": "x86-64"},
         })
     }
 
@@ -2185,6 +2253,211 @@ mod tests {
         assert_eq!(
             answer(&later, "virtax.machine.Network")["extern"],
             json!({ "kind": "unknown" })
+        );
+    }
+
+    #[test]
+    fn a_worker_says_what_its_host_has_under_has() {
+        let said = cluster::Member {
+            has: Some(machine::Has {
+                architecture: machine::Architecture::Arm64.into(),
+                interrupt_controllers: Vec::new(),
+            }),
+            ..member()
+        };
+        let shaped = answer(&said, "virtax.cluster.Member");
+        assert_eq!(shaped["has"], json!({ "architecture": "arm64" }));
+        assert!(shaped.get("architecture").is_none());
+        assert_eq!(
+            wire::<cluster::Member>(&shaped, "virtax.cluster.Member"),
+            said
+        );
+    }
+
+    #[test]
+    fn an_ingress_node_and_a_control_node_say_their_architecture_beside_their_name() {
+        let ingress = cluster::Member {
+            node: Some(cluster::Learner {
+                kind: Some(cluster::learner::Kind::Ingress(cluster::Ingress {
+                    name: "ingress-1".into(),
+                    at: "10.0.0.2".into(),
+                })),
+            }),
+            has: Some(machine::Has {
+                architecture: machine::Architecture::Arm64.into(),
+                interrupt_controllers: Vec::new(),
+            }),
+            ..member()
+        };
+        let shaped = answer(&ingress, "virtax.cluster.Member");
+        assert_eq!(shaped["architecture"], "arm64");
+        assert!(shaped.get("has").is_none());
+        assert_eq!(
+            wire::<cluster::Member>(&shaped, "virtax.cluster.Member"),
+            ingress
+        );
+
+        let control = cluster::Control {
+            name: "control-1".into(),
+            at: "10.0.0.3".into(),
+            has: Some(machine::Has {
+                architecture: machine::Architecture::X8664.into(),
+                interrupt_controllers: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let shaped = answer(&control, "virtax.cluster.Control");
+        assert_eq!(shaped["architecture"], "x86-64");
+        assert!(shaped.get("has").is_none());
+        assert_eq!(
+            wire::<cluster::Control>(&shaped, "virtax.cluster.Control"),
+            control
+        );
+    }
+
+    #[test]
+    fn a_node_that_has_not_said_says_no_architecture() {
+        let shaped = answer(&member(), "virtax.cluster.Member");
+        assert!(shaped.get("architecture").is_none() && shaped.get("has").is_none());
+    }
+
+    #[test]
+    fn what_a_worker_lacks_names_its_key() {
+        let lacking = machine::Lacking {
+            key: Some(machine::lacking::Key::Architecture(
+                machine::ArchitectureLacking {
+                    has: machine::Architecture::Arm64.into(),
+                    needs: machine::Architecture::X8664.into(),
+                },
+            )),
+        };
+        assert_eq!(
+            answer(&lacking, "virtax.machine.Lacking"),
+            json!({ "key": "architecture", "has": "arm64", "needs": "x86-64" })
+        );
+    }
+
+    #[test]
+    fn a_worker_says_every_interrupt_controller_it_gives() {
+        let said = cluster::Member {
+            has: Some(machine::Has {
+                architecture: machine::Architecture::Arm64.into(),
+                interrupt_controllers: vec![
+                    machine::InterruptController::GicV3.into(),
+                    machine::InterruptController::GicV2.into(),
+                ],
+            }),
+            ..member()
+        };
+        let shaped = answer(&said, "virtax.cluster.Member");
+        assert_eq!(
+            shaped["has"],
+            json!({ "architecture": "arm64", "interruptControllers": ["gic-v3", "gic-v2"] })
+        );
+        assert_eq!(
+            wire::<cluster::Member>(&shaped, "virtax.cluster.Member"),
+            said
+        );
+    }
+
+    #[test]
+    fn a_machine_needs_its_interrupt_controller_and_a_worker_can_lack_it() {
+        let arm = cluster::Placed {
+            needs: Some(machine::Needs {
+                architecture: machine::Architecture::Arm64.into(),
+                interrupt_controller: Some(machine::InterruptController::GicV2.into()),
+            }),
+            ..placed()
+        };
+        assert_eq!(
+            answer(&arm, "virtax.cluster.Placed")["needs"],
+            json!({ "architecture": "arm64", "interruptController": "gic-v2" })
+        );
+        let lacking = machine::Lacking {
+            key: Some(machine::lacking::Key::InterruptController(
+                machine::InterruptControllerLacking {
+                    has: vec![machine::InterruptController::GicV3.into()],
+                    needs: machine::InterruptController::GicV2.into(),
+                },
+            )),
+        };
+        assert_eq!(
+            answer(&lacking, "virtax.machine.Lacking"),
+            json!({ "key": "interruptController", "has": ["gic-v3"], "needs": "gic-v2" })
+        );
+    }
+
+    #[test]
+    fn an_oci_machine_is_asked_for_with_its_interrupt_controller() {
+        let given = json!({
+            "from": {"kind": "oci", "disk": "dsk-1", "interruptController": "gic-v2"},
+            "cpus": 2,
+            "memory": 1_073_741_824,
+        });
+        let create: api::machine::CreateRequest =
+            wire(&given, "virtax.control.machine.CreateRequest");
+        let Some(machine::start::From::Oci(oci)) = create.start.and_then(|start| start.from) else {
+            panic!("an oci machine");
+        };
+        assert_eq!(
+            oci.interrupt_controller,
+            Some(machine::InterruptController::GicV2.into())
+        );
+    }
+
+    #[test]
+    fn totals_of_a_build_that_says_none_by_architecture_leave_it_out() {
+        let older = api::cluster::Totals {
+            workers: 2,
+            ..Default::default()
+        };
+        assert!(
+            answer(&older, "virtax.control.cluster.Totals")
+                .get("byArchitecture")
+                .is_none()
+        );
+        let later = api::cluster::Totals {
+            workers: 2,
+            by_architecture: vec![api::cluster::ArchitectureTotals {
+                workers: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            answer(&later, "virtax.control.cluster.Totals")["byArchitecture"][0]["architecture"],
+            "x86-64"
+        );
+    }
+
+    #[test]
+    fn a_machine_or_a_point_an_older_control_says_no_needs_of_needs_x86_64() {
+        let older = cluster::Placed {
+            needs: None,
+            ..placed()
+        };
+        assert_eq!(
+            answer(&older, "virtax.cluster.Placed")["needs"],
+            json!({ "architecture": "x86-64" })
+        );
+        let point = machine::Point {
+            id: "p-1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            answer(&point, "virtax.machine.Point")["needs"],
+            json!({ "architecture": "x86-64" })
+        );
+        let arm = cluster::Placed {
+            needs: Some(machine::Needs {
+                architecture: machine::Architecture::Arm64.into(),
+                interrupt_controller: None,
+            }),
+            ..placed()
+        };
+        assert_eq!(
+            answer(&arm, "virtax.cluster.Placed")["needs"],
+            json!({ "architecture": "arm64" })
         );
     }
 }

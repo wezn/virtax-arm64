@@ -57,6 +57,7 @@ fn machine(n: usize) -> Vec<Change> {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk: disk.clone(),
                     size: Some(model::Size {
                         cpus: 2,
@@ -148,6 +149,10 @@ async fn probe_a_change_s_round_trip_against_the_number_of_machines() {
             at: String::from("10.0.0.1"),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     )
     .await;

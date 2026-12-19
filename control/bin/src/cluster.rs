@@ -86,6 +86,7 @@ fn controls(api: &Api) -> Vec<Control> {
                     .map(|row| *row.applies()),
                 cpus: row.and_then(|row| row.cpus),
                 memory_total: row.and_then(|row| row.memory_total),
+                has: row.and_then(|row| row.has.clone()),
             }
         })
         .collect()
@@ -123,15 +124,32 @@ impl Api {
             }
         }
     }
-    /// The members, each with what holds it up as it last said.
+    /// The members, each with what holds it up as it last said, and an
+    /// arm64 worker with every interrupt controller it gives said, a GICv3
+    /// for one that says none.
     fn with_held(&self, members: Vec<Member>) -> Vec<Member> {
         members
             .into_iter()
             .map(|mut member| {
                 member.held = self.cluster.held_by(member_name(&member));
+                gives_said(&mut member);
                 member
             })
             .collect()
+    }
+}
+
+/// `member` with the interrupt controllers it gives said, when it is a
+/// worker of arm64: what the cluster keeps as none is a GICv3 alone.
+fn gives_said(member: &mut Member) {
+    if !virtax_cluster::state::is_worker(member) {
+        return;
+    }
+    if let Some(has) = member.has.as_mut() {
+        has.interrupt_controllers = virtax_cluster::apply::architecture::gives(has)
+            .into_iter()
+            .map(|given| given as i32)
+            .collect();
     }
 }
 
@@ -150,6 +168,16 @@ impl Service for Api {
             learner::Kind::Ingress(ingress) => ingress.name.clone(),
             learner::Kind::Worker(worker) => worker.name.clone(),
         };
+        if self
+            .cluster
+            .controls()
+            .iter()
+            .any(|control| control.name.as_str() == named)
+        {
+            return Err(failure::of_refusal(
+                virtax_cluster::proto::NodeNameTaken { node: named }.into(),
+            ));
+        }
         let applies = request
             .applies
             .or_else(|| self.cluster.applies_said(&named))
@@ -162,12 +190,17 @@ impl Service for Api {
             learner::Kind::Ingress(ingress) => (NodeKind::Ingress, &ingress.name, &ingress.at),
             learner::Kind::Worker(worker) => (NodeKind::Worker, &worker.name, &worker.at),
         };
+        let has = self
+            .cluster
+            .has_said(name)
+            .filter(|_| virtax_cluster::rules::eighth(&self.state()));
         let member: Member = self
             .propose(Change::Join(JoinNode {
                 name: name.clone(),
                 at: at.clone(),
                 kind: kind as i32,
                 applies: Some(applies),
+                has,
             }))
             .await?;
         let learner = match node {
@@ -922,8 +955,55 @@ pub fn totals(state: &virtax_cluster::state::State) -> Totals {
             .sum(),
         pool: pool.volumes.iter().map(|volume| volume.size).sum(),
         pool_used: pool.volumes.iter().map(|volume| volume.used).sum(),
+        by_architecture: by_architecture(state, &workers),
     }
 }
 
+/// The totals of each architecture the cluster's workers or machines are
+/// of, x86-64 first: what each architecture has to place machines on. Every
+/// worker member counts, whatever its membership, placement or health; below
+/// the eighth rules, where every worker is x86-64, the x86-64 row is there
+/// with none.
+fn by_architecture(
+    state: &virtax_cluster::state::State,
+    workers: &[&virtax_cluster::proto::Member],
+) -> Vec<virtax_control_api::cluster::ArchitectureTotals> {
+    use virtax_cluster::apply::architecture::{has_of, needs_of};
+    use virtax_machine::proto::Architecture;
+    let below_eighth = !virtax_cluster::rules::eighth(state);
+    [Architecture::X8664, Architecture::Arm64]
+        .into_iter()
+        .map(|architecture| architecture as i32)
+        .filter_map(|architecture| {
+            let ours: Vec<&&virtax_cluster::proto::Member> = workers
+                .iter()
+                .filter(|member| has_of(member).architecture == architecture)
+                .collect();
+            let machines = state
+                .table::<virtax_cluster::state::Machines>()
+                .in_order()
+                .filter(|machine| needs_of(machine).architecture == architecture)
+                .count();
+            let x86 = architecture == Architecture::X8664 as i32;
+            (!ours.is_empty() || machines > 0 || (x86 && below_eighth)).then(|| {
+                virtax_control_api::cluster::ArchitectureTotals {
+                    architecture,
+                    workers: u32::try_from(ours.len()).unwrap_or(u32::MAX),
+                    machines: u32::try_from(machines).unwrap_or(u32::MAX),
+                    cpus: ours
+                        .iter()
+                        .filter_map(|member| member.cpus)
+                        .map(u64::from)
+                        .sum(),
+                    memory: ours.iter().filter_map(|member| member.memory_total).sum(),
+                    memory_used: ours.iter().filter_map(|member| member.memory_in_use).sum(),
+                }
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod gives_tests;
 #[cfg(test)]
 mod totals_tests;

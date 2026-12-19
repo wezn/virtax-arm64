@@ -35,12 +35,15 @@ message Processor {
   bytes debug_regs = 7;
   bytes lapic = 8;
   repeated Msr msrs = 9;
+  // x86-64: KVM's kvm_vcpu_events. arm64: its first 16 bytes (the pending
+  // SError and its syndrome); empty in a state of an arm64 build before.
   bytes events = 10;
   uint32 tsc_khz = 11;
-  repeated ArmRegister arm_registers = 12;
+  // arm64: every register KVM_GET_REG_LIST names, as KVM_GET_ONE_REG reads it.
+  repeated Register registers = 12;
 }
 
-message ArmRegister {
+message Register {
   uint64 id = 1;
   bytes value = 2;
 }
@@ -53,26 +56,32 @@ message Msr {
 message Chips {
   bytes clock = 1;
   repeated bytes irqchips = 2;
-  repeated ArmInterrupt arm_interrupts = 3;
-  ArmFlash arm_flash = 4;
-  ArmFwCfg arm_fw_cfg = 5;
+  // arm64: the GIC's registers (the vGICv3's and its ITS's, or the vGICv2's),
+  // in the order they are set back.
+  repeated GicRegister gic = 3;
+  // arm64: which GIC the registers are of; a state is set back only into a
+  // machine with the same. Unset in a state of a build before: gic-v3.
+  InterruptController interrupt_controller = 4;
 }
 
-message ArmFwCfg {
-  uint32 selector = 1;
-  uint32 offset = 2;
+// An arm64 machine's interrupt controller, fixed for its life: a GICv3 with
+// its ITS, or a GICv2 with no ITS, whose devices' message interrupts are its
+// own lines (SPIs) through a GICv2m frame.
+enum InterruptController {
+  INTERRUPT_CONTROLLER_GIC_V3 = 0;
+  INTERRUPT_CONTROLLER_GIC_V2 = 1;
 }
 
-message ArmFlash {
-  map<uint32, bytes> pages = 1;
-  uint32 mode = 2;
-  uint32 remaining = 3;
+message GicRegister {
+  GicDevice device = 1;
+  uint32 group = 2;
+  uint64 attribute = 3;
+  uint64 value = 4;
 }
 
-message ArmInterrupt {
-  uint32 group = 1;
-  uint64 attr = 2;
-  uint64 value = 3;
+enum GicDevice {
+  DISTRIBUTOR = 0;
+  TRANSLATION = 1;
 }
 
 message Serial {
@@ -86,7 +95,6 @@ message Serial {
   uint32 modem_status = 8;
   uint32 scratch = 9;
   bytes in_buffer = 10;
-  repeated uint32 pl011 = 11;
 }
 
 message Legacy {

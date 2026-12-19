@@ -363,6 +363,7 @@ async fn a_points_state_is_ordered_kept_only_once_the_cluster_has_agreed_on_the_
                 name: "root".into(),
                 volume: "m-agreed.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -797,6 +798,7 @@ fn lone_machine(state: &mut State, id: &str, point: Option<&str>) {
     state.machines.insert(
         machine,
         Machine {
+            interrupt_controller: crate::state::InterruptController::GicV3,
             most: None,
             shape: Shape {
                 cpus: 1,
@@ -865,6 +867,7 @@ fn the_same_begin_encoded_in_another_order_is_the_same_thing_asked() {
     let other: Vec<u8> = b.iter().chain(&a).copied().collect();
     assert_ne!(one, other, "the bytes differ");
     let machine = |begin: Vec<u8>| Machine {
+        interrupt_controller: crate::state::InterruptController::GicV3,
         most: None,
         shape: Shape {
             cpus: 1,

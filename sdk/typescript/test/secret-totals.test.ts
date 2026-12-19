@@ -51,6 +51,7 @@ test("the cluster's totals are one call", async () => {
     memoryUsed: 10 * 1024 ** 3,
     pool: 64 * 1024 ** 3,
     poolUsed: 16 * 1024 ** 3,
+    byArchitecture: [{ architecture: "x86-64", workers: 2, machines: 0, cpus: 8, memory: 32 * 1024 ** 3, memoryUsed: 10 * 1024 ** 3 }],
   });
   expect(cluster.server.calls.slice(before).map((call) => call.method)).toEqual(["Cluster.Totals"]);
 });

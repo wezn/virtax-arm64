@@ -30,6 +30,9 @@ pub trait Function: Send {
     fn thaw(&mut self);
     fn save(&mut self) -> anyhow::Result<saved::Device>;
     fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()>;
+    /// The function is put in `slot`, which may not be the one it was made
+    /// in: what it is known by there (its messages' device) follows it.
+    fn relocate(&mut self, _slot: usize) {}
     fn config_changed(&mut self) {}
     /// Joins what was made without its backend to that backend.
     fn join(&mut self) -> anyhow::Result<()> {
@@ -530,8 +533,9 @@ impl Root {
                     anyhow::anyhow!("the state has the device {name}, which the machine lacks")
                 })?;
             let mut function = taken.swap_remove(at);
-            function.restore(device)?;
             let slot = usize::try_from(device.slot)?;
+            function.relocate(slot);
+            function.restore(device)?;
             anyhow::ensure!(
                 self.place(slot, function),
                 "the state puts {name} in slot {slot}, which is taken or out of range"

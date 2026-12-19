@@ -1,5 +1,6 @@
 import type { Cancel, Described, DiskId, PointId, Ref } from "./common.js";
 import type { Disk } from "./disk.js";
+import type { Architecture } from "./machine.js";
 import type { EfiPoint, OciPoint } from "./point.js";
 import type { RegistryCredential } from "./registry.js";
 import type { SecretRef } from "./secret.js";
@@ -39,8 +40,8 @@ export interface EfiResume extends ImageCommon {
 export type Image = OciImage | EfiImage | OciResume | EfiResume;
 
 export interface Images {
-  /** Makes a disk from an OCI image, or reads one made before, and waits until the disk is ready: it answers with an image a machine can be made from at once. `credentials` signs in to the image's registry: as registry credentials saved earlier, which have to be for that registry (`other-registry`), or as a user and password given for this one image. Give `signal` to stop waiting. */
-  oci(reference: string, options?: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef } } & Described & Cancel): Promise<OciImage>;
+  /** Makes a disk from an OCI image, or reads one made before, and waits until the disk is ready: it answers with an image a machine can be made from at once. `credentials` signs in to the image's registry: as registry credentials saved earlier, which have to be for that registry (`other-registry`), or as a user and password given for this one image. `architecture` says which of the image's variants to make the disk of, as `disk.fromImage` takes it. Give `signal` to stop waiting. */
+  oci(reference: string, options?: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef }; architecture?: Architecture } & Described & Cancel): Promise<OciImage>;
   oci(disk: Ref<Disk>, options?: Cancel): Promise<OciImage>;
 
   efi(disk: Ref<Disk>): Promise<EfiImage>;

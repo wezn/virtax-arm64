@@ -234,6 +234,7 @@ async fn boots_a_machine_and_follows_what_it_does() {
                     .collect(),
             }),
             fittings: Some(Fittings {
+                interrupt_controller: virtax_vmm::proto::saved::InterruptController::GicV3.into(),
                 seen: None,
                 boot: Some(fittings::Boot::Kernel(KernelBoot {
                     kernel,

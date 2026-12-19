@@ -42,12 +42,15 @@
 #
 # usage: move-judge [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
 # needs: vx (or VX=...), jq, VIRTAX_API and VIRTAX_API_KEY, ssh to both workers.
+# A worker's logs are its rig's files (virtax-worker-NAME.service with --config) where it has them, else, on a host
+# virtax-install made, journald's virtax-worker and virtax-storage since the judge began and /run/virtax/vmm.
 # JUDGE_NETWORK (a network judge-net the judge makes and removes at the end; never one that is there already), JUDGE_ONLY (idle disk net heavy bigdisk), JUDGE_MOVES (20), JUDGE_HEAVY_MOVES (6),
 # JUDGE_POINT_PATH=fail, JUDGE_REFUSED_GO_ON=1 (else the judge stops after its first machine when 4 in 10 of
 # its moves or more were called off),
 # JUDGE_WAIT (300 s a move may take), JUDGE_SETTLE (5 s after a move before the machine is read; 20 for heavy),
 # JUDGE_READ_BACK_SETTLE (10 s after judge-bigdisk's disk is read back before its next move),
-# JUDGE_IMAGE (docker.io/library/python:3.12-alpine), JUDGE_KEEP=1, JUDGE_CALLED_OFF=fail,
+# JUDGE_IMAGE (docker.io/library/python:3.12-alpine), JUDGE_ARCHITECTURE (x86-64 or arm64: the variant of the image
+# its disk is made of, which the machines then run on; x86-64 unless given), JUDGE_KEEP=1, JUDGE_CALLED_OFF=fail,
 # JUDGE_HISTORY (~/.cache/virtax/move-judge-held.tsv): each run's held median per machine, with the nodes' build,
 # and its still median (the machine's real stillness, still_us, on a build that says it; - else);
 # the run's last lines set each machine's median against the run before it,
@@ -81,6 +84,8 @@ settle=${JUDGE_SETTLE:-5}
 # figures measure the move under its writer's load alone.
 read_back_settle=${JUDGE_READ_BACK_SETTLE:-10}
 image=${JUDGE_IMAGE:-docker.io/library/python:3.12-alpine}
+architecture=()
+[ -z "${JUDGE_ARCHITECTURE:-}" ] || architecture=(--architecture "$JUDGE_ARCHITECTURE")
 called_off_is=${JUDGE_CALLED_OFF:-shown}
 inside=$(cat "$here/move-judge-inside.py")
 state=$(mktemp -d /tmp/judge.XXXXXX)
@@ -101,17 +106,23 @@ ssh_to() {
     echo "$1"
 }
 
+# The shell words that set vmm, on WORKER, to the directory its vmms log in: beside the worker's --config on a rig
+# of per-node units, /run/virtax/vmm on a host virtax-install made.
+vmm_dir_of() {
+    printf '%s' "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); if [ -n \"\$config\" ]; then vmm=\$(dirname \"\$config\")/vmm; else vmm=/run/virtax/vmm; fi"
+}
+
 # The last line a vmm of WORKER said it made a machine restored or carried on, from SINCE to UNTIL (UTC): the
 # vmm logs do not name the machine, and moves are judged one at a time.
 made_on() {
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && sudo -n find \"\$(dirname \"\$config\")/vmm\" -name '*.log' -newermt '$2' -exec grep -ah 'the machine is made' {} +" 2>/dev/null |
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "$(vmm_dir_of "$1") && sudo -n find \"\$vmm\" -name '*.log' -newermt '$2' -exec grep -ah 'the machine is made' {} +" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | grep -E 'how="(restored|carried on)"' | awk -v s="$2" -v u="$3" '$1 >= s && $1 <= u' | sort | tail -n 1
 }
 
 # What the vmm of machine ID on WORKER said its last state took, from SINCE (UTC) on: "total:steps", the steps
 # being the pause, each device, each processor, the interrupt controllers, the assets and the encoding.
 taken_on() {
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && sudo -n find \"\$(dirname \"\$config\")/vmm\" -name '*.log' -newermt '$3' -exec grep -ah 'the machine.s state is taken' {} +" 2>/dev/null |
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "$(vmm_dir_of "$1") && sudo -n find \"\$vmm\" -name '*.log' -newermt '$3' -exec grep -ah 'the machine.s state is taken' {} +" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s' | grep -F "machine=$2" | sort | tail -n 1 |
         sed -nE 's/.*total_us=([0-9]+).*steps_us="([^"]*)".*/\1:\2/p' | tr ' ' ','
 }
@@ -119,7 +130,7 @@ taken_on() {
 # What the vmm that let tap TAP go on WORKER said it left unread there and dropped, from SINCE (UTC) on:
 # "unread/dropped", or nothing when no vmm of WORKER said it.
 tap_left_on() {
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && sudo -n find \"\$(dirname \"\$config\")/vmm\" -name '*.log' -newermt '$3' -exec grep -ah 'left unread on the tap' {} +" 2>/dev/null |
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "$(vmm_dir_of "$1") && sudo -n find \"\$vmm\" -name '*.log' -newermt '$3' -exec grep -ah 'left unread on the tap' {} +" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s' | grep -E "tap=$2( |$)" | tail -n 1 |
         sed -nE 's/.*unread=([0-9]+).*dropped=Some\(([0-9]+)\).*/\1\/\2/p; s/.*unread=([0-9]+).*dropped=None.*/\1\/-/p'
 }
@@ -167,12 +178,13 @@ field() { grep -o "$1=[^ ]*" <<<"$2" | head -1 | cut -d= -f2- | tr -d '"'; }
 # Where each worker's logs ended when the judge began (bytes, "worker-0=W/S ..."): every read of them below
 # starts there, never at a log's start, so that it reads only the run's own lines.
 log_from=""
-# The shell words that print, on WORKER, its log FILE (worker or storage) from where it ended when the judge began.
+# The shell words that print, on WORKER, its log FILE (worker or storage) from where it ended when the judge began:
+# on a host virtax-install made, which has no such files, what journald has of virtax-FILE since the judge began.
 log_since_start() {
     local from
     from=$(tr ' ' '\n' <<<"$log_from" | sed -n "s|^$1=||p")
     case "$2" in worker) from=${from%/*} ;; storage) from=${from#*/} ;; esac
-    printf '%s' "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && dir=\$(dirname \"\$config\") && f=\$( [ $2 = worker ] && echo \"\$dir/worker.log\" || echo \"\$(dirname \"\$dir\")/storage.log\") && o=${from:-0} && s=\$(sudo -n stat -c %s \"\$f\") && { [ \"\$s\" -ge \"\$o\" ] || o=0; } && sudo -n tail -c +\$((o + 1)) \"\$f\""
+    printf '%s' "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); if [ -n \"\$config\" ]; then dir=\$(dirname \"\$config\") && f=\$( [ $2 = worker ] && echo \"\$dir/worker.log\" || echo \"\$(dirname \"\$dir\")/storage.log\") && o=${from:-0} && s=\$(sudo -n stat -c %s \"\$f\") && { [ \"\$s\" -ge \"\$o\" ] || o=0; } && sudo -n tail -c +\$((o + 1)) \"\$f\"; else sudo -n journalctl -u virtax-$2.service -o cat --no-pager --since '${began/T/ } UTC'; fi"
 }
 
 # The lines of WORKER's log that name machine ID, from SINCE (UTC) on, without colours.
@@ -516,7 +528,7 @@ if [ -z "$network" ]; then
     echo "network $network" >>"$state/made"
 fi
 say "the machines go on network $network, between $a and $b"
-base=$(json disk from-image "$image" --name judge-image | jq -r '.id // empty')
+base=$(json disk from-image "$image" "${architecture[@]}" --name judge-image | jq -r '.id // empty')
 [ -n "$base" ] || { say "the image disk is not made"; exit 2; }
 "$vx" disk wait "$base" >/dev/null || { say "the image disk is not ready"; exit 2; }
 

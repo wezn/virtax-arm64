@@ -10,7 +10,6 @@ use virtax_network::{
 
 use crate::state::{Learned, Protocol, RangeUse, View, Worker};
 
-const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 1);
 const MTU: u16 = virtax_network::MTU;
 const HTTP: u16 = 80;
 const HTTPS: u16 = 443;
@@ -167,9 +166,10 @@ pub fn settings(
             segments.push((block, *bytes));
         }
     }
+    let addresses: virtax_network::Block = addresses.parse()?;
     Ok(Settings {
-        addresses: addresses.parse()?,
-        gateway: GATEWAY,
+        addresses,
+        gateway: addresses.gateway(),
         this,
         mtu: MTU,
         name_servers: Vec::new(),
@@ -388,6 +388,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(settings.pins, pins);
+    }
+
+    /// A cluster whose machines are in another block than the default one
+    /// has its gateway in that block, as its workers take it: the network
+    /// refuses a gateway outside the block, and the ingress node would then
+    /// carry no public port at all.
+    #[test]
+    fn the_gateway_is_in_the_block_the_cluster_gives_machines() {
+        for (addresses, gateway) in [
+            ("10.64.0.0/10", Ipv4Addr::new(10, 64, 0, 1)),
+            ("10.128.0.0/10", Ipv4Addr::new(10, 128, 0, 1)),
+            ("172.16.0.0/12", Ipv4Addr::new(172, 16, 0, 1)),
+        ] {
+            let settings = settings(
+                "10.255.255.250",
+                addresses,
+                vec!["vx-ing0".parse().unwrap()],
+                PathBuf::from("/sys/fs/bpf/virtax-ingress"),
+                &[],
+                &[],
+            )
+            .unwrap();
+            assert_eq!(settings.gateway, gateway, "{addresses}");
+            assert!(
+                settings.addresses.holds_host(settings.gateway),
+                "{addresses}"
+            );
+        }
     }
 
     const ONE_NODE: &str = r#"

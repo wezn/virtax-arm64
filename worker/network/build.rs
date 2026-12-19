@@ -48,7 +48,7 @@ fn build(programs: &Programs, out: &Path) -> Result<(), Box<dyn std::error::Erro
     let mut cargo = Command::new("cargo");
     cargo
         .current_dir(crate_dir)
-        .args(["build", "--release", "--target-dir"])
+        .args(["build", "--release", "--locked", "--target-dir"])
         .arg(&target)
         .env(
             "CARGO_ENCODED_RUSTFLAGS",

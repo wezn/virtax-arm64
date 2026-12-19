@@ -5,6 +5,7 @@ mod console;
 mod control;
 mod dns;
 mod ending;
+mod gic;
 mod inside;
 mod link;
 mod local;
@@ -226,6 +227,10 @@ enum Want {
         image: String,
         #[arg(long)]
         size_mib: u64,
+        /// The architecture whose variant of the image the disk holds:
+        /// x86-64 unless said.
+        #[arg(long, value_parser = architecture)]
+        architecture: Option<crate::state::Architecture>,
     },
     MakeUrl {
         volume: VolumeName,
@@ -247,6 +252,42 @@ enum Want {
         kernel: PathBuf,
         #[arg(long, default_value = "")]
         command_line: String,
+        /// The guest's assets: the machine boots through virtax's own init,
+        /// from them, as an oci machine of the cluster does.
+        #[arg(long, requires = "library")]
+        assets: Option<PathBuf>,
+        /// The guest library the assets hold.
+        #[arg(long, requires = "assets")]
+        library: Option<String>,
+        /// What init runs once it has begun: the machine's program.
+        #[arg(long, num_args = 1.., requires = "assets")]
+        run: Vec<String>,
+    },
+    /// Plugs a disk into a running machine; with --at, init mounts it there.
+    Plug {
+        machine: MachineId,
+        #[arg(long, value_parser = disk)]
+        disk: Disk,
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Unplugs a disk from a machine, by its name.
+    Unplug {
+        machine: MachineId,
+        #[arg(long)]
+        disk: BlockName,
+    },
+    /// Plugs a net into a running machine.
+    PlugNet {
+        machine: MachineId,
+        #[arg(long, value_parser = net)]
+        net: Net,
+    },
+    /// Unplugs a net from a machine, by its name.
+    UnplugNet {
+        machine: MachineId,
+        #[arg(long)]
+        net: NetName,
     },
     Start {
         machine: MachineId,
@@ -294,6 +335,14 @@ enum Until {
     Made { volume: VolumeName },
 }
 
+fn architecture(text: &str) -> Result<crate::state::Architecture, String> {
+    match text {
+        "x86-64" => Ok(crate::state::Architecture::X86_64),
+        "arm64" => Ok(crate::state::Architecture::Arm64),
+        other => Err(format!("{other} is no architecture: x86-64 or arm64")),
+    }
+}
+
 fn disk(text: &str) -> Result<Disk, String> {
     let (name, volume) = text
         .split_once('=')
@@ -302,6 +351,21 @@ fn disk(text: &str) -> Result<Disk, String> {
         name: name.into(),
         volume: volume.into(),
     })
+}
+
+/// What init begins a machine made through it with: `run`, its program, and
+/// no mount beyond its root disk.
+fn begin_of(machine: &MachineId, run: Vec<String>) -> Vec<u8> {
+    use prost::Message;
+    virtax_init_proto::init::BeginRequest {
+        run: (!run.is_empty()).then(|| virtax_init_proto::init::Run {
+            command: run,
+            ..Default::default()
+        }),
+        machine: machine.0.clone(),
+        ..Default::default()
+    }
+    .encode_to_vec()
 }
 
 fn stretch(text: &str) -> Result<Stretch, String> {
@@ -354,12 +418,14 @@ impl From<Want> for Request {
                 volume,
                 image,
                 size_mib,
+                architecture,
             } => Request::Make {
                 volume,
                 wanted: Wanted::Image(Image {
                     image,
                     size: size_mib * MIB,
                     credentials: None,
+                    architecture,
                 }),
             },
             Want::MakeUrl { volume, url } => Request::Make {
@@ -375,21 +441,42 @@ impl From<Want> for Request {
                 net,
                 kernel,
                 command_line,
-            } => Request::Create {
-                machine,
-                shape: Shape {
-                    cpus,
-                    memory: memory_mib * MIB,
-                    boot,
-                    nets: net,
-                },
-                boot: Boot::Kernel {
-                    kernel,
-                    command_line,
-                    assets: None,
-                },
-                disks: disk,
-            },
+                assets,
+                library,
+                run,
+            } => {
+                // Through virtax's own init: its command line, the assets, and
+                // what it is told to begin with, as an oci machine's.
+                let (command_line, begin) = match &library {
+                    Some(library) => (
+                        format!(
+                            "console=ttyS0 quiet panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {library}"
+                        ),
+                        Some(begin_of(&machine, run)),
+                    ),
+                    None => (command_line, None),
+                };
+                Request::Create {
+                    machine,
+                    shape: Shape {
+                        cpus,
+                        memory: memory_mib * MIB,
+                        boot,
+                        nets: net,
+                    },
+                    boot: Boot::Kernel {
+                        kernel,
+                        command_line,
+                        assets,
+                    },
+                    disks: disk,
+                    begin,
+                }
+            }
+            Want::Plug { machine, disk, at } => Request::Plug { machine, disk, at },
+            Want::Unplug { machine, disk } => Request::Unplug { machine, disk },
+            Want::PlugNet { machine, net } => Request::PlugNet { machine, net },
+            Want::UnplugNet { machine, net } => Request::UnplugNet { machine, net },
             Want::Start { machine } | Want::Resume { machine } | Want::Wake { machine } => {
                 wanted(machine, Phase::Running)
             }
@@ -854,8 +941,11 @@ async fn run_loaded(
     match flags.record.clone() {
         Some(record) => {
             let nodes = virtax_cluster::Cluster::new(node, common)?;
+            // A record made anew places layers on the stretches given, as a
+            // worker of the cluster does; one there already keeps its own.
+            let stretches = flags.stretch.clone();
             let local = Arc::new(Local::open(name, record, || {
-                State::new(virtax_storage::engine::SEGMENT, Vec::new())
+                State::new(virtax_storage::engine::SEGMENT, stretches)
             })?);
             let control = control::serve(local.clone(), flags.control.clone(), stop.clone());
             let serving = serve(local, None, &nodes, &own, flags, vmm_telemetry, stop);
@@ -1000,6 +1090,7 @@ async fn serve<C: cluster::Cluster>(
         });
     }
     let hosts = Arc::new(services::host::Hosts {
+        node: own.name.to_string(),
         root: own.keep.join(HOST_SERVICES),
         pids: own.keep.join(HOST_SERVICE_PIDS),
         fetch: Arc::new(services::Registry),

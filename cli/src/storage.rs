@@ -202,6 +202,12 @@ fn disk_item(disk: &virtax::Disk) -> View {
         ("Doubtful", disk.doubtful.clone().into()),
         ("Waiting for", waiting.into()),
         ("Image", says.map(|says| says.image.clone()).into()),
+        (
+            "Architecture",
+            disk.architecture
+                .map(|architecture| architecture.to_string())
+                .into(),
+        ),
         ("Command", command.into()),
         ("Workdir", says.and_then(|says| says.workdir.clone()).into()),
         ("User", says.and_then(|says| says.user.clone()).into()),
@@ -247,6 +253,15 @@ pub fn point_item(point: &virtax::Point) -> View {
         ("Failed", failed.into()),
         ("Doubtful", point.doubtful.clone().into()),
         ("Kind", point.shape.kind.as_str().into()),
+        ("Architecture", point.needs.architecture.to_string().into()),
+        (
+            "Interrupt controller",
+            point
+                .needs
+                .interrupt_controller
+                .map(|controller| controller.to_string())
+                .into(),
+        ),
         ("Processors", point.shape.cpus.to_string().into()),
         ("Memory", shown::bytes(point.shape.memory.get()).into()),
         (
@@ -426,6 +441,12 @@ pub struct DiskFromImage {
     password: Option<SecretRef>,
     #[arg(long, help = "read that user's password from standard input")]
     password_stdin: bool,
+    #[arg(
+        long,
+        value_enum,
+        help = "which of the image's variants to make the disk of: x86-64 or arm64. What the cluster chooses, unless given"
+    )]
+    architecture: Option<crate::making::Architecture>,
 }
 
 /// How a disk from an image signs in to its registry.
@@ -575,6 +596,9 @@ impl Disk {
                     Some(SignIn::As { username, password }) => from.sign_in(username, password),
                     None => from,
                 };
+                if let Some(architecture) = command.architecture {
+                    from = from.architecture(crate::making::architecture(architecture));
+                }
                 (describe!(from, &command.describe).await?, disk_item)
             }
             Self::FromUrl(command) => {

@@ -170,6 +170,10 @@ failures! {
     model::NoSuchPoint => "virtax.machine.NoSuchPoint", Missing, "no such point";
     model::PointFailed => "virtax.machine.PointFailed", Conflict, "the point could not be kept, and never becomes ready";
     model::NoRoom => "virtax.machine.NoRoom", Exhausted, "no worker has room for the machine";
+    model::NoFirmwareThere => "virtax.machine.NoFirmwareThere", Unavailable, "efi machines of arm64 are not there yet: the firmware for them is not part of virtax";
+    model::OtherArchitecture => "virtax.machine.OtherArchitecture", Conflict, "the boot disk is of another architecture than the machine";
+    model::GicV2Processors => "virtax.machine.GicV2Processors", Invalid, "a machine with a gic-v2 has at most 8 processors";
+    model::NoInterruptControllerThere => "virtax.machine.NoInterruptControllerThere", Invalid, "only an arm64 machine has an interrupt controller to choose";
     model::NetworkInUse => "virtax.machine.NetworkInUse", Conflict, "machines still have nets on the network";
     model::DiskInUse => "virtax.machine.DiskInUse", Conflict, "a machine has the disk as a block";
     model::DiskFrozen => "virtax.machine.DiskFrozen", Conflict, "a frozen disk can be copied, and no machine can have it as a block";
@@ -212,6 +216,7 @@ failures! {
     proto::RunsThere => "virtax.cluster.RunsThere", Conflict, "the worker the machine moved to runs it";
     proto::NotArriving => "virtax.cluster.NotArriving", Conflict, "the machine is not between two workers";
     proto::CannotFollow => "virtax.cluster.CannotFollow", Conflict, "the node's build cannot apply the rules the cluster has agreed to";
+    proto::NodeNameTaken => "virtax.cluster.NodeNameTaken", Conflict, "a control node of the cluster has this name";
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
     proto::NotWaiting => "virtax.cluster.NotWaiting", Missing, "nothing of that is waiting; it may have taken too long";
@@ -759,6 +764,10 @@ fn applied(state: &mut State, change: Change) -> Applied {
             true => fabric::endpoint_said(state, said),
             false => Err(unknown_below_seventh()),
         },
+        Change::HasSaid(said) => match crate::rules::eighth(state) {
+            true => architecture::has_said(state, said),
+            false => Err(unknown_below_eighth()),
+        },
         Change::Capacity(change) => place::capacity(state, change),
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),
@@ -1203,6 +1212,9 @@ fn join(state: &mut State, change: proto::JoinNode) -> Applied {
         }
         .into());
     }
+    if crate::rules::eighth(state) && state.table::<ControlBuilds>().get(&change.name).is_some() {
+        return Err(proto::NodeNameTaken { node: change.name }.into());
+    }
     let (kind, placement) = match change.kind() {
         proto::NodeKind::Ingress => (
             proto::learner::Kind::Ingress(proto::Ingress {
@@ -1219,11 +1231,17 @@ fn join(state: &mut State, change: proto::JoinNode) -> Applied {
             Some(proto::Placement::Included as i32),
         ),
     };
+    let eighth = crate::rules::eighth(state);
+    let worker = placement.is_some();
+    let has = change.has.filter(|_| eighth);
+    let held = (eighth && worker && has.is_none()).then(|| String::from(crate::HAS_UNSAID));
     let member = proto::Member {
         node: Some(proto::Learner { kind: Some(kind) }),
         membership: proto::Membership::Serving as i32,
         placement,
         health: proto::Health::Alive as i32,
+        has,
+        held,
         ..Default::default()
     };
     let Ok(_) = state.put::<Members>(member.clone());
@@ -1600,6 +1618,7 @@ fn create_disk(state: &mut State, change: proto::CreateDisk) -> Applied {
         from: Some(proto::making::From::Empty(change.size)),
         credentials: None,
         digest: String::new(),
+        architecture: None,
     });
     Ok(new_disk(
         state,
@@ -1633,15 +1652,22 @@ fn disk_from_image(state: &mut State, change: proto::DiskFromImage) -> Applied {
         }
         credential => Some(registries::signs_in(state, credential, &change.image)?),
     };
+    let architecture = crate::rules::eighth(state).then(|| {
+        change
+            .architecture
+            .unwrap_or(architecture::not_said() as i32)
+    });
     let Ok(_) = state.put::<crate::state::Makings>(proto::Making {
         disk: change.id.clone(),
         from: Some(proto::making::From::Image(change.image)),
         credentials,
         digest: String::new(),
+        architecture,
     });
     let disk = model::Disk {
         id: change.id,
         made: change.made,
+        architecture,
         ..Default::default()
     };
     Ok(new_disk(
@@ -1663,6 +1689,7 @@ fn disk_from_url(state: &mut State, change: proto::DiskFromUrl) -> Applied {
         from: Some(proto::making::From::Url(change.url)),
         credentials: None,
         digest: String::new(),
+        architecture: None,
     });
     let disk = model::Disk {
         id: change.id,
@@ -2070,6 +2097,12 @@ fn unknown_below_seventh() -> Refusal {
     malformed("the change is empty")
 }
 
+/// This build's refusal of a change of the eighth rules while the cluster
+/// applies older ones, as for the seventh.
+fn unknown_below_eighth() -> Refusal {
+    malformed("the change is empty")
+}
+
 #[cfg(test)]
 mod connected_below_tests;
 
@@ -2384,6 +2417,7 @@ fn copy_disk(state: &mut State, change: proto::CopyDisk) -> Applied {
         ready: !open,
         says: source.says.clone(),
         made: change.made,
+        architecture: source.architecture,
         ..Default::default()
     };
     let by = inherited(by, &source.labels, &source.tags);
@@ -2881,6 +2915,12 @@ struct Started {
     disk: String,
     inside: Option<model::Inside>,
     from: Option<model::Point>,
+    /// From the eighth rules: the architecture an efi machine was said to
+    /// be of, outright.
+    architecture: Option<i32>,
+    /// From the eighth rules: the interrupt controller an oci machine was
+    /// said to have, outright.
+    interrupt_controller: Option<i32>,
 }
 
 const STEP: u64 = 128 << 20;
@@ -2952,6 +2992,8 @@ fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusa
                 disk: oci.disk,
                 inside: Some(inside),
                 from: None,
+                architecture: None,
+                interrupt_controller: oci.interrupt_controller,
             })
         }
         Some(model::start::From::Efi(efi)) => {
@@ -2964,6 +3006,8 @@ fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusa
                 disk: efi.disk,
                 inside: None,
                 from: None,
+                architecture: efi.architecture,
+                interrupt_controller: None,
             })
         }
         Some(model::start::From::Point(from)) => {
@@ -2987,6 +3031,8 @@ fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusa
                 disk: from.disk,
                 inside,
                 from: Some(point),
+                architecture: None,
+                interrupt_controller: None,
             })
         }
         None => Err(malformed("what the machine starts from")),
@@ -3064,10 +3110,27 @@ fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
     if let Some(point) = &start.from {
         lines_up(point, &devices)?;
     }
+    let needs = match crate::rules::eighth(state) {
+        true => Some(architecture::with_controller(
+            state,
+            architecture::machine_needs(
+                state.table::<Disks>().get(&start.disk),
+                start.kind == Kind::Efi,
+                start.architecture,
+                start.from.as_ref().map(architecture::point_needs_of),
+            )?,
+            start.interrupt_controller,
+            start.from.is_some(),
+            start.cpus,
+            start.most.map(|most| most.cpus),
+        )?),
+        false => None,
+    };
     let need = place::Need {
         cpus: start.cpus,
         memory: start.memory,
         reach: place::Reach::of(&devices),
+        needs,
     };
     let unready = start
         .from
@@ -3121,6 +3184,7 @@ fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
         wanted: Phase::Running as i32,
         made: change.made,
         from: start.from.as_ref().map(|point| carrier(state, &point.id)),
+        needs,
         ..Default::default()
     };
     described(&mut machine, by);
@@ -3218,7 +3282,7 @@ fn settle_unplaced(state: &mut State) {
         if machine.on.is_some() || !matches!(machine.wanted(), Phase::Running | Phase::Paused) {
             continue;
         }
-        let need = place::Need::of(machine.shape.as_ref());
+        let need = place::Need::of_machine(state, machine);
         let disks = disks_of(machine);
         let named = state
             .table::<AskedOn>()
@@ -3308,7 +3372,7 @@ fn start(state: &mut State, change: proto::StartMachine) -> Applied {
     if let Some(doubted) = in_doubt(state, disks_of(machine).iter().map(String::as_str)) {
         return Err(doubted.into());
     }
-    let need = place::Need::of(machine.shape.as_ref());
+    let need = place::Need::of_machine(state, machine);
     let placing = match (&machine.on, change.on.is_empty()) {
         (Some(on), true) => place::Placing::On(on.clone()),
         _ => place::to_start(state, &change.on, need, &disks_of(machine))?,
@@ -3454,7 +3518,7 @@ fn wake(state: &mut State, change: proto::WakeMachine) -> Applied {
     if machine.wanted() != Phase::Hibernated {
         return Err(wrong_phase(machine.wanted()));
     }
-    let need = place::Need::of(machine.shape.as_ref());
+    let need = place::Need::of_machine(state, machine);
     let placing = place::to_start(state, &change.on, need, &disks_of(machine))?;
     asked(state, &change.machine, &change.on, &placing);
     change_machine(state, &change.machine, |machine| {
@@ -3506,16 +3570,46 @@ fn move_machine(state: &mut State, change: proto::MoveMachine) -> Applied {
     {
         return Ok(Answer::of(machine));
     }
-    let need = place::Need::of(machine.shape.as_ref());
-    let to = place::on(state, &change.to, need, from.as_deref())?;
+    let need = place::Need::of_machine(state, machine);
+    let to = match place::on(state, &change.to, need, from.as_deref()) {
+        Ok(to) => to,
+        Err(refusal) if !change.draining.is_empty() && crate::rules::eighth(state) => {
+            let why: Option<model::NoRoom> = (refusal.detail_type == "virtax.machine.NoRoom")
+                .then(|| refusal.decode().ok())
+                .flatten();
+            let stays = why
+                .and_then(|why| why.why)
+                .map(|why| format!("{DRAIN_STAYS}{why}"));
+            return match stays {
+                Some(stays) => change_machine(state, &change.machine, |machine| {
+                    machine.waiting = Some(stays);
+                    Answer::of(&*machine)
+                }),
+                None => Err(refusal),
+            };
+        }
+        Err(refusal) => return Err(refusal),
+    };
     change_machine(state, &change.machine, |machine| {
         machine.moving = Some(to);
         machine.arriving = None;
         machine.held_still_at_most = change.held_still_at_most;
         machine.called_off = None;
+        if machine
+            .waiting
+            .as_deref()
+            .is_some_and(|waiting| waiting.starts_with(DRAIN_STAYS))
+        {
+            machine.waiting = None;
+        }
         Answer::of(&*machine)
     })
 }
+
+/// How a machine says, from the eighth rules, why its draining worker cannot
+/// move it, before the words of the refusal its move met: it stays, running,
+/// until a worker can take it.
+pub const DRAIN_STAYS: &str = "it stays where it is while its worker drains: ";
 
 fn moved(state: &mut State, moved: proto::reported::Moved) -> Applied {
     given(&moved.to, "the worker the machine moved to")?;
@@ -3628,10 +3722,16 @@ fn resize(state: &mut State, change: proto::ResizeMachine) -> Applied {
     let machine = machine_at(state, &change.machine)?;
     running(machine)?;
     let shape = machine.shape.clone().unwrap_or_default();
-    let most = shape.most.unwrap_or(model::Most {
+    let mut most = shape.most.unwrap_or(model::Most {
         cpus: shape.cpus,
         memory: shape.memory,
     });
+    if crate::rules::eighth(state)
+        && architecture::needed(architecture::needs_of(machine))
+            == Some(model::InterruptController::GicV2)
+    {
+        most.cpus = most.cpus.min(architecture::GIC_V2_MOST);
+    }
     let cpus = change.cpus.unwrap_or(shape.cpus);
     let memory = change.memory.unwrap_or(shape.memory);
     if cpus > most.cpus || memory > most.memory {
@@ -3970,6 +4070,7 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
             frozen: true,
             says: source.says,
             made: change.made,
+            architecture: source.architecture,
             ..Default::default()
         };
         new_disk(state, disk, model::Described::default(), chain);
@@ -3986,6 +4087,7 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
         disks,
         ready: kept_hibernation.is_some(),
         made: change.made,
+        needs: crate::rules::eighth(state).then(|| architecture::needs_of(&machine)),
         ..Default::default()
     };
     described(&mut point, inherited(by, &machine.labels, &machine.tags));
@@ -5160,6 +5262,8 @@ mod place;
 
 pub mod fabric;
 
+pub mod architecture;
+
 #[cfg(test)]
 mod fabric_tests;
 mod registries;
@@ -5313,6 +5417,7 @@ mod tests {
                 at: String::from("10.0.0.1"),
                 kind: proto::NodeKind::Worker as i32,
                 applies: None,
+                has: None,
             })),
         ));
         done::<model::Network>(apply_to(
@@ -5357,6 +5462,7 @@ mod tests {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk: String::from(disk),
                     size: Some(model::Size {
                         cpus: 2,
@@ -6020,6 +6126,7 @@ mod tests {
                 at: String::from("10.0.0.2"),
                 kind: proto::NodeKind::Ingress as i32,
                 applies: None,
+                has: None,
             })),
         ));
         done::<proto::Left>(apply_to(
@@ -6360,6 +6467,7 @@ mod tests {
                 at: String::from("10.0.0.2"),
                 kind: proto::NodeKind::Worker as i32,
                 applies: None,
+                has: None,
             })),
         ));
         for worker in ["w1", "w2"] {
@@ -7112,6 +7220,7 @@ mod tests {
                 made: None,
                 start: Some(model::Start {
                     from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                        interrupt_controller: None,
                         disk: String::from("d1"),
                         size: Some(model::Size {
                             cpus: 1,
@@ -7165,6 +7274,7 @@ mod tests {
                 made: None,
                 start: Some(model::Start {
                     from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                        interrupt_controller: None,
                         disk: String::from("d1"),
                         size: Some(model::Size {
                             cpus: 1,

@@ -189,6 +189,11 @@ const ORDER_FREE: &[(&str, &str, &str)] = &[
         "sums the workers' processors and memory",
     ),
     (
+        "control/bin/src/cluster.rs",
+        "by_architecture",
+        "counts and sums the workers and the machines of each architecture",
+    ),
+    (
         "control/bin/src/machines_held.rs",
         "change",
         "the tests' helper that changes the machine a test names by its place",

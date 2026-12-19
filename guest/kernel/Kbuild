@@ -10,8 +10,13 @@ virtax_guest-y := c/main.o guest.o
 ccflags-y := -flto -Werror -Wno-duplicate-decl-specifier
 OBJECT_FILES_NON_STANDARD := y
 
+# The Zig for the kernel's own processor, with none of its floating point or
+# vector registers, as the kernel's C is built.
+zig-target-$(CONFIG_X86_64) := -target x86_64-linux-none -mcmodel=kernel -mno-red-zone -mcpu=x86_64-sse-sse2-mmx
+zig-target-$(CONFIG_ARM64) := -target aarch64-linux-none -mcpu=generic-neon-fp_armv8
+
 quiet_cmd_zig = ZIG [M]  $@
-      cmd_zig = zig build-obj -target x86_64-linux-none -mcmodel=kernel -mno-red-zone -mcpu=x86_64-sse-sse2-mmx -fno-stack-check -fno-PIC -O ReleaseSmall -fno-emit-bin -femit-llvm-bc=$@ $<
+      cmd_zig = zig build-obj $(zig-target-y) -fno-stack-check -fno-PIC -O ReleaseSmall -fno-emit-bin -femit-llvm-bc=$@ $<
 
 $(obj)/guest.o: $(src)/zig/guest.zig $(wildcard $(src)/zig/*.zig) FORCE
 	$(call if_changed,zig)

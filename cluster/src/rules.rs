@@ -70,6 +70,25 @@ pub fn seventh_number(rules: u32) -> bool {
     rules >= SEVENTH
 }
 
+/// The number of the eighth rules: hosts of more than one architecture, what
+/// a node's host has and what a machine needs of a worker. It is the gate
+/// for what else must wait for one raise before the rules are released:
+/// whatever joins it asks [`eighth`] as these do, and says so here.
+pub const EIGHTH: u32 = 8;
+
+/// Whether `state` applies changes by the eighth rules or newer: only then
+/// does the cluster keep what a node's host has, what a machine needs, and
+/// a disk's architecture, and place a machine only on a worker that covers
+/// it.
+pub fn eighth(state: &crate::state::State) -> bool {
+    eighth_number(crate::rules_of(state))
+}
+
+/// [`eighth`] for a number of rules that no state holds yet.
+pub fn eighth_number(rules: u32) -> bool {
+    rules >= EIGHTH
+}
+
 /// Whether a node whose build said `applies` can apply `rules`: one that
 /// said nothing cannot.
 pub fn can(applies: Option<Applies>, rules: u32) -> bool {

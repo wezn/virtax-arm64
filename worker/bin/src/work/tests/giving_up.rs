@@ -419,6 +419,7 @@ async fn a_layer_a_coming_machine_needs_is_not_forgotten_while_its_regions_are_m
             state.machines.insert(
                 id.clone(),
                 Machine {
+                    interrupt_controller: crate::state::InterruptController::GicV3,
                     most: None,
                     shape: Shape {
                         cpus: 1,

@@ -131,6 +131,7 @@ fn machine() -> Machine {
 
 fn fittings(work: &Path, assets: &str, library: &str) -> Fittings {
     Fittings {
+        interrupt_controller: fitting::InterruptController::GicV3,
         boot: fitting::Boot::Kernel {
             kernel: wanted("VIRTAX_TRY_KERNEL").into(),
             command_line: format!(

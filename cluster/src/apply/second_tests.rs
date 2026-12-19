@@ -95,6 +95,10 @@ fn a_node_whose_build_cannot_apply_the_agreed_rules_is_let_in_under_the_first_ru
             at: String::from("10.0.0.9"),
             kind: proto::NodeKind::Worker as i32,
             applies: applies.map(|(from, to)| proto::Applies { from, to }),
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     };
     let mut second = State::from(proto::State {
@@ -130,6 +134,10 @@ fn a_member_held_up_is_recorded_and_takes_no_machines_under_the_second_rules_onl
                         at: String::from("10.0.0.1"),
                         kind: proto::NodeKind::Worker as i32,
                         applies: Some(proto::Applies { from: 5, to: 5 }),
+                        has: Some(virtax_machine::proto::Has {
+                            architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                            interrupt_controllers: Vec::new()
+                        }),
                     })),
                 },
             ),

@@ -489,6 +489,7 @@ pub(super) async fn hand_over_shaped(
                 name: "root".into(),
                 volume: format!("{name}.root").as_str().into(),
             }],
+            begin: None,
         },
     )
     .await;

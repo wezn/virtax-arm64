@@ -789,6 +789,10 @@ impl Staged {
                 at: worker_at.to_string(),
                 kind: cluster::NodeKind::Worker as i32,
                 applies: Some(virtax_cluster::APPLIES),
+                has: Some(virtax_machine::proto::Has {
+                    architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                    interrupt_controllers: Vec::new(),
+                }),
             }))
             .await;
         staged
@@ -1035,6 +1039,7 @@ impl Staged {
                 made: None,
                 start: Some(model::Start {
                     from: Some(model::start::From::Efi(model::FromEfi {
+                        architecture: None,
                         disk,
                         size: Some(model::Size {
                             cpus: 1,

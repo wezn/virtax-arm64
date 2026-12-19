@@ -377,6 +377,7 @@ async fn moves_bytes_between_the_vmm_and_init() {
             nets: Vec::new(),
         }),
         fittings: Some(Fittings {
+            interrupt_controller: virtax_vmm::proto::saved::InterruptController::GicV3.into(),
             seen: None,
             boot: Some(fittings::Boot::Kernel(KernelBoot {
                 kernel,

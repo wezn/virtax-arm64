@@ -1,9 +1,7 @@
-use std::process::Command;
-
 use crate::spec::ClusterSpec;
 use crate::up::{
-    ANSWERS, LARGEST_SEGMENT, RAISE_AFTER, ReleaseManifest, Strict, USAGE_REPORTS, sets_answers,
-    strict_check, strict_keys, unknown_to,
+    ANSWERS, Known, LARGEST_SEGMENT, RAISE_AFTER, ReleaseManifest, Strict, USAGE_REPORTS,
+    sets_answers, strict_keys, strict_refusals, unknown_to,
 };
 
 const EXAMPLE: &str = include_str!("../cluster.example.toml");
@@ -26,42 +24,132 @@ fn answers() -> Strict {
         .expect("answers is a key older nodes refuse")
 }
 
-/// What a node's answers check says when the release stamp of its role
-/// reads `installed`, or is missing when none. The stamp is read through a
-/// stand-in `head`, so nothing on this host is read.
-fn checked(installed: Option<&str>) -> (bool, String) {
-    let cat = match installed {
-        Some(release) => format!("head() {{ echo {release}; }}"),
-        None => "head() { return 1; }".to_owned(),
-    };
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "{cat}\n{}",
-            strict_check(&answers(), "worker", "r2")
-        ))
-        .output()
-        .expect("sh runs");
-    (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+/// A manifest of release `version` that knows `knows`.
+fn manifest(version: &str, knows: &[&str]) -> ReleaseManifest {
+    serde_json::from_value(serde_json::json!({
+        "version": version,
+        "guest_library": "g",
+        "knows": knows,
+    }))
+    .expect("a manifest")
+}
+
+/// What 0.1.13's published manifest knows; 0.1.14's knows own.api_listen beside it.
+const KNOWN_BY_0_1_13: &[&str] = &[
+    "ranges.answers",
+    "ranges.largest_segment",
+    "common.raise_after",
+    "common.usage_reports",
+    "own.evpn",
+    "common.reserved",
+];
+
+fn known_by_0_1_14() -> Vec<&'static str> {
+    [KNOWN_BY_0_1_13, &["own.api_listen"]].concat()
+}
+
+/// What the preflight refuses of a node `ctl-0` reached at ubuntu@203.0.113.5 that runs `installed`, for the target
+/// release `version`, when the releases its nodes run say `known`.
+fn refused(spec: &str, installed: Option<&str>, version: &str, known: &Known) -> Vec<String> {
+    let spec = ClusterSpec::parse(spec).expect("the cluster file");
+    strict_refusals(
+        &strict_keys(&spec),
+        &[(
+            "ctl-0".to_owned(),
+            "ubuntu@203.0.113.5".to_owned(),
+            installed.map(str::to_owned),
+        )],
+        version,
+        known,
+    )
+}
+
+fn with_raise_after() -> String {
+    EXAMPLE.replacen("# raise_after = 3600", "raise_after = 600\n#", 1)
+}
+
+fn with_api_listen() -> String {
+    EXAMPLE.replacen("# api_listen = ", "api_listen = ", 1)
+}
+
+fn refusal(release: &str, sets: &str, version: &str, key: &str) -> String {
+    format!(
+        "preflight failed on node 'ctl-0' (ubuntu@203.0.113.5): this node runs release {release}, and {sets}, which a node of an older release refuses: it reads its configuration strictly and does not start with a key it does not know. Install release {version} on every node without {key} first, then set {key}"
     )
 }
 
 #[test]
-fn a_node_of_an_older_release_is_refused_while_the_cluster_file_sets_answers() {
-    let (passed, said) = checked(Some("r1"));
-    assert!(!passed);
+fn a_node_on_0_1_14_is_taken_by_a_newer_release_with_raise_after_set() {
+    let known = Known::from([(
+        "0.1.14".to_owned(),
+        Ok(manifest("0.1.14", &known_by_0_1_14())),
+    )]);
+    assert!(refused(&with_raise_after(), Some("0.1.14"), "0.1.15", &known).is_empty());
+    let dated = "0.0.0-20261219.g1418188fe9dd";
+    let known = Known::from([(dated.to_owned(), Ok(manifest(dated, &known_by_0_1_14())))]);
+    assert!(
+        refused(
+            &with_raise_after(),
+            Some(dated),
+            "0.0.0-20261219.gae6617cc4bce",
+            &known
+        )
+        .is_empty(),
+        "a dated build that knows the key is not refused for being older"
+    );
+}
+
+#[test]
+fn a_node_on_0_1_13_is_refused_with_api_listen_set_and_taken_with_raise_after_alone() {
+    assert_ne!(
+        with_api_listen(),
+        EXAMPLE,
+        "the starter shows api_listen, commented"
+    );
+    let known = Known::from([("0.1.13".to_owned(), Ok(manifest("0.1.13", KNOWN_BY_0_1_13)))]);
     assert_eq!(
-        said,
-        "this node runs release r1, and cluster.ranges sets answers, which a node of an older release refuses: it reads its configuration strictly and does not start with a key it does not know. Install release r2 on every node without answers first, then set answers"
+        refused(&with_api_listen(), Some("0.1.13"), "0.1.15", &known),
+        [refusal(
+            "0.1.13",
+            "a control node sets api_listen",
+            "0.1.15",
+            "api_listen"
+        )]
+    );
+    assert!(refused(&with_raise_after(), Some("0.1.13"), "0.1.15", &known).is_empty());
+}
+
+#[test]
+fn a_node_whose_release_s_manifest_cannot_be_read_is_refused_as_before() {
+    let known = Known::from([(
+        "0.1.14".to_owned(),
+        Err("failed to fetch https://releases.example.com/virtax/0.1.14/manifest.json".to_owned()),
+    )]);
+    assert_eq!(
+        refused(&with_raise_after(), Some("0.1.14"), "0.1.15", &known),
+        [refusal(
+            "0.1.14",
+            "cluster sets raise_after",
+            "0.1.15",
+            "raise_after"
+        )]
+    );
+    assert_eq!(
+        refused(&with_raise_after(), Some("0.1.14"), "0.1.15", &Known::new()),
+        [refusal(
+            "0.1.14",
+            "cluster sets raise_after",
+            "0.1.15",
+            "raise_after"
+        )],
+        "a release not looked up is refused too"
     );
 }
 
 #[test]
 fn a_node_of_the_release_itself_or_with_none_installed_passes() {
-    assert_eq!(checked(Some("r2")), (true, String::new()));
-    assert_eq!(checked(None), (true, String::new()));
+    assert!(refused(&with_raise_after(), Some("0.1.15"), "0.1.15", &Known::new()).is_empty());
+    assert!(refused(&with_raise_after(), None, "0.1.15", &Known::new()).is_empty());
 }
 
 #[test]
@@ -151,18 +239,22 @@ fn a_cluster_file_that_caps_segments_needs_a_release_that_knows_the_key() {
         unknown_to(&keys[1], "r2"),
         "cluster.ranges sets largest_segment, and release r2 does not say it knows the key: a node reads its configuration strictly and does not start with a key it does not know; install a release that knows it, or leave largest_segment out"
     );
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "head() {{ echo r1; }}\n{}",
-            strict_check(&keys[1], "ingress", "r3")
-        ))
-        .output()
-        .expect("sh runs");
-    assert!(!output.status.success());
+    let known = Known::from([("r1".to_owned(), Ok(manifest("r1", &[ANSWERS])))]);
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr).trim(),
-        "this node runs release r1, and cluster.ranges sets largest_segment, which a node of an older release refuses: it reads its configuration strictly and does not start with a key it does not know. Install release r3 on every node without largest_segment first, then set largest_segment"
+        strict_refusals(
+            &keys,
+            &[(
+                "ingress-0".to_owned(),
+                "ubuntu@192.0.2.11".to_owned(),
+                Some("r1".to_owned())
+            )],
+            "r3",
+            &known
+        ),
+        [
+            "preflight failed on node 'ingress-0' (ubuntu@192.0.2.11): this node runs release r1, and cluster.ranges sets largest_segment, which a node of an older release refuses: it reads its configuration strictly and does not start with a key it does not know. Install release r3 on every node without largest_segment first, then set largest_segment"
+        ],
+        "only the key the running release does not know"
     );
 }
 

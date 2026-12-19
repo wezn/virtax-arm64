@@ -428,6 +428,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         let creating = |disk: &str| machine::CreateRequest {
             start: Some(Start {
                 from: Some(start::From::Oci(Box::new(FromOci {
+                    interrupt_controller: None,
                     disk: disk.to_owned(),
                     size: Some(Size {
                         cpus: 1,
@@ -976,6 +977,7 @@ async fn a_nets_rules_counted_by_their_ports_and_its_names_are_limited_where_eve
         let oci = |counted: u32| machine::CreateRequest {
             start: Some(Start {
                 from: Some(start::From::Oci(Box::new(FromOci {
+                    interrupt_controller: None,
                     disk: disk.id.clone(),
                     size: Some(Size {
                         cpus: 1,
@@ -1599,6 +1601,7 @@ async fn a_most_that_gives_one_half_lets_that_half_grow_and_keeps_the_other_at_i
                 .create(machine::CreateRequest {
                     start: Some(Start {
                         from: Some(start::From::Oci(Box::new(FromOci {
+                            interrupt_controller: None,
                             disk: disk.id,
                             size: Some(Size {
                                 cpus: 1,
@@ -1978,6 +1981,7 @@ async fn machines_are_answered_through_the_services_in_the_order_they_were_made(
                 .create(machine::CreateRequest {
                     start: Some(Start {
                         from: Some(start::From::Oci(Box::new(FromOci {
+                            interrupt_controller: None,
                             disk: disk.id.clone(),
                             size: Some(Size {
                                 cpus: 1,

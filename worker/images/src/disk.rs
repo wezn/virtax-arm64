@@ -13,7 +13,7 @@ use virtax_storage::engine::{
 
 use crate::{
     Credentials, EmptyError, FinishError, ImageDigest, ImageError, ImageName, ImageSays, Public,
-    Reach, Sink, UrlError, convert, empty, finish, from_url,
+    Reach, Sink, UrlError, convert_for, empty, finish, from_url,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +26,9 @@ pub enum Source {
         digest: ImageDigest,
         credentials: Option<Credentials>,
         size: u64,
+        /// The architecture of the machine the disk is for, whose variant of
+        /// the image it holds.
+        architecture: crate::Architecture,
     },
     Url {
         url: String,
@@ -159,9 +162,17 @@ fn write(
             digest,
             credentials,
             size,
+            architecture,
         } => {
             let reach = Reach::Public(public.clone());
-            let converted = convert(image, digest, credentials.as_ref(), &reach, &mut file)?;
+            let converted = convert_for(
+                image,
+                digest,
+                credentials.as_ref(),
+                &reach,
+                *architecture,
+                &mut file,
+            )?;
             drop(file);
             finish(path, *size)?;
             Ok((Some(converted.says), length(path)?))

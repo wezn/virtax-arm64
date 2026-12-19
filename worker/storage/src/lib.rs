@@ -12,6 +12,8 @@ mod pools;
 #[doc(hidden)]
 pub mod vhost;
 #[cfg(feature = "testing")]
+pub use vhost::ending as vhost_ending;
+#[cfg(feature = "testing")]
 pub use vhost::reserve_for_tests;
 mod wire;
 

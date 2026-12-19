@@ -29,65 +29,91 @@ here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../.." && pwd)
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
 kernels="6.8 6.17 7.0"
-arch=$(uname -m)
-# The pinned virtme-ng wheel ships an x86-64 init binary even on ARM64.
-# Its shell init works with the native tools in the shared root.
-init=()
-case "$arch" in
-    x86_64) ;;
-    aarch64) init=(--no-virtme-ng-init) ;;
-    *) echo "in-stock-vm: unsupported host architecture $arch" >&2; exit 1 ;;
-esac
+default=6.8
+# On an arm64 host the kernels are the arm64 builds of the same two series: 6.8 is not among them, the host module
+# needing 6.17 or later there.
+if [ "$(uname -m)" = aarch64 ]; then
+    kernels="6.17 7.0"
+    default=6.17
+fi
 
 usage() {
     sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
-# The packages of a kernel series, as Launchpad names them, each with its sha256; sets version and packages.
+# The packages of a kernel series, as Launchpad names them, each with its sha256; sets version and packages. The
+# arm64 ones are the same series' arm64 builds, their sha256 as Ubuntu's signed archive index gives them.
 choose() {
-    case "$arch:$1" in
-    x86_64:6.8)
+    if [ "$(uname -m)" = aarch64 ]; then
+        choose_arm64 "$1"
+        return
+    fi
+    case "$1" in
+    6.8)
         version=6.8.0-155
         packages="linux-image-$version-generic_$version.155_amd64.deb:eab1d540837a2c00ef51d32292eeaebff4513356c8de77de90889c989b1723fd
 linux-modules-$version-generic_$version.155_amd64.deb:724188657b98fa17f6d7119d19bacdc51128865e01434a7578255f8a92d0fee8
 linux-modules-extra-$version-generic_$version.155_amd64.deb:e16dad6c29516913092289d544d9a396ee1b2ff3e869d9e09c89dd17624c73a4"
         ;;
-    x86_64:6.17)
+    6.17)
         version=6.17.0-42
         packages="linux-image-unsigned-$version-generic_$version.42_amd64.deb:45b7e98dbad83c111a46129512071edb2793ced0f06db10f8fa3f318b57ea18a
 linux-modules-$version-generic_$version.42_amd64.deb:7a04e0295f578c191f6559ef2e36b47470e5127190abdad2164f84cbca5e677d
 linux-modules-extra-$version-generic_$version.42_amd64.deb:00af4cb0f0240518c401f84dbee6f0a3135c19f56ebf7aad5833a1e5a5e3a031"
         ;;
-    x86_64:7.0)
+    7.0)
         version=7.0.0-44
         packages="linux-image-unsigned-$version-generic_$version.44~24.04.1_amd64.deb:28f2944a2c66e472e65d3160113f3055ae467fb4a600008e4180cb01bcd4d10e
 linux-modules-$version-generic_$version.44~24.04.1_amd64.deb:17c1f3a8d3f8e8b0a7fac53939fb90066e2f7a8cd576413e6264d99fa1152683"
-        ;;
-    aarch64:6.8)
-        version=6.8.0-155
-        packages="linux-image-$version-generic_$version.155_arm64.deb:0f9404069dc2cf485093e1a976b1efe627a67569f6dafaed72cc81dad6d6c8ee
-linux-modules-$version-generic_$version.155_arm64.deb:55ef059894d12e08c128676ec099011913e1dc15a68cf70e7a06bb0c242e51cd
-linux-modules-extra-$version-generic_$version.155_arm64.deb:802e3ed980abb2f8148235c4ebff36c338f6d6549d86b2bfcb3a3ce128253ae2"
-        ;;
-    aarch64:6.17)
-        version=6.17.0-42
-        packages="linux-image-unsigned-$version-generic_$version.42_arm64.deb:d8115066234d9582175118b1f04f84d0513fdd9d655d1d724ddf5e2acd97ac49
-linux-modules-$version-generic_$version.42_arm64.deb:35b21b29d3d3d67eaaae9af398eff4e1b0d2eac8691b74ac7bd164da0602b744
-linux-modules-extra-$version-generic_$version.42_arm64.deb:9adf64142e645f39d0bc5776a03148dfadb30a7f80a3f8b6f834af79c71d2305"
-        ;;
-    aarch64:7.0)
-        version=7.0.0-44
-        packages="linux-image-unsigned-$version-generic_$version.44~24.04.1_arm64.deb:fa46ed1dc9e13d1c15772122e2cf18622e8cf0aa27b280f6fcb1ccfa196d9048
-linux-modules-$version-generic_$version.44~24.04.1_arm64.deb:27cdb8fd11379b622264b224b1f59ae7ecf2b27f387b6a2d0e4a383eae9c3688"
         ;;
     *) usage ;;
     esac
 }
 
+choose_arm64() {
+    case "$1" in
+    6.17)
+        version=6.17.0-42
+        packages="linux-image-unsigned-$version-generic_$version.42_arm64.deb:d8115066234d9582175118b1f04f84d0513fdd9d655d1d724ddf5e2acd97ac49
+linux-modules-$version-generic_$version.42_arm64.deb:35b21b29d3d3d67eaaae9af398eff4e1b0d2eac8691b74ac7bd164da0602b744
+linux-modules-extra-$version-generic_$version.42_arm64.deb:9adf64142e645f39d0bc5776a03148dfadb30a7f80a3f8b6f834af79c71d2305"
+        ;;
+    7.0)
+        version=7.0.0-44
+        packages="linux-image-unsigned-$version-generic_$version.44~24.04.1_arm64.deb:fa46ed1dc9e13d1c15772122e2cf18622e8cf0aa27b280f6fcb1ccfa196d9048
+linux-modules-$version-generic_$version.44~24.04.1_arm64.deb:27cdb8fd11379b622264b224b1f59ae7ecf2b27f387b6a2d0e4a383eae9c3688"
+        ;;
+    6.8)
+        echo "in-stock-vm: an arm64 host boots 6.17 and 7.0; the host module needs 6.17 or later there" >&2
+        exit 2
+        ;;
+    *) usage ;;
+    esac
+}
+
+# An arm64 kernel of Ubuntu's may come as an EFI zboot image, a compressed Image inside a PE stub, which QEMU boots
+# only from 9.1 on: the Image is taken out of it, by the offset, size and compression its header gives.
+unzboot() {
+    local image=$1 offset size kind
+    [ "$(dd if="$image" bs=1 skip=4 count=4 2>/dev/null)" = zimg ] || return 0
+    offset=$(od -An -tu4 -j8 -N4 "$image" | tr -d ' ')
+    size=$(od -An -tu4 -j12 -N4 "$image" | tr -d ' ')
+    kind=$(dd if="$image" bs=1 skip=24 count=8 2>/dev/null | tr -d '\0')
+    case "$kind" in
+    zstd) tail -c +"$((offset + 1))" "$image" | head -c "$size" | zstd -dq >"$image.Image" ;;
+    gzip) tail -c +"$((offset + 1))" "$image" | head -c "$size" | gzip -dc >"$image.Image" ;;
+    *)
+        echo "in-stock-vm: $image is a zboot image compressed with ${kind:-nothing it names}, which this does not take out" >&2
+        exit 1
+        ;;
+    esac
+    mv "$image.Image" "$image"
+}
+
 # The kernel and its modules, unpacked once beside each other as vng takes them: boot/vmlinuz-* and lib/modules/*.
 fetch() {
-    kernel=$cache/stock-$arch-$version
+    kernel=$cache/stock-$version
     [ -f "$kernel/ready" ] && return
     rm -rf "$kernel" "$kernel.part"
     mkdir -p "$kernel.part" "$cache"
@@ -99,6 +125,7 @@ fetch() {
         dpkg-deb -x "$cache/$package" "$kernel.part"
     done <<<"$packages"
     chmod 644 "$kernel.part/boot/vmlinuz-$version-generic"
+    [ "$(uname -m)" != aarch64 ] || unzboot "$kernel.part/boot/vmlinuz-$version-generic"
     depmod -b "$kernel.part" "$version-generic"
     touch "$kernel.part/ready"
     mv "$kernel.part" "$kernel"
@@ -114,7 +141,7 @@ run() {
     # off, which a caller that runs this unguarded has on.
     local errexit=${-//[^e]/}
     set +e
-    vng "${init[@]}" --run "$kernel/boot/vmlinuz-$version-generic" --user root --cpus "${VIRTAX_TRY_CPUS:-4}" \
+    vng --run "$kernel/boot/vmlinuz-$version-generic" --user root --cpus "${VIRTAX_TRY_CPUS:-4}" \
         --memory "${VIRTAX_TRY_MEMORY:-4096}M" -- "$inside" 2>&1 </dev/null |
         grep -v -e '^WARNING: stdin/stdout/stderr not accessible' -e '^If full redirection is needed' \
             -e "^script -q -c 'vng" -e '^(or use tmux/screen)' | tee "$said"
@@ -133,7 +160,7 @@ built() {
     sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'
 }
 
-series=6.8
+series=$default
 if [ "${1:-}" = --kernel ]; then
     series=${2:-}
     shift 2 || usage
@@ -146,6 +173,8 @@ for program in vng virtme-run; do
     }
 done
 [ -e /dev/kvm ] || { echo "in-stock-vm: this machine has no /dev/kvm" >&2; exit 1; }
+# A user who cannot open /dev/kvm gets a machine emulated without it, minutes to boot in place of seconds: said.
+[ -w /dev/kvm ] || echo "in-stock-vm: $(id -un) cannot open /dev/kvm, so the machine is emulated and slow (run it with sudo, or join the kvm group)" >&2
 
 cd "$repository"
 case "$1" in

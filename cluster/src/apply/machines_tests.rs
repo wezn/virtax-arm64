@@ -24,6 +24,10 @@ fn cluster() -> State {
             at: String::from("10.0.0.1"),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     ));
     done(apply_to(
@@ -94,6 +98,7 @@ fn made_on(state: &mut State, id: &str, address: Option<&str>, worker: &str) -> 
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk,
                     size: Some(model::Size {
                         cpus: 1,
@@ -313,6 +318,10 @@ fn a_pass_that_stops_a_hibernated_machine_and_has_one_waiting_settles_both_as_be
             at: String::from("10.0.0.2"),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     ));
     done(apply_to(
@@ -409,6 +418,10 @@ fn roomy(state: &mut State, worker: &str, at: &str) {
             at: String::from(at),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     ));
     done(apply_to(
@@ -496,6 +509,7 @@ fn a_change_that_writes_a_machine_in_place_answers_the_machine_as_it_wrote_it() 
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk: String::from("mch_e-disk"),
                     size: Some(size()),
                 })),
@@ -512,6 +526,7 @@ fn a_change_that_writes_a_machine_in_place_answers_the_machine_as_it_wrote_it() 
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                    interrupt_controller: None,
                     disk: String::from("mch_o-disk"),
                     size: Some(size()),
                     inside: Some(model::Inside {

@@ -157,6 +157,11 @@ fn keep(done: Reading, holding: &mut Holding) {
 }
 
 /// Reads every function of a disassembly.
+///
+/// Known limit: a symbol in the middle of a function is read as a function
+/// of its own, so two halves of one frame are judged apart; a NAME.cold part
+/// is the one kind of part counted with its function. The same holds for
+/// read_arm64.
 pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
     let arm64 = disassembly
         .lines()
@@ -425,9 +430,144 @@ fn displacement(text: &str) -> Option<i64> {
     Some(if negative { -signed } else { signed })
 }
 
-/// Known limit: a symbol in the middle of a function is read as a function
-/// of its own, so two halves of one frame are judged apart; a NAME.cold part
-/// is the one kind of part counted with its function.
+/// How one arm64 instruction moves the stack pointer, from its text with the
+/// spaces and the comment dropped (`subsp,sp,#0x40`, `stpx29,x30,[sp,#-48]!`).
+fn arm64_move(instruction: &str) -> Move {
+    // A pre-indexed store with write-back below the stack pointer: the
+    // frame's first step on arm64 (stp x29, x30, [sp, #-N]!).
+    if let Some(offset) = instruction
+        .split_once("[sp,#-")
+        .and_then(|(_, rest)| rest.strip_suffix("]!"))
+    {
+        return arm64_immediate(offset).map_or(Move::Unknown, Move::Down);
+    }
+    let Some((mnemonic, operands)) = instruction.split_once("sp,") else {
+        return Move::None;
+    };
+    // Only a write to sp itself counts: its first operand.
+    if mnemonic.contains(',') || mnemonic.contains('[') || mnemonic.is_empty() {
+        return Move::None;
+    }
+    match mnemonic {
+        "sub" | "add" => {
+            let Some(amount) = operands.strip_prefix("sp,#") else {
+                // The frame pointer put back (add sp, x29, #N) moves up; a
+                // move by a register is by an amount the text does not say.
+                return if operands.starts_with("x29,") {
+                    Move::None
+                } else {
+                    Move::Unknown
+                };
+            };
+            let (negative, amount) = match amount.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, amount),
+            };
+            let Some(bytes) = arm64_immediate(amount) else {
+                return Move::Unknown;
+            };
+            if (mnemonic == "sub") != negative {
+                Move::Down(bytes)
+            } else {
+                Move::None
+            }
+        }
+        "mov" if operands == "x29" => Move::None,
+        _ => Move::Unknown,
+    }
+}
+
+/// An arm64 immediate as objdump writes it: `0x40` or `64`, with `,lsl#12`.
+fn arm64_immediate(text: &str) -> Option<u64> {
+    let (number, shift) = match text.split_once(",lsl#") {
+        Some((number, shift)) => (number, shift.parse::<u32>().ok()?),
+        None => (text, 0),
+    };
+    let value = match number.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16).ok()?,
+        None => number.parse::<u64>().ok()?,
+    };
+    value.checked_shl(shift)
+}
+
+/// Reads every function of an arm64 disassembly (objdump or llvm-objdump,
+/// `-d --no-show-raw-insn`): each function's moves of the stack pointer down,
+/// added up, a part named NAME.cold counted with NAME. arm64 has no push: a
+/// frame is made by `sub sp` and by pre-indexed stores with write-back.
+pub fn read_arm64(disassembly: &str) -> Result<Frames, Unreadable> {
+    let mut functions = 0;
+    let mut holding = Holding::new();
+    let mut current: Option<(String, u64)> = None;
+    let done = |name: String, moved: u64, holding: &mut Holding| {
+        let held = holding.entry(whole_name(&name).to_owned()).or_default();
+        held.0 = held.0.saturating_add(moved);
+    };
+    for line in disassembly.lines() {
+        if let Some(name) = line
+            .strip_suffix(">:")
+            .and_then(|head| head.split_once(" <"))
+            .map(|(_, name)| name)
+        {
+            if let Some((name, moved)) = current.take() {
+                done(name, moved, &mut holding);
+            }
+            functions += 1;
+            current = Some((name.to_owned(), 0));
+            continue;
+        }
+        let Some((name, moved)) = current.as_mut() else {
+            continue;
+        };
+        let Some((address, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let address = address.trim();
+        if address.is_empty() || !address.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let instruction: String = rest
+            .split("//")
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect();
+        match arm64_move(&instruction) {
+            Move::Down(bytes) => *moved = moved.saturating_add(bytes),
+            Move::None | Move::Push => {}
+            Move::Unknown => {
+                return Err(Unreadable(format!(
+                    "{name} moves the stack pointer by an amount that cannot be read: {}",
+                    rest.trim()
+                )));
+            }
+        }
+    }
+    if let Some((name, moved)) = current.take() {
+        done(name, moved, &mut holding);
+    }
+    if functions == 0 {
+        return Err(Unreadable(
+            "no function was read: the disassembly is not in a form this build knows".into(),
+        ));
+    }
+    let moving = holding.values().filter(|(moved, _)| *moved > 0).count();
+    if moving == 0 {
+        return Err(Unreadable(format!(
+            "{functions} functions were read and none moves the stack pointer: the disassembly is not in the form this build reads (arm64's)"
+        )));
+    }
+    let taken = holding
+        .into_iter()
+        .map(|(name, (moved, _))| (name, moved))
+        .filter(|(_, bytes)| *bytes > 0)
+        .collect();
+    Ok(Frames {
+        functions,
+        taken,
+        moving,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,5 +837,64 @@ mod tests {
     #[test]
     fn a_text_with_no_function_is_refused() {
         assert!(frames_of("not a disassembly\n").is_err());
+    }
+
+    const ARM64: &str = "\n\
+0000000000000000 <virtax_small>:\n\
+   0:\tpaciasp\n\
+   4:\tstp\tx29, x30, [sp, #-32]!\n\
+   8:\tmov\tx29, sp\n\
+   c:\tldp\tx29, x30, [sp], #32\n\
+  10:\tret\n\
+\n\
+0000000000000014 <virtax_large>:\n\
+  14:\tstp\tx29, x30, [sp, #-16]!\n\
+  18:\tmov\tx29, sp\n\
+  1c:\tsub\tsp, sp, #0x1, lsl #12\n\
+  20:\tsub\tsp, sp, #0x40\n\
+  24:\tstr\tx0, [sp, #8]\n\
+  28:\tmov\tsp, x29\n\
+  2c:\tldp\tx29, x30, [sp], #16\n\
+  30:\tret\n\
+\n\
+0000000000000034 <virtax_large.cold>:\n\
+  34:\tsub\tsp, sp, #16\t// =16\n\
+  38:\tadd\tsp, sp, #16\n\
+\n\
+000000000000003c <virtax_leaf>:\n\
+  3c:\tadd\tx0, x0, #1\n\
+  40:\tret\n";
+
+    #[test]
+    fn arm64_frames_are_read_from_sub_and_write_back_stores() {
+        let read = read_arm64(ARM64).expect("readable");
+        assert_eq!(read.functions, 4);
+        assert_eq!(
+            read.taken,
+            vec![
+                ("virtax_large".to_owned(), 16 + 4096 + 64 + 16),
+                ("virtax_small".to_owned(), 32),
+            ]
+        );
+        assert_eq!(read.larger(), vec![("virtax_large".to_owned(), 4192)]);
+    }
+
+    #[test]
+    fn an_arm64_move_by_a_register_cannot_be_read() {
+        for unknown in [
+            "sub\tsp, sp, x1",
+            "mov\tsp, x0",
+            "and\tsp, x9, #0xfffffffffffffff0",
+        ] {
+            let text = format!(
+                "0000000000000000 <virtax_f>:\n   0:\tstp\tx29, x30, [sp, #-16]!\n   4:\t{unknown}\n"
+            );
+            assert!(read_arm64(&text).is_err(), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn an_arm64_disassembly_with_no_frame_is_refused() {
+        assert!(read_arm64("0000000000000000 <virtax_leaf>:\n   0:\tret\n").is_err());
     }
 }

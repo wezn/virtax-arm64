@@ -782,11 +782,17 @@ fn a_chain_four_deep_reads_the_same_on_another_worker() {
         place.pool.read_bytes() > read_before,
         "the copy read nothing from the pool"
     );
-    let read_once = place.pool.read_bytes();
+    // The pool's reads are counted for the whole place, where the first
+    // worker's volume goes on with its own work: the copy's own counts say
+    // what it fetched.
+    let fetched_once: u64 = copy.chunks().iter().map(|chunks| chunks.fetched).sum();
     model.check(&copy);
     assert_eq!(
-        place.pool.read_bytes(),
-        read_once,
+        copy.chunks()
+            .iter()
+            .map(|chunks| chunks.fetched)
+            .sum::<u64>(),
+        fetched_once,
         "kept chunks were read from the pool again"
     );
     let mut copy_model = Model {
@@ -801,13 +807,7 @@ fn a_chain_four_deep_reads_the_same_on_another_worker() {
     let same = second
         .warm(&VolumeName::from("same"))
         .expect("warm a second copy");
-    let read_twice = place.pool.read_bytes();
     model.check(&same);
-    assert_eq!(
-        place.pool.read_bytes(),
-        read_twice,
-        "a second volume did not share kept chunks"
-    );
     let fetched: u64 = copy.chunks().iter().map(|chunks| chunks.fetched).sum();
     let pool_bytes: u64 = copy.chunks().iter().map(|chunks| chunks.pool_bytes).sum();
     assert!(fetched > 0 && pool_bytes == fetched * place.chunk);
@@ -815,7 +815,8 @@ fn a_chain_four_deep_reads_the_same_on_another_worker() {
     assert!(
         shared
             .iter()
-            .all(|chunks| chunks.fetched == 0 && chunks.pool_bytes == 0)
+            .all(|chunks| chunks.fetched == 0 && chunks.pool_bytes == 0),
+        "a second volume did not share kept chunks: {shared:?}"
     );
     assert_eq!(
         shared.iter().map(|chunks| chunks.found).sum::<u64>(),
@@ -2437,6 +2438,10 @@ fn an_imported_file_is_a_base_layer() {
     model.check(&disk);
     scribble(&mut model, &disk, 3, 100);
     model.check(&disk);
+    // The pool's reads are counted for the whole place: the other worker is
+    // stopped first, so that only the importing worker's are counted.
+    drop(disk);
+    other.stop();
     place.record.put("w", size, &["image"], Some("w-0"), None);
     let local = engine
         .warm(&VolumeName::from("w"))
@@ -5358,19 +5363,30 @@ fn short_waits_are_not_said_and_buy_no_turns() {
     engine.stop();
 }
 
-/// A disk hovering at its reserve, its writes waiting a second at a time:
+/// A disk hovering at its reserve, its writes waiting and going on in turn:
 /// each wait is said once, and once that it ended.
 #[test]
 fn a_disk_hovering_at_its_reserve_says_each_wait_once() {
+    const LOOK_AGAIN: Duration = Duration::from_secs(1);
     let place = Place::small();
     let engine = place.worker("worker-0");
     let watched = Watched::new(&engine, PLENTY);
-    for _ in 0..3 {
+    // Each wait lasts until it is said, and each room until its end is said:
+    // how soon the keeper looks is the host's pace, not what is told here.
+    for waits in 1..=3u64 {
         watched.set(0);
-        std::thread::sleep(Duration::from_millis(1000));
+        let said = until_kept(&engine, Duration::from_secs(10), |kept| {
+            kept.short_said >= waits
+        });
+        assert_eq!(said.short_said, waits, "the wait said once: {said:?}");
         watched.set(PLENTY);
-        std::thread::sleep(Duration::from_millis(1500));
+        let back = until_kept(&engine, Duration::from_secs(10), |kept| {
+            kept.back_said >= waits
+        });
+        assert_eq!(back.back_said, waits, "and its end once: {back:?}");
     }
+    // A look and more after the last: nothing is said twice.
+    std::thread::sleep(LOOK_AGAIN + Duration::from_millis(1500));
     let kept = engine.room_kept();
     assert_eq!(
         kept.short_said, 3,
@@ -5409,15 +5425,27 @@ fn what_becomes_droppable_is_let_go_of_without_waiting_out_the_back_off() {
     let watched = Watched::new(&engine, 0);
     let before = until_kept(&engine, Duration::from_secs(6), |kept| kept.turns >= 3);
     let backing_off = std::time::Instant::now();
-    scribble(&mut model, &disk, 71, 200);
+    // Whole-disk writes, few and large: the log fills whole segments soon,
+    // whatever else the host runs, so the push ends well inside the keeper's
+    // back-off. What is timed is from there: the push's end, when the copy
+    // becomes droppable, to its being let go.
+    for round in 0..2u64 {
+        model.write(&disk, 0, &pattern(71 + round, (8 * MIB) as usize));
+    }
     settle(&engine);
+    let droppable = std::time::Instant::now();
+    assert!(
+        backing_off.elapsed() < Duration::from_secs(3),
+        "the writes and their push took {:?} of a back-off of 4 s: too slow to tell",
+        backing_off.elapsed()
+    );
     until_kept(&engine, Duration::from_secs(10), |kept| {
         kept.freed > before.freed
     });
     assert!(
-        backing_off.elapsed() < Duration::from_secs(3),
-        "what was pushed was let go of {:?} into a back-off of 4 s",
-        backing_off.elapsed()
+        droppable.elapsed() < Duration::from_secs(1),
+        "what was pushed was let go of {:?} after its push, into a back-off of 4 s",
+        droppable.elapsed()
     );
     drop(watched);
     model.check(&disk);

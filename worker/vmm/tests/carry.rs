@@ -303,6 +303,7 @@ async fn a_machine_saved_while_paused_carries_on_from_its_state() {
         command_line.push_str(&format!(" virtax_address={address}"));
     }
     let fittings = Fittings {
+        interrupt_controller: fitting::InterruptController::GicV3,
         seen: None,
         boot: fitting::Boot::Kernel {
             kernel: kernel.into(),

@@ -224,6 +224,7 @@ fn take(
                 .collect(),
         }),
         fittings: Some(Fittings {
+            interrupt_controller: virtax_vmm::proto::saved::InterruptController::GicV3.into(),
             seen: None,
             boot: Some(fittings::Boot::Kernel(KernelBoot {
                 kernel: kernel.to_owned(),

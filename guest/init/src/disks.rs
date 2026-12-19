@@ -417,12 +417,28 @@ pub fn drop_into_image(devices: &Devices) -> io::Result<()> {
     Ok(())
 }
 
-pub fn mount_at(devices: &Devices, block: &str, at: &Path) -> io::Result<()> {
+pub fn mount_at(devices: &Devices, block: &str, at: &Path) -> io::Result<Mark> {
     let (mounted, disk) = devices.mount(block)?;
+    let number = {
+        let name = CString::new(disk.device.as_str())
+            .map_err(|_| other(format!("{} is not a name", disk.device)))?;
+        File::from(mount::open_at(devices.dev.as_fd(), &name, libc::O_PATH)?)
+            .metadata()?
+            .rdev()
+    };
     let place = place(at)?;
     mount::attach(mounted.as_fd(), &place)?;
+    let Some(id) = top(at) else {
+        // Attached but not to be found: taken off again, so that neither the
+        // machine nor a next begin finds it mounted with no mark.
+        let _ = detach(at);
+        return Err(other(format!(
+            "the disk mounted at {} cannot be found there",
+            at.display()
+        )));
+    };
     devices.grow(&disk, at);
-    Ok(())
+    Ok(Mark { id, disk: number })
 }
 
 #[derive(Debug)]
@@ -464,6 +480,97 @@ pub fn unmount(at: &Path) -> Result<Unmounted, Unmounting> {
     }
 }
 
+/// Takes the mount at `at` out of the tree at once, with nothing synced: for
+/// a disk that has left the machine, whose file system can write nothing.
+pub fn detach(at: &Path) -> io::Result<()> {
+    nix::mount::umount2(at, nix::mount::MntFlags::MNT_DETACH).map_err(io::Error::from)
+}
+
+/// What init knows of a disk it mounted: the mount's unique id (64 bits,
+/// never given to another mount, unlike mountinfo's first field, which the
+/// kernel gives again to the next mount once one goes) and the device number
+/// of the disk it was mounted from, so that it can tell later whether that
+/// very mount is still there and whether the disk has left, whatever else is
+/// mounted at the path or anywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    pub id: u64,
+    pub disk: u64,
+}
+
+const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+const SYS_STATMOUNT: libc::c_long = 457;
+const STATMOUNT_SB_BASIC: u64 = 1;
+
+/// The unique id of the mount a lookup of `at` reaches (its symbolic links
+/// followed), or None when `at` cannot be looked up.
+pub fn top(at: &Path) -> Option<u64> {
+    let at = CString::new(at.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statx writes into a zeroed statx that lives across the call.
+    let mut seen: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: statx with a C string and an out struct of the right type.
+    let done = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            at.as_ptr(),
+            0,
+            STATX_MNT_ID_UNIQUE,
+            &raw mut seen,
+        )
+    };
+    (done == 0 && seen.stx_mask & STATX_MNT_ID_UNIQUE != 0).then_some(seen.stx_mnt_id)
+}
+
+/// The request statmount(2) takes (struct mnt_id_req, as first published).
+#[repr(C)]
+struct MountRequest {
+    size: u32,
+    spare: u32,
+    id: u64,
+    want: u64,
+}
+
+/// Whether the mount whose unique id is `id` is still in this mount
+/// namespace: statmount(2) finds it, or answers ENOENT.
+pub fn there(id: u64) -> io::Result<bool> {
+    let request = MountRequest {
+        size: std::mem::size_of::<MountRequest>() as u32,
+        spare: 0,
+        id,
+        want: STATMOUNT_SB_BASIC,
+    };
+    let mut answer = [0u64; 512];
+    // SAFETY: statmount reads the request and writes at most the answer's
+    // size into it; both live across the call.
+    let done = unsafe {
+        libc::syscall(
+            SYS_STATMOUNT,
+            &raw const request,
+            answer.as_mut_ptr(),
+            std::mem::size_of_val(&answer),
+            0,
+        )
+    };
+    match done {
+        0 => Ok(true),
+        _ => match io::Error::last_os_error() {
+            error if error.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+            error => Err(error),
+        },
+    }
+}
+
+impl Devices {
+    /// The device number of the disk named `block` now, or None when the
+    /// machine has no such disk.
+    pub fn number(&self, block: &str) -> Option<u64> {
+        let device = self.device(block).ok()?;
+        let name = CString::new(device).ok()?;
+        let file = File::from(mount::open_at(self.dev.as_fd(), &name, libc::O_PATH).ok()?);
+        Some(file.metadata().ok()?.rdev())
+    }
+}
+
 pub fn let_go(at: &Path) -> io::Result<()> {
     let at = CString::new(at.as_os_str().as_bytes())
         .map_err(|_| other(format!("{} is not a path", at.display())))?;
@@ -493,6 +600,13 @@ pub fn turn(off: Off) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mount_is_there_by_its_unique_id_and_one_never_made_is_not() {
+        let root = top(Path::new("/")).expect("the root's mount has a unique id");
+        assert!(there(root).expect("statmount answers"));
+        assert!(!there(u64::MAX - 1).expect("statmount answers"));
+    }
 
     fn superblock(blocks: u64, log: u32, wide: bool) -> Vec<u8> {
         let mut superblock = vec![0u8; SUPERBLOCK];

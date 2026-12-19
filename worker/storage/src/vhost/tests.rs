@@ -831,10 +831,21 @@ fn until_seen(name: &str, wanted: (usize, usize), within: Duration) {
 }
 
 fn stuck(name: &std::ffi::CStr) -> (Ring, Arc<Gated>, Arc<super::Mapped>, (usize, usize)) {
+    stuck_as(name, false)
+}
+
+/// As [`stuck`], the request stuck in the disk a write when `write`.
+fn stuck_as(
+    name: &std::ffi::CStr,
+    write: bool,
+) -> (Ring, Arc<Gated>, Arc<super::Mapped>, (usize, usize)) {
     let block = Arc::new(Gated::default());
     let mapped = Arc::new(super::Mapped::default());
     let ring = ring_with(block.clone(), watcher(), name, mapped.clone());
-    read_request(&ring.memory, 0, 8);
+    match write {
+        true => ring.change(0, OUT, 8),
+        false => read_request(&ring.memory, 0, 8),
+    }
     ring.submit(1);
     while block.started.load(Ordering::SeqCst) < 1 {
         std::thread::sleep(Duration::from_millis(5));
@@ -876,6 +887,26 @@ fn a_vmm_gone_with_a_request_stuck_in_flight_has_its_machine_s_memory_let_go_at_
     );
 }
 
+/// As a stuck read, a write stuck in the disk (waiting for room, or behind
+/// the log's bound) holds nothing of the machine's memory: it is let go at
+/// once when the vmm goes.
+#[test]
+fn a_vmm_gone_with_a_write_stuck_in_flight_has_its_machine_s_memory_let_go_at_once() {
+    let (ring, block, _, (mapped, open)) = stuck_as(c"virtax-write-stuck", true);
+    let Ring {
+        frontend, serving, ..
+    } = ring;
+    drop(frontend);
+    until_seen(
+        "memfd:virtax-write-stuck",
+        (mapped - 1, open - 1),
+        Duration::from_secs(2),
+    );
+    assert!(!serving.is_finished(), "the write is still in flight");
+    block.open();
+    serving.join().unwrap().unwrap();
+}
+
 #[test]
 fn a_vmm_seen_gone_before_its_connection_ends_has_its_machine_s_memory_let_go_at_once() {
     let (ring, block, mapped_memory, (mapped, open)) = stuck(c"virtax-seen-gone");
@@ -892,3 +923,304 @@ fn a_vmm_seen_gone_before_its_connection_ends_has_its_machine_s_memory_let_go_at
 
 #[path = "broken.rs"]
 mod broken;
+
+/// A write kicked as the vmm takes the ring's base for a save, while the
+/// worker's disk is short of room: taken after the gate was forced, it is
+/// sent all the same once the queue stops taking, so the base is answered,
+/// the write in it, rather than the save waiting for room.
+#[test]
+fn a_write_taken_as_the_base_is_asked_is_answered_though_the_disk_is_short() {
+    let mut taken = 0;
+    for round in 0..60u32 {
+        let space = Arc::new(Space(AtomicU64::new(1 << 30)));
+        let block = Arc::new(Recorded::default());
+        let mut ring = ring(
+            block.clone(),
+            super::Watcher::start(space, super::BUDGET).unwrap(),
+        );
+        std::thread::sleep(ROOM);
+        ring.change(0, OUT, 8);
+        let (based, base) = channel();
+        let frontend = ring.frontend;
+        let stopping = std::thread::spawn(move || {
+            let _ = based.send(frontend.get_vring_base(0));
+            frontend
+        });
+        // Kicked while the base is being asked: some rounds it is taken
+        // before the gate is forced, some after.
+        std::thread::sleep(Duration::from_micros(u64::from(round % 10) * 20));
+        ring.memory
+            .write_obj(1u16, GuestAddress(AVAILABLE + 2))
+            .unwrap();
+        ring.kick.write(1).unwrap();
+        let answered = base.recv_timeout(Duration::from_secs(5));
+        assert!(
+            answered.is_ok(),
+            "round {round}: the base is answered, the write in it or not, not held for room"
+        );
+        ring.frontend = stopping.join().unwrap();
+        match answered {
+            Ok(Ok(1)) => {
+                assert_eq!(ring.status(0), 0, "round {round}");
+                assert_eq!(block.done(), ["write 4096"], "round {round}");
+                taken += 1;
+            }
+            Ok(Ok(0)) => assert!(block.done().is_empty(), "round {round}"),
+            other => {
+                panic!("round {round}: the base is answered, the write in it or not: {other:?}")
+            }
+        }
+        drop(ring.frontend);
+        ring.serving.join().unwrap().unwrap();
+    }
+    assert!(
+        taken > 0,
+        "some rounds took the write before the queue stopped"
+    );
+}
+
+/// A request at the gate that says what became of it.
+struct Told {
+    name: &'static str,
+    told: Arc<Mutex<Vec<String>>>,
+}
+
+impl super::room::Waiting for Told {
+    fn flush(&self) -> bool {
+        false
+    }
+
+    fn go(self: Box<Self>, done: Box<dyn FnOnce() + Send>) {
+        self.told
+            .lock()
+            .unwrap()
+            .push(format!("{} carried out", self.name));
+        done();
+    }
+
+    fn drop_unanswered(self: Box<Self>) {
+        self.told
+            .lock()
+            .unwrap()
+            .push(format!("{} dropped", self.name));
+    }
+}
+
+/// A session's end abandons its gate while the disk is short of room: what
+/// is held then, and what comes to the gate after, is dropped unanswered,
+/// and a force after it carries out nothing, as the machine's memory is no
+/// longer mapped. A gate not abandoned carries out what it holds when forced.
+#[test]
+fn an_abandoned_gate_carries_out_nothing_held_even_when_forced() {
+    let short =
+        super::Watcher::start(Arc::new(Space(AtomicU64::new(1 << 30))), super::BUDGET).unwrap();
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let request = |name| {
+        Box::new(Told {
+            name,
+            told: told.clone(),
+        }) as Box<dyn super::room::Waiting>
+    };
+    let saved = short.gate("saved".into(), || 0);
+    let ended = short.gate("ended".into(), || 0);
+    std::thread::sleep(ROOM);
+    assert!(saved.admit(request("saved")).is_none(), "held while short");
+    assert!(ended.admit(request("held")).is_none(), "held while short");
+    ended.abandon();
+    assert!(ended.admit(request("late")).is_none());
+    ended.force();
+    saved.force();
+    assert_eq!(
+        *told.lock().unwrap(),
+        ["held dropped", "late dropped", "saved carried out"]
+    );
+}
+
+/// A disk whose writes wait at a gate, then keep a copy of the bytes they
+/// were given: a copy taken late, as a write carried out after its session's
+/// memory may have been let go.
+#[derive(Default)]
+struct LateCopy {
+    open: Mutex<bool>,
+    opened: Condvar,
+    started: AtomicUsize,
+    copied: Mutex<Vec<Vec<u8>>>,
+}
+
+impl Block for LateCopy {
+    type Error = std::io::Error;
+
+    fn size(&self) -> u64 {
+        1 << 30
+    }
+
+    fn read(&self, _: u64, into: &mut [u8]) -> std::io::Result<()> {
+        into.fill(0);
+        Ok(())
+    }
+
+    fn write(&self, _: u64, data: &[u8]) -> std::io::Result<()> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.opened.wait(open).unwrap();
+        }
+        drop(open);
+        self.copied.lock().unwrap().push(data.to_vec());
+        Ok(())
+    }
+
+    fn write_zeroes(&self, _: u64, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn discard(&self, _: u64, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A vmm that goes while one of its machine's writes is being carried out:
+/// the disk is given the machine's bytes whole, never the zeroes the storage
+/// server's own memory holds once the machine's is let go.
+#[test]
+fn a_write_carried_out_as_its_session_ends_writes_the_machines_bytes() {
+    let block = Arc::new(LateCopy::default());
+    let ring = ring(block.clone(), watcher());
+    std::thread::sleep(ROOM);
+    ring.memory
+        .write_slice(&[0x5a; 4096], GuestAddress(ring.header(0) + 0x1000))
+        .unwrap();
+    ring.change(0, OUT, 8);
+    ring.submit(1);
+    while block.started.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let Ring {
+        frontend, serving, ..
+    } = ring;
+    drop(frontend);
+    std::thread::sleep(Duration::from_millis(100));
+    *block.open.lock().unwrap() = true;
+    block.opened.notify_all();
+    serving.join().unwrap().unwrap();
+    let copied = block.copied.lock().unwrap();
+    assert_eq!(copied.len(), 1);
+    assert!(
+        // The ring's status byte is the data's last: the bytes before it.
+        copied[0][..4095].iter().all(|byte| *byte == 0x5a),
+        "the disk was given the machine's bytes, not zeroes: {:?}",
+        &copied[0][..8]
+    );
+}
+
+/// A session of a volume that ends while one of its writes, copied, waits in
+/// the disk: the volume's next session starts its rings only once that write
+/// has reached the disk, so it can never land after the new session's.
+#[test]
+fn a_new_session_starts_only_once_the_writes_of_the_one_before_have_landed() {
+    let landing = Arc::new(super::Landing::default());
+    let block = Arc::new(Gated::default());
+    let first = ring_with(
+        block.clone(),
+        watcher(),
+        c"virtax-landing-first",
+        Arc::new(super::Mapped::of_volume(landing.clone())),
+    );
+    first.change(0, OUT, 8);
+    first.submit(1);
+    while block.started.load(Ordering::SeqCst) < 1 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let Ring {
+        frontend, serving, ..
+    } = first;
+    drop(frontend);
+    let (started, start) = channel();
+    let second = std::thread::spawn({
+        let block = block.clone();
+        move || {
+            let ring = ring_with(
+                block,
+                watcher(),
+                c"virtax-landing-second",
+                Arc::new(super::Mapped::of_volume(landing)),
+            );
+            // A message answered only once the server has handled every one
+            // before it, the ring's start among them.
+            ring.frontend.get_features().unwrap();
+            let _ = started.send(());
+            ring
+        }
+    });
+    assert!(
+        start.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the new session's ring waits for the write of the one before"
+    );
+    block.open();
+    start
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the new session's ring starts once the write has landed");
+    serving.join().unwrap().unwrap();
+    let second = second.join().unwrap();
+    drop(second.frontend);
+    second.serving.join().unwrap().unwrap();
+}
+
+/// A new session of a volume waiting for a write of the one before that
+/// never reaches the disk ends when the session is ended: its serve returns,
+/// its rings never started, while the write is still held.
+#[test]
+fn a_session_waiting_for_the_writes_before_it_ends_when_it_is_ended() {
+    let landing = Arc::new(super::Landing::default());
+    let block = Arc::new(Gated::default());
+    let first = ring_with(
+        block.clone(),
+        watcher(),
+        c"virtax-landing-held",
+        Arc::new(super::Mapped::of_volume(landing.clone())),
+    );
+    first.change(0, OUT, 8);
+    first.submit(1);
+    while block.started.load(Ordering::SeqCst) < 1 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let Ring {
+        frontend, serving, ..
+    } = first;
+    drop(frontend);
+    let mapped = Arc::new(super::Mapped::of_volume(landing));
+    let (started, start) = channel();
+    let second = std::thread::spawn({
+        let (block, mapped) = (block.clone(), mapped.clone());
+        move || {
+            let ring = ring_with(block, watcher(), c"virtax-landing-ended", mapped);
+            let _ = ring.frontend.get_features();
+            let _ = started.send(());
+            ring
+        }
+    });
+    assert!(
+        start.recv_timeout(Duration::from_millis(300)).is_err(),
+        "it waits"
+    );
+    mapped.let_go();
+    start
+        .recv_timeout(Duration::from_secs(5))
+        .expect("its end ends the wait");
+    let second = second.join().unwrap();
+    assert_eq!(mapped.rings(), 0, "no ring of it started");
+    drop(second.frontend);
+    // Its serve returns, whatever it says of the session.
+    let _ = second.serving.join().unwrap();
+    assert_eq!(
+        block.started.load(Ordering::SeqCst),
+        1,
+        "the held write is still held"
+    );
+    block.open();
+    serving.join().unwrap().unwrap();
+}

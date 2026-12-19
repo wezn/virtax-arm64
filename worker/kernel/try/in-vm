@@ -6,20 +6,22 @@ tree=${1:?usage: in-vm DIRECTORY-FROM-HEADERS}
 tree=$(cd "$tree" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../.." && pwd)
-arch=$("$here/guest-arch" "$tree")
-root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/$arch/alpine-minirootfs-3.24.4-$arch.tar.gz
-case "$arch" in
-    aarch64)
-        root_sha256=4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
-        qemu=(qemu-system-aarch64 -machine "virt,gic-version=3")
-        console=ttyAMA0
-        ;;
-    x86_64)
-        root_sha256=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
-        qemu=(qemu-system-x86_64)
-        console=ttyS0
-        ;;
-    *) echo "unsupported architecture $arch" >&2; exit 1 ;;
+# The VM is of this machine's processor, under KVM: an x86-64 one on x86-64, an arm64 one (QEMU's virt machine, with
+# the host's GICv3) on arm64.
+case "$(uname -m)" in
+aarch64)
+    root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/aarch64/alpine-minirootfs-3.24.4-aarch64.tar.gz
+    root_sha256=4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
+    # No network card: the rig needs none, and virt's default one wants an option ROM a host may not have.
+    qemu=(qemu-system-aarch64 -machine virt,gic-version=3 -enable-kvm -cpu host -nic none)
+    console=ttyAMA0
+    ;;
+*)
+    root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.4-x86_64.tar.gz
+    root_sha256=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
+    qemu=(qemu-system-x86_64 -enable-kvm -cpu host)
+    console=ttyS0
+    ;;
 esac
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
 
@@ -33,20 +35,6 @@ cd "$repository"
 release=$(cat "$tree/linux/include/config/kernel.release")
 # shellcheck source=gate-module
 . "$here/gate-module"
-sysroot=
-as_root=()
-if [ "$arch" = "$(uname -m)" ]; then
-    [ -w /dev/kvm ] || as_root=(sudo)
-    qemu+=(-enable-kvm -cpu host)
-else
-    # Cross verification needs a kernel tree prepared for cross-building,
-    # a target linker, and the target's dynamic loader and libraries.
-    sysroot=${VIRTAX_TRY_SYSROOT:?set VIRTAX_TRY_SYSROOT to the guest root filesystem}
-    export CARGO_BUILD_TARGET="$arch-unknown-linux-gnu"
-    test_runner=("qemu-$arch" -L "$sysroot")
-    qemu+=(-accel "tcg,thread=multi" -cpu max)
-    echo "virtax-try: running the $arch kernel under TCG on $(uname -m)"
-fi
 choose_module
 
 initramfs=$(mktemp -d)
@@ -61,14 +49,9 @@ echo "${VIRTAX_TRY_ROUNDS:-1}" >"$initramfs/rounds"
 # dumped only well past that, so that a slow passing round shows none.
 echo "${VIRTAX_TRY_STALL_SECONDS:-1500}" >"$initramfs/stall"
 echo "VIRTAX_TRY_PAGES=${VIRTAX_TRY_PAGES:-} VIRTAX_TRY_THREADS=${VIRTAX_TRY_THREADS:-} VIRTAX_TRY_FREEZE_MIB=${VIRTAX_TRY_FREEZE_MIB:-} VIRTAX_TRY_FREEZE_SECONDS=${VIRTAX_TRY_FREEZE_SECONDS:-}" >"$initramfs/environment"
-if [ -z "$sysroot" ]; then
-    libraries=$(ldd "$test")
-else
-    libraries=$("${test_runner[@]}" -E LD_TRACE_LOADED_OBJECTS=1 "$test")
-fi
-for library in $(grep -o '/[^ ]*' <<<"$libraries"); do
+for library in $(ldd "$test" | grep -o '/[^ ]*'); do
     mkdir -p "$initramfs$(dirname "$library")"
-    cp -L "$sysroot$library" "$initramfs$library"
+    cp -L "$library" "$initramfs$library"
 done
 cat >"$initramfs/init" <<'INIT'
 #!/bin/sh
@@ -144,7 +127,9 @@ rm -f "$disk"
 truncate -s "${VIRTAX_TRY_DISK_MIB:-4096}M" "$disk"
 /sbin/mkfs.ext4 -q -F "$disk"
 
-"${as_root[@]}" "${qemu[@]}" -smp "${VIRTAX_TRY_CPUS:-4}" -m "${VIRTAX_TRY_MEMORY:-3072}" -nic none -nographic -no-reboot \
+as_root=""
+[ -w /dev/kvm ] || as_root=sudo
+$as_root "${qemu[@]}" -smp "${VIRTAX_TRY_CPUS:-4}" -m "${VIRTAX_TRY_MEMORY:-3072}" -nographic -no-reboot \
     -kernel "$tree/vmlinuz" -initrd "$cache/module-initramfs.gz" \
     -drive "file=$disk,if=virtio,format=raw,cache=none,aio=native" \
     -append "console=$console rdinit=/init panic=-1 quiet" | tee "$cache/module-vm.log"

@@ -1,18 +1,21 @@
-import type { Bytes, MachineId, Phase } from "./machine";
-import type { Described, Inside, Made, Shape } from "./model";
+import type { Architecture, Bytes, MachineId, Phase } from "./machine";
+import type { Described, Has, Inside, Made, Needs, Shape } from "./model";
+import type { Conflict } from "./failures";
 
 export type NodeName = string;
 export type NodeAddress = string;
 
 export const ports = { nodes: 7401, replica: 7402, workers: 7403 } as const;
 
-export type Control = { kind: "control"; name: NodeName; at: NodeAddress };
-export type Ingress = { kind: "ingress"; name: NodeName; at: NodeAddress };
+export type Control = { kind: "control"; name: NodeName; at: NodeAddress; architecture?: Architecture };
+export type Ingress = { kind: "ingress"; name: NodeName; at: NodeAddress; architecture?: Architecture };
 export type Worker = { kind: "worker"; name: NodeName; at: NodeAddress };
 
 export type EndpointSeen = { as: number; endpoint: string; links: { link: string; up: boolean }[] };
 
 export type Learner = Ingress | Worker;
+
+export type NodeNameTaken = Conflict<"a control node of the cluster has this name", { node: NodeName }>;
 export type Node = Control | Learner;
 
 export type Serving = { membership: "serving" };
@@ -36,6 +39,7 @@ export type Size = {
   memoryPutAway?: Bytes;
   putAwayRoom?: Bytes;
   endpoint?: EndpointSeen;
+  has?: Has;
 };
 
 export type PoolVolumeSeen = {
@@ -63,7 +67,21 @@ export type Placed = {
   wanted: Phase;
   calledOff?: { doing: "move" | "hibernation" | "start"; why: string; at: string };
   waiting?: string;
+  needs?: Needs;
 } & Described & Made;
 
 export type Wanted = { machine: MachineId; wanted: Phase };
 export type Transition = { machine: MachineId; to: Phase };
+
+export type ArchitectureTotals = { architecture: Architecture; workers: number; machines: number; cpus: number; memory: Bytes; memoryUsed: Bytes };
+
+export type Totals = {
+  workers: number;
+  machines: number;
+  cpus: number;
+  memory: Bytes;
+  memoryUsed: Bytes;
+  pool: Bytes;
+  poolUsed: Bytes;
+  byArchitecture?: ArchitectureTotals[];
+};

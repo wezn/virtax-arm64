@@ -149,6 +149,10 @@ fn join(name: &str, kind: proto::NodeKind) -> Change {
         at: String::from("10.0.0.9"),
         kind: kind as i32,
         applies: None,
+        has: Some(virtax_machine::proto::Has {
+            architecture: virtax_machine::proto::Architecture::X8664 as i32,
+            interrupt_controllers: Vec::new(),
+        }),
     })
 }
 
@@ -434,6 +438,10 @@ fn a_member_written_in_place_is_answered_as_the_write_left_it() {
             at: String::from("10.0.0.9"),
             kind: proto::NodeKind::Worker as i32,
             applies: Some(proto::Applies { from: 1, to: 5 }),
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         }),
     ));
     let dead = answered(applied(

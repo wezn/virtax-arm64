@@ -48,6 +48,10 @@ fn cluster() -> State {
             at: String::from("10.0.0.1"),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     ));
     done::<model::Network>(apply(
@@ -70,6 +74,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
         made: None,
         start: Some(model::Start {
             from: Some(model::start::From::Efi(model::FromEfi {
+                architecture: None,
                 disk: String::from(disk),
                 size: Some(model::Size {
                     cpus: 2,
@@ -142,6 +147,10 @@ fn worker(state: &mut State, name: &str, cpus: u32, memory_total: u64) {
             at: String::from("10.0.0.9"),
             kind: proto::NodeKind::Worker as i32,
             applies: Some(crate::proto::Applies { from: 1, to: 5 }),
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     ));
     done::<proto::Member>(apply(
@@ -161,6 +170,7 @@ fn bare_machine(id: &str, disk: &str, on: &str) -> proto::Change {
         made: None,
         start: Some(model::Start {
             from: Some(model::start::From::Efi(model::FromEfi {
+                architecture: None,
                 disk: String::from(disk),
                 size: Some(model::Size {
                     cpus: 2,
@@ -334,6 +344,10 @@ fn a_worker_that_has_not_said_its_size_is_picked_only_when_no_other_has_room() {
             at: String::from("10.0.0.8"),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     ));
     worker(&mut state, "said", 4, 1 << 30);
@@ -573,6 +587,7 @@ fn of_workers_with_the_same_room_the_pick_is_the_one_that_joined_first_and_a_rej
         worker(&mut state, name, 8, 16 << 30);
     }
     let need = place::Need {
+        needs: None,
         cpus: 1,
         memory: 1 << 30,
         reach: place::Reach::Anywhere,

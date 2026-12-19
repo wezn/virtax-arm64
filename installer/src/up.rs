@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -24,19 +24,8 @@ const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(120);
 const HOLDS_APART: Duration = Duration::from_secs(5);
 const HOLDS_POLL: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Deserialize, Default)]
-enum LinuxArch {
-    #[default]
-    #[serde(rename = "x86_64")]
-    X86,
-    #[serde(rename = "arm64")]
-    Arm64,
-}
-
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReleaseManifest {
-    #[serde(default)]
-    linux_arch: LinuxArch,
     pub(crate) version: String,
     #[allow(dead_code)]
     guest_library: String,
@@ -52,11 +41,71 @@ pub(crate) struct ReleaseManifest {
     /// it, weak requirements left out; none before releases said it, and then nothing is asked of the host's.
     #[serde(default)]
     pub(crate) glibc: Option<String>,
+    /// What the release carries for each architecture, by the word the spec gives it; none before releases carried
+    /// more than x86-64's, which the fields above then say.
+    #[serde(default)]
+    architectures: Option<BTreeMap<String, Carried>>,
     /// The rules the release's build applies, as its built program says
     /// them; none before releases said it, taken as from the first rules to
     /// rules not known.
     #[serde(default)]
     pub(crate) applies: Option<crate::failure::Applies>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Carried {
+    #[serde(default)]
+    glibc: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Architecture {
+    X86_64,
+    Arm64,
+}
+
+impl Architecture {
+    fn parse(word: &str) -> Option<Self> {
+        match word {
+            "x86-64" => Some(Self::X86_64),
+            "arm64" => Some(Self::Arm64),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn word(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86-64",
+            Self::Arm64 => "arm64",
+        }
+    }
+
+    pub(crate) const fn machine(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Arm64 => "aarch64",
+        }
+    }
+}
+
+impl ReleaseManifest {
+    /// Each architecture the release carries, with the C library its programs need there.
+    pub(crate) fn carried(&self) -> Vec<(Architecture, Option<&str>)> {
+        match &self.architectures {
+            None => vec![(Architecture::X86_64, self.glibc.as_deref())],
+            Some(each) => {
+                let mut carried: Vec<_> = each
+                    .iter()
+                    .filter_map(|(word, carried)| {
+                        Architecture::parse(word)
+                            .map(|architecture| (architecture, carried.glibc.as_deref()))
+                    })
+                    .collect();
+                carried.sort_by_key(|(architecture, _)| *architecture);
+                carried
+            }
+        }
+    }
 }
 
 /// The key of a range that says how the answers to its public ports leave.
@@ -156,19 +205,6 @@ pub(crate) fn strict_keys(spec: &ClusterSpec) -> Vec<Strict> {
 }
 
 impl ReleaseManifest {
-    pub(crate) fn architecture_check(&self, role: &str) -> String {
-        let function = install_node_function("check_architecture")
-            .expect("install-node.sh defines check_architecture");
-        let arch = match self.linux_arch {
-            LinuxArch::X86 => "x86_64",
-            LinuxArch::Arm64 => "arm64",
-        };
-        format!(
-            "{function}check_architecture {arch} {} || exit 1\n",
-            shell_quote(role)
-        )
-    }
-
     pub(crate) fn knows(&self, key: &str) -> bool {
         self.knows.iter().any(|known| known == key)
     }
@@ -196,6 +232,35 @@ if [ ! -e "$net/$outside" ]; then
 fi
 "#,
         outside = shell_quote(outside),
+        name = shell_quote(name),
+    )
+}
+
+/// The worker's refusal of a file to put memory away in that is on a file system that keeps its files in memory
+/// (tmpfs, ramfs), as the worker refuses it at its start: that of the nearest directory of the file's path that is
+/// there, before anything of the host is changed. Its pages would never leave memory, and the module would wait for
+/// room that never comes. The walk and the look are root's (sudo -n), as the worker's are, so that a directory only
+/// root may enter hides nothing; a file system that cannot be told is refused too. `file` is absolute (the spec's
+/// check).
+pub(crate) fn put_away_check(name: &str, file: &str) -> String {
+    format!(
+        r#"file={file}
+worker={name}
+dir=$(sudo -n sh -c 'dir=$(dirname "$1"); while [ ! -d "$dir" ]; do dir=$(dirname "$dir"); done; printf "%s\n" "$dir"' sh "$file") || dir=
+kind=
+[ -z "$dir" ] || kind=$(sudo -n stat -f -c %T "$dir" 2>/dev/null) || kind=
+case "$kind" in
+"")
+    echo "worker '$worker' puts memory away in $file, and the file system it would be on cannot be told (stat -f of ${{dir:-the nearest directory of its path}}, as root, said nothing): it must be on the worker's disk, which this check could not see" >&2
+    exit 1
+    ;;
+tmpfs | ramfs)
+    echo "worker '$worker' puts memory away in $file, which is on $kind ($dir), a file system that keeps its files in memory: nothing put away into it would ever leave memory, so a machine would stand still for room; it must be on the worker's disk" >&2
+    exit 1
+    ;;
+esac
+"#,
+        file = shell_quote(file),
         name = shell_quote(name),
     )
 }
@@ -376,7 +441,8 @@ pub async fn run(
             .unwrap_or("no package: this installer refuses its workers")
     );
 
-    let (changes_a_running_cluster, hosts, ours) = preflight(&spec, &manifest, &state).await?;
+    let (changes_a_running_cluster, hosts, ours) =
+        preflight(&spec, &manifest, &state, base_url).await?;
     if let Some(one) = crate::one_host::look(&spec, &hosts).await? {
         crate::one_host::place(&mut spec, one)?;
         spec.validate()?;
@@ -393,6 +459,8 @@ pub async fn run(
                 .map(|at| at.to_string())
                 .unwrap_or_default()
         );
+    } else {
+        crate::firewall::look(&spec, &hosts).await;
     }
     let changes_a_running_cluster =
         first_run_or_lost_key(&spec, &mut state, changes_a_running_cluster, &ours).await?;
@@ -533,23 +601,64 @@ pub(crate) fn unknown_to(strict: &Strict, version: &str) -> String {
     )
 }
 
-/// The node's check that the release it runs, if it can tell, is `version`
-/// itself, while the cluster file sets a key a node of an older release
-/// refuses.
-pub(crate) fn strict_check(strict: &Strict, role: &str, version: &str) -> String {
-    let refusal = shell_quote(&format!(
-        "and {sets}, which a node of an older release refuses: it reads its configuration \
-         strictly and does not start with a key it does not know. Install release {version} on \
-         every node without {key} first, then set {key}",
-        sets = strict.sets,
-        key = strict.key,
-    ));
-    format!(
-        r#"installed=$(head -n 1 /var/lib/virtax/installed-server-version-{role} 2>/dev/null || true)
-case "$installed" in ''|none|{wanted}) ;; *) echo "this node runs release $installed, "{refusal} >&2; exit 1 ;; esac
-"#,
-        wanted = shell_quote(version),
-    )
+/// The manifests of the releases some node runs other than the one installed, as each was read: what each says it
+/// knows (`knows`), or why it could not be read.
+pub(crate) type Known = BTreeMap<String, std::result::Result<ReleaseManifest, String>>;
+
+/// A node the preflight looked at: its name, how it is reached, and the release its install recorded, if any.
+pub(crate) type Running = (String, String, Option<String>);
+
+/// The refusal of each node that runs a release other than `version` whose own manifest does not list a strict key
+/// the cluster file sets, in the words the preflight has always said it with. A release that lists every key it is
+/// set, a dated build newer than a key's first release among them, is not refused for being older; one whose manifest
+/// could not be read is refused as before.
+pub(crate) fn strict_refusals(
+    strict: &[Strict],
+    running: &[Running],
+    version: &str,
+    known: &Known,
+) -> Vec<String> {
+    let mut refusals = Vec::new();
+    for (name, target, release) in running {
+        let Some(release) = release.as_deref().filter(|release| *release != version) else {
+            continue;
+        };
+        for key in strict {
+            if matches!(known.get(release), Some(Ok(manifest)) if manifest.knows(key.knows)) {
+                continue;
+            }
+            refusals.push(format!(
+                "preflight failed on node '{name}' ({target}): this node runs release {release}, and {sets}, which a \
+                 node of an older release refuses: it reads its configuration strictly and does not start with a key \
+                 it does not know. Install release {version} on every node without {key} first, then set {key}",
+                sets = key.sets,
+                key = key.key,
+            ));
+        }
+    }
+    refusals
+}
+
+/// The manifests of the releases `running` names other than `version`, each read once from `base_url`, as the
+/// installed release's own is read; one that cannot be read is said so, and taken as knowing nothing.
+async fn known_of(base_url: &str, running: &[Running], version: &str) -> Known {
+    let mut known = Known::new();
+    for release in running
+        .iter()
+        .filter_map(|(_, _, release)| release.as_deref())
+    {
+        if release == version || known.contains_key(release) {
+            continue;
+        }
+        let manifest = fetch_manifest(base_url, release)
+            .await
+            .map_err(|error| format!("{error:#}"));
+        if let Err(why) = &manifest {
+            println!("virtax-install: what release {release} knows cannot be read: {why}");
+        }
+        known.insert(release.to_owned(), manifest);
+    }
+    known
 }
 
 /// Looks at every host before any is changed; whether a host already runs
@@ -559,6 +668,7 @@ async fn preflight(
     spec: &ClusterSpec,
     manifest: &ReleaseManifest,
     state: &ClusterState,
+    base_url: &str,
 ) -> Result<(bool, BTreeMap<String, String>, Vec<String>)> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
@@ -570,13 +680,6 @@ async fn preflight(
             failed.push(unknown_to(key, &manifest.version));
         }
     }
-    let strict_checks = |role: &str| {
-        let mut script = manifest.architecture_check(role);
-        for key in &strict {
-            script.push_str(&strict_check(key, role, &manifest.version));
-        }
-        script
-    };
     let mut ask = |name: &str| {
         asked
             .remove(name)
@@ -586,9 +689,7 @@ async fn preflight(
     for node in &spec.control {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = strict_checks("control")
-            + &glibc_check(manifest.glibc.as_deref())
-            + &packages_check("control");
+        let check = host_check(&manifest.version, &manifest.carried()) + &packages_check("control");
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
@@ -609,9 +710,14 @@ async fn preflight(
         if let Some(outside) = &node.outside {
             check.push_str(&outside_check(&name, outside));
         }
-        let strict = strict_checks("worker")
-            + &glibc_check(manifest.glibc.as_deref())
-            + &packages_check("worker");
+        if let Some(put_away) = &node.put_away {
+            let file = put_away
+                .file
+                .to_str()
+                .with_context(|| format!("worker '{name}' put_away.file must be valid UTF-8"))?;
+            check.push_str(&put_away_check(&name, file));
+        }
+        let strict = host_check(&manifest.version, &manifest.carried()) + &packages_check("worker");
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, Some(&check), &strict).await?;
@@ -623,9 +729,7 @@ async fn preflight(
     for node in &spec.ingress {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = strict_checks("ingress")
-            + &glibc_check(manifest.glibc.as_deref())
-            + &packages_check("ingress");
+        let check = host_check(&manifest.version, &manifest.carried()) + &packages_check("ingress");
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
@@ -637,11 +741,32 @@ async fn preflight(
 
     let mut others = Vec::new();
     let mut running = Vec::new();
+    let mut installed = Vec::new();
+    let targets: BTreeMap<String, String> = spec
+        .control
+        .iter()
+        .map(|node| (node.name.clone(), node.ssh.clone()))
+        .chain(
+            spec.worker
+                .iter()
+                .map(|node| (node.name.clone(), node.ssh.clone())),
+        )
+        .chain(
+            spec.ingress
+                .iter()
+                .map(|node| (node.name.clone(), node.ssh.clone())),
+        )
+        .collect();
     let mut ours = Vec::new();
     let mut hosts = BTreeMap::new();
     while let Some(joined) = checks.join_next().await {
         match joined.context("preflight task panicked")? {
             Ok(((name, said, asked), host)) => {
+                installed.push((
+                    name.clone(),
+                    targets.get(&name).cloned().unwrap_or_default(),
+                    installed_release(&said),
+                ));
                 match judge(&said, &asked.salt, state, asked.authority) {
                     Identity::Other => others.push(name.clone()),
                     Identity::Same => {
@@ -657,6 +782,18 @@ async fn preflight(
     }
     failed.extend(endpoints_by_host(&hosts, &endpoints));
     failed.extend(addresses_by_host(&hosts, &addresses(spec)));
+    let listening = listens(spec)?;
+    failed.extend(listens_by_host(&hosts, &listening));
+    failed.extend(reached_by_host(&hosts, &addresses(spec), &listening));
+    if !strict.is_empty() {
+        let known = known_of(base_url, &installed, &manifest.version).await;
+        failed.extend(strict_refusals(
+            &strict,
+            &installed,
+            &manifest.version,
+            &known,
+        ));
+    }
     preflight_refusal(failed)?;
     if !others.is_empty() {
         let leftovers = leftovers_of(spec, &others).await;
@@ -1267,8 +1404,112 @@ pub(crate) fn addresses(spec: &ClusterSpec) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Two nodes at one address that are not on one host, as the hosts themselves tell it, both named: nodes on one
-/// host may share its address.
+/// Every node of the file and the address it listens at (its `listen`, else its `at`), in the file's order.
+pub(crate) fn listens(spec: &ClusterSpec) -> Result<Vec<(String, IpAddr)>> {
+    let mut listens = Vec::new();
+    for node in &spec.control {
+        listens.push((node.name.clone(), node.listen_ip()?));
+    }
+    for node in &spec.worker {
+        listens.push((node.name.clone(), node.listen_ip()));
+    }
+    for node in &spec.ingress {
+        listens.push((node.name.clone(), node.listen_ip()?));
+    }
+    Ok(listens)
+}
+
+/// Two nodes on one host, as the hosts themselves tell it, that the file has listen at one address, both named with
+/// the address: every node takes the cluster's ports for the nodes and the replicas at its own address, so the second
+/// could not listen. An address of every address (0.0.0.0, ::) meets every other. A single node is never refused: the
+/// installer gives each of its nodes an address of its own.
+pub(crate) fn listens_by_host(
+    hosts: &BTreeMap<String, String>,
+    listens: &[(String, IpAddr)],
+) -> Vec<String> {
+    let said: Vec<&str> = listens
+        .iter()
+        .filter_map(|(name, _)| hosts.get(name).map(String::as_str))
+        .collect();
+    if said.len() == listens.len() && crate::one_host::all_on_one(&said) {
+        return Vec::new();
+    }
+    let mut refusals = Vec::new();
+    for (index, (name, at)) in listens.iter().enumerate() {
+        for (other, other_at) in &listens[index + 1..] {
+            let (Some(host), Some(other_host)) = (hosts.get(name), hosts.get(other)) else {
+                continue;
+            };
+            if host != other_host
+                || !host.starts_with("machine ")
+                || !(at == other_at || at.is_unspecified() || other_at.is_unspecified())
+            {
+                continue;
+            }
+            let both = if at == other_at {
+                format!("{name} and {other} both listen on {at}")
+            } else {
+                format!("{name} listens on {at} and {other} on {other_at} of one host")
+            };
+            refusals.push(format!(
+                "{both}, and every node takes ports {} and {} there: give one of them an address of its own (`at`, or `listen`)",
+                virtax_cluster::ports::NODES,
+                virtax_cluster::ports::REPLICA,
+            ));
+        }
+    }
+    refusals
+}
+
+/// Two nodes on one host, as the hosts themselves tell it, that the file has the other nodes reach at one address (one
+/// `at`) while they listen at two, both named with the address: the others reach each node at the cluster's ports for
+/// the nodes and the replicas of the address it is at, so they would reach one of the two for both. Two that also
+/// listen at one address are [`listens_by_host`]'s to refuse, once; a single node is never refused.
+pub(crate) fn reached_by_host(
+    hosts: &BTreeMap<String, String>,
+    addresses: &[(String, String)],
+    listens: &[(String, IpAddr)],
+) -> Vec<String> {
+    let said: Vec<&str> = addresses
+        .iter()
+        .filter_map(|(name, _)| hosts.get(name).map(String::as_str))
+        .collect();
+    if said.len() == addresses.len() && crate::one_host::all_on_one(&said) {
+        return Vec::new();
+    }
+    let listen = |name: &str| {
+        listens
+            .iter()
+            .find(|(node, _)| node == name)
+            .map(|(_, at)| *at)
+    };
+    let mut refusals = Vec::new();
+    for (index, (name, at)) in addresses.iter().enumerate() {
+        for (other, other_at) in &addresses[index + 1..] {
+            let (Some(host), Some(other_host)) = (hosts.get(name), hosts.get(other)) else {
+                continue;
+            };
+            if host != other_host || !host.starts_with("machine ") || at != other_at {
+                continue;
+            }
+            let (Some(one), Some(two)) = (listen(name), listen(other)) else {
+                continue;
+            };
+            if one == two || one.is_unspecified() || two.is_unspecified() {
+                continue;
+            }
+            refusals.push(format!(
+                "{name} and {other} are both reached at {at}, and every node takes ports {} and {} there: give one of them an address of its own (`at`, or `listen`)",
+                virtax_cluster::ports::NODES,
+                virtax_cluster::ports::REPLICA,
+            ));
+        }
+    }
+    refusals
+}
+
+/// Two nodes at one address that are not on one host, as the hosts themselves tell it, both named. Nodes on one host
+/// are not refused here; whether they listen at one address is [`listens_by_host`]'s to refuse.
 pub(crate) fn addresses_by_host(
     hosts: &BTreeMap<String, String>,
     addresses: &[(String, String)],
@@ -1360,6 +1601,40 @@ fi
     )
 }
 
+/// A host's check that the release carries virtax's programs for its architecture, and that its C library is as new
+/// as they need there; refused in words before any host is changed.
+pub(crate) fn host_check(version: &str, carried: &[(Architecture, Option<&str>)]) -> String {
+    let mut script = format!(
+        "release={}\ncase \"$(uname -m)\" in\n",
+        shell_quote(version)
+    );
+    for (architecture, glibc) in carried {
+        script.push_str(&format!(
+            "{})\n{}    ;;\n",
+            architecture.machine(),
+            glibc_check(*glibc)
+        ));
+    }
+    let words: Vec<&str> = carried
+        .iter()
+        .map(|(architecture, _)| architecture.word())
+        .collect();
+    let carries = match words.split_last() {
+        None => String::from("for no architecture this installer knows"),
+        Some((last, [])) => format!("for {last} alone"),
+        Some((last, rest)) => format!("for {} and {last} alone", rest.join(", ")),
+    };
+    script.push_str(&format!(
+        r#"*)
+    echo "this host is $(uname -m), and release $release carries virtax's programs {carries}: install a release that carries this host's architecture" >&2
+    exit 1
+    ;;
+esac
+"#
+    ));
+    script
+}
+
 /// A host's check that it is of a kind the installer knows, as it says of itself (its id, or an id it says it is
 /// like): a distribution of Debian's family (debian or ubuntu) that installs packages with apt and dpkg, or of
 /// Fedora's and RHEL's (fedora or rhel) with dnf and rpm. Any other is refused as not known; the kernel decides the
@@ -1417,7 +1692,7 @@ async fn preflight_host(
     name: &str,
     target: &str,
     worker_kernel: Option<&str>,
-    strict_checks: &str,
+    checks: &str,
 ) -> Result<String> {
     let mut script = String::from(
         r#"set -eu
@@ -1430,7 +1705,6 @@ sudo -n true >/dev/null 2>&1 || { echo "passwordless sudo is required" >&2; exit
 "#,
     );
 
-    script.push_str(strict_checks);
     if let Some(kernel_check) = worker_kernel {
         script.push_str(
             r#"[ -e /dev/kvm ] || { echo "/dev/kvm is missing on worker host" >&2; exit 1; }
@@ -1439,6 +1713,7 @@ sudo -n true >/dev/null 2>&1 || { echo "passwordless sudo is required" >&2; exit
         script.push_str(WAY_BACK_CHECK);
         script.push_str(kernel_check);
     }
+    script.push_str(checks);
     script.push_str(
         "echo \"host $(cat /etc/machine-id 2>/dev/null) $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)\"\n",
     );
@@ -2327,6 +2602,14 @@ fn print_dry_run(spec: &ClusterSpec, state: &ClusterState, rendered: &RenderedCl
     println!("  control: {} node(s)", rendered.controls.len());
     println!("  worker:  {} node(s)", rendered.workers.len());
     println!("  ingress: {} node(s)", rendered.ingress.len());
+    for line in crate::firewall::dry_run(spec) {
+        println!("{line}");
+    }
+    if !(rendered.workers.is_empty() && rendered.ingress.is_empty()) {
+        println!(
+            "  forwarding: turned on where it is off on each worker's and ingress node's host (net.ipv4.ip_forward = 1, kept by /etc/sysctl.d/60-virtax-forward.conf); a host that forwards already is left as it is"
+        );
+    }
 }
 
 fn print_summary(

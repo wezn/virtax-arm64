@@ -41,7 +41,6 @@ if [ ! -d "$src" ] || [ ! -f "$src/SHA256SUMS" ]; then
     exit 1
 fi
 
-arch=$("$here/linux-arch" "$src")
 public_base="https://storage.googleapis.com/${gcs_base#gs://}"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
@@ -172,7 +171,8 @@ CLI install:
 
 Cluster installer download (latest):
   curl -fsSLO $public_base/latest/virtax-install-darwin-arm64
-  curl -fsSLO $public_base/latest/virtax-install-linux-$arch
+  curl -fsSLO $public_base/latest/virtax-install-linux-x86_64
+  curl -fsSLO $public_base/latest/virtax-install-linux-aarch64
 DONE
 if [ -n "$sdk_published" ]; then
     cat <<SDK

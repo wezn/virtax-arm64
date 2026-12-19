@@ -59,6 +59,7 @@ impl Destination {
                     name: "root".into(),
                     volume: "m.root".into(),
                 }],
+                begin: None,
             },
         )
         .await;
@@ -164,6 +165,7 @@ impl Destination {
         self.client
             .clone()
             .expect(tonic::Request::new(crate::proto::ExpectRequest {
+                position: 0,
                 assets: false,
                 attempt: String::new(),
                 machine: "m".into(),
@@ -225,6 +227,7 @@ async fn a_layer_the_pool_is_slow_to_give_is_waited_for_and_the_machine_is_expec
         tokio::spawn(async move {
             client
                 .expect(tonic::Request::new(crate::proto::ExpectRequest {
+                    position: 0,
                     assets: false,
                     attempt: String::new(),
                     machine: "m".into(),
@@ -704,6 +707,7 @@ async fn a_layer_whose_bring_a_storage_restart_cuts_is_ordered_again_and_the_mac
         tokio::spawn(async move {
             client
                 .expect(tonic::Request::new(crate::proto::ExpectRequest {
+                    position: 0,
                     assets: false,
                     attempt: String::new(),
                     machine: "m".into(),

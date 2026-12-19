@@ -1,5 +1,5 @@
 import type { Placed } from "@/api/types/cluster";
-import { bootBlock, type BlockDevice, type Disk } from "@/api/types/model";
+import { needed, bootBlock, type BlockDevice, type Disk } from "@/api/types/model";
 import { Button } from "@/ui/button";
 import { ByteCount } from "@/ui/byte-count";
 import { Callout } from "@/ui/callout";
@@ -36,6 +36,8 @@ export function Overview({ machine }: { machine: Placed }) {
             Id: (it) => <CopyText value={it.id} />,
             Phase: (it) => <PhaseMark machine={it} />,
             Kind: (it) => it.shape.kind,
+            Architecture: (it) => `${needed(it)}: it runs only on workers of it`,
+            "Interrupt controller": (it) => it.needs?.interruptController && `${it.needs.interruptController}: it runs only on workers that give it`,
             Made: (it) => <Moment at={new Date(it.made)} form="date" />,
             "Waiting for": (it) => it.waiting,
             "Called off": (it) =>

@@ -1,14 +1,18 @@
 #!/bin/bash
 set -euo pipefail
 
-# The host module's gate: the module's memory suite, in a VM booted from a stock distribution kernel (stock-kernel),
-# run twice on the source a release's package carries. First on a build of that source with the module's test hooks,
-# every test; then on the module the package's own build made from the very source the package carries (as DKMS
-# builds it on a host: make KERNELDIR=<the kernel's build directory>, by the compiler that built the kernel, no test
-# hooks), every test but those that need the hooks. When both pass, it writes the pass into release/module-passed, a
-# line of the package's digest (release/package-digest), the source's sha256 and what it was built and tested on, in
-# place of any line for the same kernel, and drops the lines of any other package; the line is committed with the change it gates. release/build publishes the package
-# only when its source has a line there. The two runs' logs are kept under the try cache, by source and kernel.
+# The host module's gate: the module's memory suite, in a VM booted from a stock distribution kernel (stock-kernel), run
+# twice on the source a release's package carries. First on a build of that source with the module's test hooks, every
+# test; then on the module the package's own build made from the very source the package carries (as DKMS builds it on a
+# host: make KERNELDIR=<the kernel's build directory>, by the compiler that built the kernel, no test hooks), every test
+# but those that need the hooks. It runs on this machine's processor: on arm64 the package's build is that of its arm64/
+# tree, as dkms.conf builds it on an arm64 host, and the source is arm64's. When both pass, it writes the pass into
+# release/module-passed, a line of the package's digest (release/package-digest), the source's sha256 and what it was
+# built and tested on, in place of any line for the same source and kernel (a kernel's name is the same on both
+# processors; their sources are not), and drops the lines of any other package or of a source the package no longer
+# carries; the line is committed with the change it gates. release/build publishes the package only when each source it
+# carries (x86-64's, and arm64's beside it) has a line there. The two runs' logs are kept under
+# the try cache, by source and kernel.
 #
 # usage: worker/kernel/try/gate [SERIES such as 6.17 | RELEASE such as 6.17.0-42-generic]
 here=$(cd "$(dirname "$0")" && pwd)
@@ -18,7 +22,6 @@ passes=$repository/release/module-passed
 hooked_list=$repository/worker/kernel/tests/memory/hooked
 
 tree=$("$here/stock-kernel" "${1:-6.17}")
-arch=$("$here/guest-arch" "$tree")
 release=$(cat "$tree/linux/include/config/kernel.release")
 compiler=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$tree/linux/include/config/auto.conf" | sed 's/^"//; s/"$//')
 test -n "$compiler" || { echo "the headers of $release do not say the compiler that built it" >&2; exit 1; }
@@ -54,9 +57,19 @@ changes() {
 changed_before=$(changes)
 
 # The package's source, as a release makes it, and the package's own build of it for this kernel.
-source=$("$repository/release/build-host-dkms" 0.0.0 "$scratch/package")
+case "$(uname -m)" in
+aarch64) architecture=arm64 tree_of=arm64 ;;
+x86_64) architecture=x86-64 tree_of=. ;;
+*) echo "the module's gate runs on x86-64 or arm64, not $(uname -m)" >&2; exit 1 ;;
+esac
+"$repository/release/build-host-dkms" 0.0.0 "$scratch/package" "$scratch/sources" >/dev/null
+source=$(awk -v architecture="$architecture" '$1 == architecture { print $2 }' "$scratch/sources")
+test -n "$source" || { echo "the package's build says no source for $architecture" >&2; exit 1; }
+# The package's digest is over both trees' sources (release/build's): one package carries both.
+package_source=$(awk '$1 == "x86-64" { print $2 }' "$scratch/sources")
+package_source_arm64=$(awk '$1 == "arm64" { print $2 }' "$scratch/sources")
 dpkg-deb -x "$scratch"/package/virtax-host-dkms_0.0.0_all.deb "$scratch/root"
-built=$scratch/root/usr/src/virtax-host-0.0.0
+built=$scratch/root/usr/src/virtax-host-0.0.0/$tree_of
 [ "$("$repository/worker/kernel/dkms/source" "$built" | sha256sum | cut -d' ' -f1)" = "$source" ] ||
     { echo "the package's source does not digest to the sha256 its build printed ($source)" >&2; exit 1; }
 make -C "$built" KERNELDIR="$tree/linux" >"$scratch/make.out" 2>&1 || { tail -n 30 "$scratch/make.out" >&2; exit 1; }
@@ -69,8 +82,8 @@ if modinfo -F parm "$module" | grep -q ':for tests:'; then
     echo "$module, the package's build, has the module's test hooks: a package builds none" >&2
     exit 1
 fi
-package=$("$repository/release/package-digest" "$source")
-echo "virtax-gate: the package's source is sha256 $source (package $package); its build for $release (by $compiler) is sha256 $(sha256sum "$module" | cut -d' ' -f1)"
+package=$("$repository/release/package-digest" "$package_source" ${package_source_arm64:+"$package_source_arm64"})
+echo "virtax-gate: the package's $architecture source is sha256 $source (package $package); its build for $release (by $compiler) is sha256 $(sha256sum "$module" | cut -d' ' -f1)"
 
 hooked=$(grep -cv -e '^$' -e '^#' "$hooked_list" || true)
 [ "$hooked" -gt 0 ] || { echo "$hooked_list names no test: the gate needs there the tests that need the test hooks" >&2; exit 1; }
@@ -90,7 +103,7 @@ run() {
 }
 
 echo "virtax-gate: the suite on $release with the module's test hooks"
-run "$scratch/hooks.out" VIRTAX_TRY_PACKAGE_SOURCE="$source"
+run "$scratch/hooks.out"
 hooks_source=$(sed -n 's/^virtax-try: the module.s source is sha256 \([0-9a-f]*\).*/\1/p' "$scratch/hooks.out" | head -n 1)
 [ "$hooks_source" = "$source" ] ||
     { echo "the run with the test hooks built the module from source ${hooks_source:-unknown}, not the package's $source" >&2; exit 1; }
@@ -110,25 +123,25 @@ fi
 
 [ "$(changes)" = "$changed_before" ] ||
     { echo "what the module is built from changed while the gate ran: the run counts for nothing" >&2; exit 1; }
-[ "$("$repository/release/build-host-dkms" 0.0.0 "$scratch/again")" = "$source" ] &&
-    [ "$("$repository/release/package-digest" "$source")" = "$package" ] ||
+"$repository/release/build-host-dkms" 0.0.0 "$scratch/again" "$scratch/sources-again" >/dev/null &&
+    cmp -s "$scratch/sources" "$scratch/sources-again" &&
+    [ "$("$repository/release/package-digest" "$package_source" ${package_source_arm64:+"$package_source_arm64"})" = "$package" ] ||
     { echo "the package changed while the gate ran: the run counts for nothing" >&2; exit 1; }
 
-runner=kvm
-[ "$arch" = "$(uname -m)" ] || runner=tcg
-logs=$cache/gate-logs/$package-$arch-$release
+logs=$cache/gate-logs/$package-$release
 mkdir -p "$logs"
 cp "$scratch/hooks.out" "$logs/hooks.out"
 cp "$scratch/shipped.out" "$logs/shipped.out"
-line=$(printf 'package=%s source=%s kernel=%s compiler=%s commit=%s%s hooks=%s shipped=%s left-out=%s hooks-log=%s shipped-log=%s runner=%s arch=%s' \
+line=$(printf 'package=%s source=%s kernel=%s compiler=%s commit=%s%s hooks=%s shipped=%s left-out=%s hooks-log=%s shipped-log=%s' \
     "$package" "$source" "$release" "$(tr ' ' _ <<<"$compiler")" "$commit" "$([ -z "$(git -C "$repository" status --porcelain -- "${parts[@]}")" ] || echo +changes)" \
     "$hooks_ran" "$shipped_ran" "$shipped_out" \
-    "$(sha256sum <"$logs/hooks.out" | cut -d' ' -f1)" "$(sha256sum <"$logs/shipped.out" | cut -d' ' -f1)" "$runner" "$arch")
+    "$(sha256sum <"$logs/hooks.out" | cut -d' ' -f1)" "$(sha256sum <"$logs/shipped.out" | cut -d' ' -f1)")
 {
     grep -e '^#' "$passes" 2>/dev/null || true
     {
-        grep -v -e '^#' "$passes" 2>/dev/null | awk -v package="package=$package" -v kernel="kernel=$release" -v arch="arch=$arch" \
-            '$1 == package && ($3 != kernel || $NF != arch)' || true
+        grep -v -e '^#' "$passes" 2>/dev/null | awk -v package="package=$package" -v source="source=$source" -v kernel="kernel=$release" \
+            -v x86="source=$package_source" -v arm64="source=${package_source_arm64:-none}" \
+            '$1 == package && ($2 == x86 || $2 == arm64) && ($2 != source || $3 != kernel)' || true
         printf '%s\n' "$line"
     } | LC_ALL=C sort
 } >"$passes.part"

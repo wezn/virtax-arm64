@@ -64,6 +64,8 @@ pub struct Point {
     /// Why what the point holds cannot be vouched for: a layer it shares was told whole naming a place in the pool
     /// that another layer holds. No machine is started from it.
     pub doubtful: Option<String>,
+    /// What its machine needed of a worker, and what a machine made from it needs.
+    pub needs: crate::Needs,
 }
 
 impl Point {
@@ -102,6 +104,7 @@ impl Point {
             inside: point.inside.map(Inside::from_wire),
             state,
             doubtful,
+            needs: crate::Needs::from_wire(point.needs),
         })
     }
 }

@@ -259,6 +259,7 @@ mod tests {
         ] {
             let failure = Failure::from(virtax::Error::Exhausted(virtax::Exhausted::NoRoom {
                 why: Some(why.to_owned()),
+                lacks: Vec::new(),
             }));
             assert_eq!(failure.class, Class::Exhausted);
             assert_eq!(
@@ -269,10 +270,31 @@ mod tests {
         }
         let bare = Failure::from(virtax::Error::Exhausted(virtax::Exhausted::NoRoom {
             why: None,
+            lacks: Vec::new(),
         }));
         assert_eq!(
             crate::out::problem(&bare, crate::out::Stream::plain()),
             "error: no worker has room for the machine\n"
+        );
+    }
+
+    #[test]
+    fn no_room_of_a_worker_named_outright_says_what_it_lacks() {
+        let failure = Failure::from(virtax::Error::Exhausted(virtax::Exhausted::NoRoom {
+            why: Some("worker-4 is of x86-64, and the machine needs arm64".to_owned()),
+            lacks: vec![virtax::Lacking::Architecture {
+                has: virtax::Architecture::X86_64,
+                needs: virtax::Architecture::Arm64,
+            }],
+        }));
+        assert_eq!(failure.class, Class::Exhausted);
+        assert_eq!(
+            failure.json()["lacks"],
+            serde_json::json!([{ "key": "architecture", "has": "x86-64", "needs": "arm64" }])
+        );
+        assert!(
+            crate::out::problem(&failure, crate::out::Stream::plain())
+                .contains("  lacks: has x86-64, key architecture, needs arm64\n")
         );
     }
 

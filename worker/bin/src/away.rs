@@ -60,6 +60,68 @@ impl Remade {
     }
 }
 
+/// The file systems that keep their files in memory, by their statfs type: a
+/// file on one is memory itself, and the module's bound on the file's pages in
+/// the page cache is spent by the file alone, so nothing is ever put away.
+const IN_MEMORY: [(u64, &str); 2] = [(0x0102_1994, "tmpfs"), (0x8584_58f6, "ramfs")];
+
+fn memory_file_system(kind: u64) -> Option<&'static str> {
+    IN_MEMORY
+        .iter()
+        .find(|(magic, _)| *magic == kind)
+        .map(|(_, name)| *name)
+}
+
+/// The file system `file` is or would be made on, when it keeps its files in memory: that of the file itself when it
+/// is there, else of the nearest directory of its path that is there. A file that is a symlink is judged by where it
+/// points, there or not, as the module opens it through the link. An overlayfs has its own type and passes, even over
+/// a tmpfs: what is under it is not seen.
+fn in_memory(file: &Path) -> anyhow::Result<Option<&'static str>> {
+    let mut file = file.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::read_link(&file) {
+            Ok(target) => {
+                file = file.parent().unwrap_or(Path::new("/")).join(target);
+            }
+            Err(_) => break,
+        }
+    }
+    let mut there = file.as_path();
+    while !there.exists() {
+        there = there.parent().unwrap_or(Path::new("/"));
+    }
+    let path = std::ffi::CString::new(there.as_os_str().as_encoded_bytes())
+        .context("the path of the file to put memory away in has a NUL in it")?;
+    let mut found = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: path is a NUL-terminated string, and found has room for the statfs it is given.
+    if unsafe { libc::statfs(path.as_ptr(), found.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("the file system of {} cannot be told", there.display()));
+    }
+    // SAFETY: statfs succeeded and filled it.
+    let found = unsafe { found.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    Ok(memory_file_system(found.f_type as u64))
+}
+
+/// Refuses a file to put memory away in that is not named from /, or that is or would be on a file system that keeps
+/// its files in memory: before anything is made, laid or told to the module.
+fn refuse_in_memory(file: &Path) -> anyhow::Result<()> {
+    if !file.is_absolute() {
+        bail!(
+            "the file to put memory away in, {}, is not an absolute path: it is named from /, never from the worker's working directory",
+            file.display()
+        );
+    }
+    if let Some(memory) = in_memory(file)? {
+        bail!(
+            "the file to put memory away in, {}, is on {memory}, a file system that keeps its files in memory: nothing put away into it would ever leave memory (its pages never leave the page cache), so a machine would stand still for room; it must be on the worker's disk",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
 /// Makes the file to put memory away in ready: kept when one of `size` bytes
 /// is at `file` already with every extent written, else made anew and
 /// written once with zeros. A file whose room is only taken (fallocate) has
@@ -67,6 +129,7 @@ impl Remade {
 /// it, a journal transaction at each write's end, which slows putting memory
 /// away a lot.
 pub fn prepared(file: &Path, size: u64) -> anyhow::Result<Prepared> {
+    refuse_in_memory(file)?;
     let why = match std::fs::metadata(file) {
         Err(_) => Remade::Missing,
         Ok(found) if !found.is_file() || found.len() != size => Remade::OtherSize,
@@ -270,6 +333,7 @@ pub fn refuse_an_older_module(abi: Option<u32>) -> anyhow::Result<()> {
 }
 
 pub fn settle(put_away: &PutAway, memory: u64) -> anyhow::Result<()> {
+    refuse_in_memory(&put_away.file)?;
     refuse_an_older_module(
         virtax_host_module::module_abi().context("the host module's ABI does not read")?,
     )?;
@@ -443,6 +507,105 @@ mod tests {
 }
 
 #[cfg(test)]
+mod in_memory_tests {
+    use super::*;
+
+    #[test]
+    fn tmpfs_and_ramfs_are_told_by_their_type_and_no_other_is() {
+        assert_eq!(memory_file_system(0x0102_1994), Some("tmpfs"));
+        assert_eq!(memory_file_system(0x8584_58f6), Some("ramfs"));
+        for disk in [0xef53_u64, 0x5846_5342, 0x9123_683e] {
+            assert_eq!(
+                memory_file_system(disk),
+                None,
+                "{disk:#x} (ext4, xfs, btrfs)"
+            );
+        }
+    }
+
+    fn on_tmpfs() -> Option<tempfile::TempDir> {
+        let shm = tempfile::tempdir_in("/dev/shm").ok()?;
+        (in_memory(&shm.path().join("x")).ok().flatten() == Some("tmpfs")).then_some(shm)
+    }
+
+    #[test]
+    fn every_start_refuses_a_file_on_a_tmpfs_before_the_module_is_opened_or_told() {
+        let Some(shm) = on_tmpfs() else { return };
+        let put_away = PutAway {
+            file: shm.path().join("away/memory"),
+            size: virtax_cluster::configuration::Size(1 << 20),
+            keep: None,
+        };
+        let refused = settle(&put_away, 1 << 30).expect_err("refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("is on tmpfs, a file system that keeps its files in memory"),
+            "{refused:#}"
+        );
+        assert!(!shm.path().join("away").exists());
+    }
+
+    #[test]
+    fn a_file_that_is_a_symlink_is_judged_by_where_it_points() {
+        let Some(shm) = on_tmpfs() else { return };
+        let disk = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("a directory on disk");
+        std::fs::write(shm.path().join("there"), b"").expect("a file on tmpfs");
+        for target in [shm.path().join("there"), shm.path().join("not-yet/memory")] {
+            let link = disk.path().join("memory");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&target, &link).expect("a link");
+            assert_eq!(
+                in_memory(&link).unwrap(),
+                Some("tmpfs"),
+                "{}",
+                target.display()
+            );
+            prepared(&link, 1 << 20).expect_err("refused through the link");
+        }
+        assert!(!shm.path().join("not-yet").exists(), "nothing was made");
+        let back = shm.path().join("to-disk");
+        std::os::unix::fs::symlink(disk.path().join("memory-on-disk"), &back).expect("a link");
+        assert_eq!(in_memory(&back).unwrap(), None);
+    }
+
+    #[test]
+    fn a_file_on_a_tmpfs_is_refused_before_anything_is_made_and_one_on_a_disk_is_not() {
+        let shm = Path::new("/dev/shm");
+        if in_memory(&shm.join("x")).ok().flatten() == Some("tmpfs") {
+            let file = shm.join(format!(
+                "virtax-away-test-{}/not-yet/memory",
+                std::process::id()
+            ));
+            let refused =
+                prepared(&file, 1 << 20).expect_err("a put-away file on tmpfs is refused");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("is on tmpfs, a file system that keeps its files in memory")
+                    && refused
+                        .to_string()
+                        .contains("it must be on the worker's disk"),
+                "{refused}"
+            );
+            assert!(
+                !file.parent().unwrap().exists(),
+                "nothing was made before the refusal"
+            );
+        }
+        let relative =
+            prepared(Path::new("away/memory"), 1 << 20).expect_err("a relative path is refused");
+        assert_eq!(
+            relative.to_string(),
+            "the file to put memory away in, away/memory, is not an absolute path: it is named from /, never from the worker's working directory"
+        );
+        let disk = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .expect("a directory on the build's disk");
+        assert_eq!(in_memory(&disk.path().join("memory")).unwrap(), None);
+    }
+}
+
+#[cfg(test)]
 mod abi_tests {
     use super::*;
 
@@ -467,7 +630,8 @@ mod abi_tests {
 
     #[test]
     fn a_file_of_its_size_is_kept_only_when_written_and_another_is_made_anew_and_written_once() {
-        let directory = tempfile::tempdir().expect("a directory");
+        let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .expect("a directory on the build's disk");
         let file = directory.path().join("away/memory");
         let size = 3 * (1 << 20) + 3 * 4096 + 100;
         assert!(matches!(

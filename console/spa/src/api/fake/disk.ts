@@ -59,7 +59,7 @@ export function diskArea(ctx: Ctx): Api["disk"] {
           const missing = secretMissing(world, credentials.password);
           if (missing) return missing;
         }
-        const disk: Disk = { id: id("dsk"), size: 10 * GiB, ready: false, frozen: false, says: says(request.image), ...described(request), made: now() };
+        const disk: Disk = { id: id("dsk"), size: 10 * GiB, ready: false, frozen: false, says: says(request.image), architecture: request.architecture ?? "x86-64", ...described(request), made: now() };
         const broken = /(:|@)(missing|nope|404)|does-not-exist/.test(request.image) ? `manifest unknown: ${request.image} was not found in the registry` : undefined;
         made(world, disk, 2500, 5000, broken);
         return disk;
@@ -79,6 +79,7 @@ export function diskArea(ctx: Ctx): Api["disk"] {
         if (source.doubtful !== undefined) return { failure: "conflict" as const, reason: "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds" as const, disk: source.id };
         const disk: Disk = { id: id("dsk"), size: source.size, ready: true, frozen: false, ...described(request, source), made: now() };
         if (source.says) disk.says = structuredClone(source.says);
+        if (source.architecture) disk.architecture = source.architecture;
         world.disks.push(disk);
         emit(world, { what: "disk-created", disk: disk.id });
         emit(world, { what: "disk-ready", disk: disk.id });

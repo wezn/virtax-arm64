@@ -1,5 +1,7 @@
 import type { Api } from "../api";
-import type { Member, NodeName, PoolVolumeSeen } from "../types/cluster";
+import type { ArchitectureTotals, Member, NodeName, NodeNameTaken, PoolVolumeSeen, Totals } from "../types/cluster";
+import type { Architecture } from "../types/machine";
+import { needed } from "../types/model";
 import type { Event, NoSuchNode, NotDrained, NotWorker } from "../types/control";
 import { read, stream, write, type Ctx } from "./answer";
 import { move, place } from "./phases";
@@ -32,7 +34,7 @@ export function drainAway(world: World, node: NodeName): void {
       return;
     }
     const machine = left[0];
-    const to = place(world, node);
+    const to = place(world, node, machine.needs);
     if (to && machine.phase === "running") move(world, machine, to, 0, 0);
     else {
       if (to) machine.on = to;
@@ -60,6 +62,10 @@ export function clusterArea(ctx: Ctx): Api["cluster"] {
   return {
     join: (request) =>
       write(ctx, (world) => {
+        if (world.controls.some((control) => control.name === request.node.name)) {
+          const taken: NodeNameTaken = { failure: "conflict", reason: "a control node of the cluster has this name", node: request.node.name };
+          return taken;
+        }
         const member: Member<{ membership: "serving" }> =
           request.node.kind === "worker"
             ? { ...request.node, membership: "serving", placement: "included", health: "alive" }
@@ -127,6 +133,36 @@ export function clusterArea(ctx: Ctx): Api["cluster"] {
         const out: { controls: typeof world.controls; members: Member[]; leader?: NodeName } = { controls: world.controls, members: world.members };
         if (world.leader) out.leader = world.leader;
         return out;
+      }),
+    totals: () =>
+      read(ctx, (world): Totals => {
+        const workers = world.members.flatMap((member) => (member.kind === "worker" ? [member] : []));
+        const of = (member: WorkerMember): Architecture => member.has?.architecture ?? "x86-64";
+        const architectures: Architecture[] = ["x86-64", "arm64"];
+        const byArchitecture: ArchitectureTotals[] = architectures
+          .map((architecture) => {
+            const these = workers.filter((member) => of(member) === architecture);
+            return {
+              architecture,
+              workers: these.length,
+              machines: world.machines.filter((machine) => needed(machine) === architecture).length,
+              cpus: these.reduce((sum, member) => sum + (member.cpus ?? 0), 0),
+              memory: these.reduce((sum, member) => sum + (member.memoryTotal ?? 0), 0),
+              memoryUsed: these.reduce((sum, member) => sum + (member.memoryInUse ?? 0), 0),
+            };
+          })
+          .filter((one) => one.architecture === "x86-64" || one.workers > 0);
+        const sum = (pick: (one: ArchitectureTotals) => number) => byArchitecture.reduce((total, one) => total + pick(one), 0);
+        return {
+          workers: workers.length,
+          machines: world.machines.length,
+          cpus: sum((one) => one.cpus),
+          memory: sum((one) => one.memory),
+          memoryUsed: sum((one) => one.memoryUsed),
+          pool: 0,
+          poolUsed: 0,
+          byArchitecture,
+        };
       }),
     pool: () =>
       read(ctx, () => {

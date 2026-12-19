@@ -567,6 +567,7 @@ mod made {
             image,
             credentials: None,
             size: GIB,
+            architecture: Architecture::of_this_host(),
         });
 
         assert_eq!(made.made.size, GIB);

@@ -412,6 +412,8 @@ fn most_filled(start: Option<Start>) -> Option<Start> {
     })
 }
 
+use crate::answered::Answered;
+
 #[tonic::async_trait]
 impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Placed>, Status> {
@@ -426,6 +428,22 @@ impl Service for Api {
             self.known_services(oci.inside.iter().flat_map(|inside| &inside.services))?;
         }
         stops_by_a_signal(&state, request.start.as_ref())?;
+        if let Some(start::From::Efi(efi)) =
+            request.start.as_ref().and_then(|start| start.from.as_ref())
+            && efi.architecture.is_some_and(|architecture| {
+                architecture != virtax_machine::proto::Architecture::X8664 as i32
+            })
+            && !virtax_cluster::rules::eighth(&state)
+        {
+            return Err(self.rules_not_agreed(&state, virtax_cluster::rules::EIGHTH));
+        }
+        if let Some(start::From::Oci(oci)) =
+            request.start.as_ref().and_then(|start| start.from.as_ref())
+            && oci.interrupt_controller.is_some()
+            && !virtax_cluster::rules::eighth(&state)
+        {
+            return Err(self.rules_not_agreed(&state, virtax_cluster::rules::EIGHTH));
+        }
         let devices = self.new_devices(&state, kinds)?;
         self.propose(Change::CreateMachine(CreateMachine {
             id: new_id(Kind::Machine)?,
@@ -436,20 +454,22 @@ impl Service for Api {
             on: request.on.unwrap_or_default(),
         }))
         .await
-        .map(Response::new)
+        .map(crate::answered::answer)
     }
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Placed>, Status> {
         crate::given::Given::given(request.get_ref())?;
         self.machine(&request.into_inner().machine)
-            .map(Response::new)
+            .map(crate::answered::answer)
     }
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         let machines = listed(&self.state(), &request);
-        Ok(Response::new(ListAnswer { machines }))
+        Ok(Response::new(ListAnswer {
+            machines: machines.into_iter().map(Answered::answered).collect(),
+        }))
     }
 
     async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Placed>, Status> {
@@ -460,7 +480,7 @@ impl Service for Api {
             described: request.described,
         }))
         .await
-        .map(Response::new)
+        .map(crate::answered::answer)
     }
 
     async fn remove(
@@ -548,12 +568,14 @@ impl Service for Api {
         crate::given::Given::given(request.get_ref())?;
         captured(self, request.into_inner())
             .await
-            .map(Response::new)
+            .map(crate::answered::answer)
     }
 
     async fn r#move(&self, request: Request<MoveRequest>) -> Result<Response<Placed>, Status> {
         crate::given::Given::given(request.get_ref())?;
-        moved(self, request.into_inner()).await.map(Response::new)
+        moved(self, request.into_inner())
+            .await
+            .map(crate::answered::answer)
     }
 
     async fn back(&self, request: Request<BackRequest>) -> Result<Response<Placed>, Status> {
@@ -619,7 +641,7 @@ impl Service for Api {
         }))
         .await
         .map_err(as_back_answers)
-        .map(Response::new)
+        .map(crate::answered::answer)
     }
 
     async fn resize(&self, request: Request<ResizeRequest>) -> Result<Response<Placed>, Status> {
@@ -631,7 +653,7 @@ impl Service for Api {
             memory: request.memory,
         }))
         .await
-        .map(Response::new)
+        .map(crate::answered::answer)
     }
 
     async fn plug(&self, request: Request<PlugRequest>) -> Result<Response<Placed>, Status> {
@@ -646,7 +668,7 @@ impl Service for Api {
             device,
         }))
         .await
-        .map(Response::new)
+        .map(crate::answered::answer)
     }
 
     async fn unplug(&self, request: Request<UnplugRequest>) -> Result<Response<Placed>, Status> {
@@ -657,7 +679,7 @@ impl Service for Api {
             name: request.name,
         }))
         .await
-        .map(Response::new)
+        .map(crate::answered::answer)
     }
 
     async fn names(&self, request: Request<NamesRequest>) -> Result<Response<Placed>, Status> {
@@ -670,7 +692,7 @@ impl Service for Api {
             names,
         }))
         .await
-        .map(Response::new)
+        .map(crate::answered::answer)
     }
 
     async fn egress(&self, request: Request<EgressRequest>) -> Result<Response<Placed>, Status> {
@@ -683,7 +705,7 @@ impl Service for Api {
             egress: request.egress,
         }))
         .await
-        .map(Response::new)
+        .map(crate::answered::answer)
     }
 
     async fn moving(

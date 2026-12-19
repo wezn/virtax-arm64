@@ -274,6 +274,12 @@ refused "a guest library that is not the pinned package's" "assets/init/lib/libm
 refused "a guest library nothing pins" "has assets/init/lib/libother.so.1, which release/guest-libraries does not pin" \
     'repack virtax-guest-x86_64.tar.gz "echo another >assets/init/lib/libother.so.1"'
 
+# Another architecture's files: its server has its guest beside it, and its guest is held to pins of its own.
+refused "an arm64 server without its guest" "there is virtax-server-linux-aarch64.tar.gz but no virtax-guest-aarch64.tar.gz" \
+    'cp virtax-server-linux-x86_64.tar.gz virtax-server-linux-aarch64.tar.gz'
+refused "an arm64 guest the commit pins nothing for" "virtax-guest-aarch64.tar.gz has no pins: the commit has no release/guest-libraries-aarch64" \
+    'cp virtax-server-linux-x86_64.tar.gz virtax-server-linux-aarch64.tar.gz; cp virtax-guest-x86_64.tar.gz virtax-guest-aarch64.tar.gz'
+
 # A link above the place a package's license files are in, inside the package: never read through.
 refused "a .deb whose usr/share is a link inside it, above its licenses" "(/usr/share/doc/virtax-host-dkms) has LICENSE as a link" \
     'dir=$(mktemp -d); dpkg-deb -R virtax-host-dkms_1.0_all.deb $dir; mkdir -p $dir/opt; mv $dir/usr/share $dir/opt/share; ln -s ../opt/share $dir/usr/share; dpkg-deb --root-owner-group --build $dir virtax-host-dkms_1.0_all.deb >/dev/null'

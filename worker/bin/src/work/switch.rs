@@ -831,6 +831,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 from: self.shared.node().0,
                 built: None,
                 attempt: self.attempt.clone(),
+                position: self.parts.cluster.position(),
             }),
         )
         .await

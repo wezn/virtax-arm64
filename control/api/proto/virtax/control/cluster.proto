@@ -327,4 +327,18 @@ message Totals {
   uint64 pool = 6;
   // Bytes of the pool layers hold.
   uint64 pool_used = 7;
+  // The same for the workers of each architecture the cluster has, x86-64
+  // first: what a machine of that architecture can be placed on. A cluster
+  // before rules 8 has x86-64 alone.
+  repeated ArchitectureTotals by_architecture = 8;
+}
+
+message ArchitectureTotals {
+  virtax.machine.Architecture architecture = 1;
+  uint32 workers = 2;
+  // The machines of that architecture, in any phase.
+  uint32 machines = 3;
+  uint64 cpus = 4;
+  uint64 memory = 5;
+  uint64 memory_used = 6;
 }

@@ -19,6 +19,36 @@ pub enum Kind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Architecture {
+    #[value(name = "x86-64")]
+    X86_64,
+    #[value(name = "arm64")]
+    Arm64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum InterruptController {
+    #[value(name = "gic-v3")]
+    GicV3,
+    #[value(name = "gic-v2")]
+    GicV2,
+}
+
+pub fn interrupt_controller(controller: InterruptController) -> virtax::InterruptController {
+    match controller {
+        InterruptController::GicV3 => virtax::InterruptController::GicV3,
+        InterruptController::GicV2 => virtax::InterruptController::GicV2,
+    }
+}
+
+pub fn architecture(architecture: Architecture) -> virtax::Architecture {
+    match architecture {
+        Architecture::X86_64 => virtax::Architecture::X86_64,
+        Architecture::Arm64 => virtax::Architecture::Arm64,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum WhenItEnds {
     #[value(help = "the machine stops")]
     Stop,
@@ -129,6 +159,18 @@ pub struct Making {
         help = "the worker it goes on; the one the cluster picks, unless given"
     )]
     pub on: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        help = "for an efi machine, the architecture of the system on its disk: x86-64 or arm64. An oci machine is of its boot disk's architecture, and a machine made from a point of the point's, so neither takes it"
+    )]
+    pub architecture: Option<Architecture>,
+    #[arg(
+        long,
+        value_enum,
+        help = "for an oci machine of arm64, the interrupt controller it has for life: gic-v3, or gic-v2 for a machine of at most 8 processors, which runs only on workers that give one. What the cluster chooses, unless given. A machine made from a point has the point's, so it does not take it"
+    )]
+    pub interrupt_controller: Option<InterruptController>,
 }
 
 pub const ONE_GIB: u64 = 1 << 30;
@@ -145,6 +187,20 @@ fn not_from_point(flag: String) -> Failure {
         "a machine made from a point takes its kind, its size and what it runs from the point",
     )
     .detail("flag", flag)
+}
+
+fn architecture_of_its_disk() -> Failure {
+    Failure::invalid(
+        "an oci machine is of its boot disk's architecture: --architecture is for an efi machine",
+    )
+    .detail("flag", "--architecture")
+}
+
+fn interrupt_controller_of_oci() -> Failure {
+    Failure::invalid(
+        "an efi machine has no interrupt controller to choose: --interrupt-controller is for an oci machine",
+    )
+    .detail("flag", "--interrupt-controller")
 }
 
 fn nothing_inside(flag: String) -> Failure {
@@ -271,10 +327,12 @@ pub enum Start {
         disk: String,
         size: virtax::Size,
         inside: Box<virtax::Inside>,
+        interrupt_controller: Option<virtax::InterruptController>,
     },
     Efi {
         disk: String,
         size: virtax::Size,
+        architecture: Option<virtax::Architecture>,
     },
     Point {
         point: String,
@@ -303,6 +361,11 @@ impl Making {
     fn sized(&self) -> Option<String> {
         first_given([
             ("--kind", self.kind.is_some()),
+            ("--architecture", self.architecture.is_some()),
+            (
+                "--interrupt-controller",
+                self.interrupt_controller.is_some(),
+            ),
             ("--cpus", self.cpus.is_some()),
             ("--memory", self.memory.is_some()),
             ("--most-cpus", self.most_cpus.is_some()),
@@ -363,15 +426,23 @@ impl Making {
         Ok(match self.kind {
             Some(Kind::Efi) => match inside {
                 Some(flag) => return Err(nothing_inside(flag)),
+                None if self.interrupt_controller.is_some() => {
+                    return Err(interrupt_controller_of_oci());
+                }
                 None => Start::Efi {
                     disk: disk.to_owned(),
                     size,
+                    architecture: self.architecture.map(architecture),
                 },
             },
+            Some(Kind::Oci) | None if self.architecture.is_some() => {
+                return Err(architecture_of_its_disk());
+            }
             Some(Kind::Oci) | None => Start::Oci {
                 disk: disk.to_owned(),
                 size,
                 inside: Box::new(self.inside(args, inner, services)?),
+                interrupt_controller: self.interrupt_controller.map(interrupt_controller),
             },
         })
     }

@@ -34,6 +34,14 @@ pub struct Page {
 }
 
 pub const KNOWS_RESUMES: u32 = 1;
+/// The guest module takes the slots' changes (arm64): it set this once its
+/// handler was in place, and clears it before it lets the line go.
+pub const KNOWS_SLOTS: u32 = 2;
+
+/// Where in the page an arm64 machine finds the processors it is given (256
+/// bits, four little-endian u64): right after the page's fields.
+pub const PROCESSORS_AT: u64 = std::mem::size_of::<Page>() as u64;
+const _: () = assert!(PROCESSORS_AT == 120);
 
 fn random<const N: usize>() -> anyhow::Result<[u8; N]> {
     let mut bytes = [0; N];
@@ -91,32 +99,11 @@ fn blank() -> Page {
     }
 }
 
-pub fn start(
-    memory: &GuestMemoryMmap,
-    _boot: &crate::fitting::Boot,
-    why: Why,
-) -> anyhow::Result<()> {
-    // The ArmVirt firmware has no Virtax driver. The first pages of RAM
-    // contain its FDT, which a snapshot can catch before firmware reads it.
-    #[cfg(target_arch = "aarch64")]
-    if matches!(_boot, crate::fitting::Boot::Firmware { .. }) {
-        memory.write_slice(
-            &random::<GENERATION>()?,
-            GuestAddress(arch::FIRMWARE_GENERATION),
-        )?;
-        return Ok(());
-    }
-    match why {
-        Why::Booted => booted(memory),
-        Why::Carried => carried(memory),
-    }
-}
-
-fn booted(memory: &GuestMemoryMmap) -> anyhow::Result<()> {
+pub fn booted(memory: &GuestMemoryMmap) -> anyhow::Result<()> {
     write(memory, &blank())
 }
 
-fn carried(memory: &GuestMemoryMmap) -> anyhow::Result<()> {
+pub fn carried(memory: &GuestMemoryMmap) -> anyhow::Result<()> {
     let before = read(memory)?.unwrap_or_else(blank);
     write(
         memory,
@@ -128,6 +115,17 @@ fn carried(memory: &GuestMemoryMmap) -> anyhow::Result<()> {
             ..before
         },
     )
+}
+
+/// Whether a guest module is in the machine to be told: every one says so in
+/// the page as it loads (`knows`).
+pub fn known(memory: &GuestMemoryMmap) -> anyhow::Result<bool> {
+    knows(memory, KNOWS_RESUMES)
+}
+
+/// Whether the guest module says, now, that it knows `what`.
+pub fn knows(memory: &GuestMemoryMmap, what: u32) -> anyhow::Result<bool> {
+    Ok(read(memory)?.is_some_and(|page| page.knows & what != 0))
 }
 
 /// Tells a guest module that knows of resumes that its machine was resumed,
@@ -157,7 +155,8 @@ mod tests {
     use super::*;
 
     fn memory() -> GuestMemoryMmap {
-        GuestMemoryMmap::from_ranges(&[(GuestAddress(arch::ram(1 << 20)[0].at), 1 << 20)]).unwrap()
+        GuestMemoryMmap::from_ranges(&[(GuestAddress(arch::COMEBACK & !0xf_ffff), 1 << 20)])
+            .unwrap()
     }
 
     fn generation(memory: &GuestMemoryMmap) -> [u8; GENERATION] {
@@ -166,33 +165,6 @@ mod tests {
             .read_slice(&mut id, GuestAddress(arch::GENERATION))
             .unwrap();
         id
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn carrying_firmware_refreshes_the_id_without_overwriting_the_device_tree() {
-        let memory = memory();
-        let boot = crate::fitting::Boot::Firmware {
-            firmware: "/firmware.fd".to_string().into(),
-        };
-        let first = GuestAddress(arch::COMEBACK);
-        let length = (arch::FIRMWARE_GENERATION - arch::COMEBACK) as usize;
-        let tree = vec![0xa5; length];
-        memory.write_slice(&tree, first).unwrap();
-        let id = || {
-            let mut bytes = [0; GENERATION];
-            memory
-                .read_slice(&mut bytes, GuestAddress(arch::FIRMWARE_GENERATION))
-                .unwrap();
-            bytes
-        };
-        start(&memory, &boot, Why::Booted).unwrap();
-        let before = id();
-        start(&memory, &boot, Why::Carried).unwrap();
-        assert_ne!(before, id());
-        let mut after = vec![0; length];
-        memory.read_slice(&mut after, first).unwrap();
-        assert_eq!(after, tree);
     }
 
     #[test]

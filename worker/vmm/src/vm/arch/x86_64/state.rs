@@ -132,7 +132,7 @@ pub fn save_processor(vcpu: &VcpuFd, host: &Host) -> anyhow::Result<saved::Proce
             .collect(),
         events: bytes(&events),
         tsc_khz,
-        arm_registers: Vec::new(),
+        registers: Vec::new(),
     })
 }
 
@@ -264,7 +264,7 @@ pub fn restore_processor(
     Ok(())
 }
 
-pub fn save_chips(vm: &VmFd) -> anyhow::Result<saved::Chips> {
+pub fn save_chips(vm: &VmFd, _irqchip: &super::Irqchip) -> anyhow::Result<saved::Chips> {
     let clock = vm.get_clock()?;
     let irqchips = CHIPS
         .iter()
@@ -280,13 +280,16 @@ pub fn save_chips(vm: &VmFd) -> anyhow::Result<saved::Chips> {
     Ok(saved::Chips {
         clock: bytes(&clock),
         irqchips,
-        arm_interrupts: Vec::new(),
-        arm_flash: None,
-        arm_fw_cfg: None,
+        gic: Vec::new(),
+        interrupt_controller: saved::InterruptController::GicV3.into(),
     })
 }
 
-pub fn restore_chips(vm: &VmFd, saved: &saved::Chips) -> anyhow::Result<()> {
+pub fn restore_chips(
+    vm: &VmFd,
+    _irqchip: &super::Irqchip,
+    saved: &saved::Chips,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         saved.irqchips.len() == CHIPS.len(),
         "the state has {} interrupt controllers where a machine has {}",
@@ -410,7 +413,8 @@ mod tests {
         let kvm = Kvm::new().expect("KVM");
         let made = || {
             let vm = kvm.create_vm().expect("a VM");
-            super::super::create(&vm).expect("its interrupt controllers");
+            super::super::create(&vm, crate::fitting::InterruptController::GicV3, 1)
+                .expect("its interrupt controllers");
             vm
         };
         let leaf = |cpuid: &CpuId, function: u32| {

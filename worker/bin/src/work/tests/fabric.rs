@@ -310,6 +310,7 @@ impl Bed {
                     name: "root".into(),
                     volume: "m.root".into(),
                 }],
+                begin: None,
             },
         )
         .await;
@@ -419,6 +420,7 @@ impl Bed {
 
 fn expect() -> tonic::Request<crate::proto::ExpectRequest> {
     tonic::Request::new(crate::proto::ExpectRequest {
+        position: 0,
         assets: false,
         attempt: String::new(),
         machine: "m".into(),

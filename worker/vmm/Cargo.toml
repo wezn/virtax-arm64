@@ -6,7 +6,6 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-acpi_tables.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
@@ -38,11 +37,20 @@ vm-superio.workspace = true
 vmm-sys-util.workspace = true
 zerocopy.workspace = true
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+acpi_tables.workspace = true
+linux-loader.workspace = true
+
 [build-dependencies]
 protox.workspace = true
 tonic-prost-build.workspace = true
 
+[features]
+# Hooks only the vmm's own tests turn on: never in a build that runs machines.
+testing = []
+
 [dev-dependencies]
+virtax-vmm = { path = ".", features = ["testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }
 virtax-init-proto.workspace = true

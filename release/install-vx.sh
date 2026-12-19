@@ -33,9 +33,11 @@ if [ "$os" = linux ]; then
     fi
 fi
 
-case "$arch" in
-x86_64 | amd64) arch=x86_64 ;;
-arm64 | aarch64) arch=arm64 ;;
+# Named as each system's release files are: arm64 on macOS, aarch64 on Linux, as uname -m says it there.
+case "$os:$arch" in
+*:x86_64 | *:amd64) arch=x86_64 ;;
+darwin:arm64 | darwin:aarch64) arch=arm64 ;;
+linux:arm64 | linux:aarch64) arch=aarch64 ;;
 *)
     echo "unsupported architecture: $arch" >&2
     exit 1

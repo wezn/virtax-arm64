@@ -78,6 +78,7 @@ async fn a_move_under_the_pool_way_skips_the_rounds_and_takes_the_hand_over() {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;

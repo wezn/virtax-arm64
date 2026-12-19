@@ -271,8 +271,25 @@ pub struct HostService {
     #[serde(default)]
     pub args: Vec<String>,
     pub config: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "own_variables")]
     pub variables: BTreeMap<String, Variable>,
+}
+
+/// The variable in which the worker tells a host service its own name: it
+/// sets it itself, so the configuration may not.
+pub const NODE_VARIABLE: &str = "VIRTAX_NODE";
+
+/// A host service's variables, refusing the one the worker sets itself.
+fn own_variables<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Variable>, D::Error> {
+    let variables = BTreeMap::<String, Variable>::deserialize(deserializer)?;
+    if variables.contains_key(NODE_VARIABLE) {
+        return Err(serde::de::Error::custom(format!(
+            "{NODE_VARIABLE} is set by the worker to its own name: a host service's variables may not name it"
+        )));
+    }
+    Ok(variables)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -1365,6 +1382,35 @@ mod tests {
         assert_eq!(configuration.own.listen, everywhere());
         assert_eq!(configuration.own.worker().spare, 2);
         assert!(configuration.own.ingress().addresses.is_empty());
+    }
+
+    #[test]
+    fn a_host_service_may_not_name_the_variable_the_worker_sets_itself() {
+        let refused = toml::from_str::<HostService>(
+            r#"
+            name = "blink"
+            at = "10.64.0.10"
+            image = "example/blink:1"
+            variables = { MODE = "on", VIRTAX_NODE = "worker-1" }
+            "#,
+        )
+        .expect_err("the worker sets VIRTAX_NODE itself");
+        assert!(
+            refused
+                .message()
+                .contains("VIRTAX_NODE is set by the worker"),
+            "{refused}"
+        );
+        let taken = toml::from_str::<HostService>(
+            r#"
+            name = "blink"
+            at = "10.64.0.10"
+            image = "example/blink:1"
+            variables = { MODE = "on" }
+            "#,
+        )
+        .expect("any other name");
+        assert_eq!(taken.variables.len(), 1);
     }
 
     #[test]

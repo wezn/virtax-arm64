@@ -1,0 +1,75 @@
+#!/bin/bash
+# Tests worker/try/nightly/arm on this computer, against no host, with a stand-in for hosts-proof (HOSTS_PROOF):
+# the runner's file (--aws, aws.py's shape) read, and refused when it lacks a part; hosts-proof's "ok:" and "FAILED:"
+# lines made checks, its figures kept under the stage's names, its verdict checked; a run that outlasts the budget
+# stopped and the hosts taken down; --cleanup taking them down.
+#
+#   worker/try/nightly/arm-test
+set -uo pipefail
+stage=$(cd "$(dirname "$0")" && pwd)/arm
+here=$(mktemp -d)
+trap 'rm -rf "$here"' EXIT
+bad=0
+check() { if eval "$2"; then echo "ok: $1"; else echo "FAILED: $1"; bad=$((bad + 1)); fi; }
+
+touch "$here/key"
+hosts() {
+    cat <<FILE
+{"stage": "arm", "run": "test", "region": "eu-central-1", "zone_id": "euc1-az1",
+ "hosts": [{"role": "control", "public": "198.51.100.20", "private": "192.0.2.20", "second": "192.0.2.21", "arch": "arm64", "type": "t"},
+           {"role": "worker-0", "public": "198.51.100.40", "private": "192.0.2.40", "arch": "arm64", "type": "t"},
+           {"role": "worker-1", "public": "198.51.100.50", "private": "192.0.2.50", "arch": "${1:-arm64}", "type": "t", "pool_disk": ${2:-true}}],
+ "ssh": {"user": "ubuntu", "key": "$here/key"}, "bucket": null,
+ "release": {"version": "0.0.0-test", "url": "https://releases.example.org"}}
+FILE
+}
+hosts >"$here/hosts.json"
+hosts amd64 >"$here/mixed.json"
+hosts arm64 false >"$here/nopool.json"
+cat >"$here/stand-in" <<'TOOL'
+#!/bin/sh
+if [ "$1" = down ]; then echo "$*" >>"$(dirname "$0")/downs"; exit 0; fi
+cp "$2" "$(dirname "$0")/given.env"
+if [ -n "${HANG:-}" ]; then echo "09:00:00 ok: the release is served"; exec sleep 600; fi
+cat <<LINES
+09:00:01 ok: each worker says its architecture: worker-arm-a=arm64 worker-arm-b=arm64
+figure: up_seconds 98
+figure: cold_boot_ms 412
+figure: wake_ms_a_running_machine 1210
+figure: held_ms_median 33.1
+figure: held_ms_worst 65
+figure: moves 20
+figure: moves_called_off 0
+figure: differing_pages 0
+09:00:02 FAILED: memory resized after a wake with plugged devices, but MemTotal stays 1006172 kB (the fault #1620 fixes)
+FAIL (1)
+LINES
+TOOL
+chmod +x "$here/stand-in"
+run() { HOSTS_PROOF=$here/stand-in "$stage" --out "$here/$2" --budget "$3" --run "$2" --aws "$1" >"$here/$2.log" 2>&1; }
+
+run "$here/hosts.json" one 600
+result=$here/one/result.json
+check "the hosts become hosts-proof's file" "grep -q '^PROOF_HOST_CONTROL=.198.51.100.20 192.0.2.20 - 192.0.2.21.$' '$here/given.env' && grep -q '^PROOF_HOST_ARM_B=.198.51.100.50 192.0.2.50 -.$' '$here/given.env' && grep -q '^PROOF_JUDGE_MOVES=20$' '$here/given.env'"
+check "the release is its address and version" "grep -q '^PROOF_RELEASE=https://releases.example.org/releases/0.0.0-test$' '$here/given.env'"
+check "the pool is on the worker with pool_disk" "grep -q '^PROOF_POOL_HOST=ARM_B$' '$here/given.env'"
+check "an ok line is a passed check" "jq -e '.checks[] | select(.name == \"each worker says its architecture: worker-arm-a=arm64 worker-arm-b=arm64\" and .ok)' '$result' >/dev/null"
+check "a FAILED line is a failed check, its numbers taken out of its name" "jq -e '.checks[] | select(.name == \"memory resized after a wake with plugged devices, but MemTotal stays # kB (the fault #1620 fixes)\" and (.ok | not))' '$result' >/dev/null"
+check "the figures are kept under the stage's names" "[ \"\$(jq -c '.figures | map_values(.value)' '$result')\" = '{\"up_seconds\":98,\"cold_boot_ms\":412,\"wake_ms\":1210,\"held_ms_median\":33.1,\"held_ms_worst\":65,\"moves\":20,\"moves_called_off\":0,\"differing_pages\":0}' ]"
+check "FAIL from hosts-proof fails the stage" "[ \"\$(jq -r .status '$result')\" = fail ]"
+
+run "$here/mixed.json" two 600
+check "a worker that is not arm64 is refused" "jq -e '.checks[] | select(.name == \"the stage ran\" and (.ok | not) and (.detail | test(\"two arm64 workers\")))' '$here/two/result.json' >/dev/null"
+run "$here/nopool.json" five 600
+check "no worker with pool_disk is refused" "jq -e '.checks[] | select(.name == \"the stage ran\" and (.ok | not) and (.detail | test(\"pool_disk\")))' '$here/five/result.json' >/dev/null"
+
+rm -f "$here/downs"
+HANG=1 run "$here/hosts.json" three 70
+check "a run past the budget is stopped" "jq -e '.checks[] | select(.name == \"hosts-proof ended within the stage'\"'\"'s budget\" and (.ok | not))' '$here/three/result.json' >/dev/null"
+check "then the hosts are taken down" "grep -q 'down .*three/proof.env CONTROL ARM_A ARM_B' '$here/downs'"
+
+rm -f "$here/downs"
+HOSTS_PROOF=$here/stand-in TMPDIR=$here "$stage" --cleanup --run four --aws "$here/hosts.json" >/dev/null 2>&1
+check "--cleanup takes the hosts down" "grep -q 'down .*nightly-arm-four/proof.env CONTROL ARM_A ARM_B' '$here/downs'"
+
+if [ $bad -eq 0 ]; then echo PASS; else echo "FAIL ($bad)"; exit 1; fi

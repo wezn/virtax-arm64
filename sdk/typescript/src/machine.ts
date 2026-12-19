@@ -49,6 +49,33 @@ export type DeviceState = BlockState | NetState;
 
 export type Kind = "oci" | "efi";
 
+/** The architecture of a host's processors, and of what runs on them: a machine runs only on a worker of its own. */
+export type Architecture = "x86-64" | "arm64";
+
+/** What a machine needs of the worker it runs on, key by key: its architecture, for now alone. Fixed when the machine is made, never changed. */
+export interface Needs {
+  /** The architecture of what the machine is made from: an oci machine's is its boot disk's, an efi machine's is the one said when it was made, and a machine made from a point needs what the point's machine needed. */
+  readonly architecture: Architecture;
+  /** For an arm64 machine, the interrupt controller it has for life; not there for an x86-64 machine, which needs none. */
+  readonly interruptController?: InterruptController;
+}
+
+/** An arm64 machine's interrupt controller: `gic-v3`, a GICv3 with its ITS; `gic-v2`, a GICv2 with no ITS, for a machine of at most 8 processors. A machine runs only on a worker that gives it. */
+export type InterruptController = "gic-v3" | "gic-v2";
+
+/** What a worker has of what a machine can need, key by key, in the shape of `Needs`. */
+export interface Has {
+  /** The architecture of the worker's host. */
+  readonly architecture: Architecture;
+  /** For an arm64 worker, every interrupt controller its host's KVM gives a machine; not there for an x86-64 worker. */
+  readonly interruptControllers?: readonly InterruptController[];
+}
+
+/** One key of what a machine needs that a worker does not cover, with what the worker has and what the machine needs of it. */
+export type Lacking =
+  | { readonly key: "architecture"; readonly has: Architecture; readonly needs: Architecture }
+  | { readonly key: "interruptController"; readonly has: readonly InterruptController[]; readonly needs: InterruptController };
+
 export interface Wanted {
   readonly machine: MachineId;
   readonly wanted: Phase;
@@ -89,6 +116,8 @@ export interface Shape {
 interface MachineCommon extends Described {
   readonly id: MachineId;
   readonly shape: Shape;
+  /** What it needs of the worker it runs on. */
+  readonly needs: Needs;
   readonly cpus: number;
   readonly memory: Bytes;
   readonly devices: readonly DeviceState[];
@@ -142,15 +171,27 @@ interface Size {
 export interface CreateOci extends CreateCommon, Size, Run, Environment {
   from: OciImage;
   services?: readonly UsesService[];
+  /** An oci machine is of its boot disk's architecture. */
+  architecture?: never;
+  /** For an arm64 machine, the interrupt controller it has for life: `gic-v3`, or `gic-v2` for a machine of at most 8 processors, which runs only on workers that give one; unless given, what the cluster chooses. Refused for a boot disk of another architecture (`no-interrupt-controller-there`), and for a gic-v2 with more than 8 processors (`gic-v2-processors`). */
+  interruptController?: InterruptController;
 }
 
 export interface CreateEfi extends CreateCommon, Size {
   from: EfiImage;
+  /** The architecture of the system on its boot disk, which a disk that brings its own system does not say; unless given, what the cluster chooses. A boot disk of another architecture is refused (`other-architecture`), and so is arm64 while virtax carries no firmware for it (`no-firmware-there`). */
+  architecture?: Architecture;
+  /** An efi machine has no interrupt controller to choose. */
+  interruptController?: never;
 }
 
 /** A machine made from a point carries on from it: it is of the point's kind and size, and runs what the point's machine ran, with the same environment and secrets. Change those after it is made, with `setEnvironment`, `setEnv`, `addService` or the file operations. */
 export interface CreateResumed<From extends OciResume | EfiResume> extends CreateCommon {
   from: From;
+  /** A machine made from a point is of the point's architecture. */
+  architecture?: never;
+  /** A machine made from a point has the point's interrupt controller. */
+  interruptController?: never;
   cpus?: never;
   memory?: never;
   most?: never;

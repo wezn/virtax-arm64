@@ -51,6 +51,10 @@ fn join(state: &mut State) {
                 at: String::from("10.0.0.1"),
                 kind: proto::NodeKind::Worker as i32,
                 applies: Some(proto::Applies { from: 5, to: 5 }),
+                has: Some(virtax_machine::proto::Has {
+                    architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                    interrupt_controllers: Vec::new(),
+                }),
             })),
         },
     );

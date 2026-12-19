@@ -310,6 +310,12 @@ impl Block {
         address & self.mask() == self.address & self.mask()
     }
 
+    /// The machines' gateway in this block: its first address after the
+    /// block's own, as every node of the cluster takes it.
+    pub fn gateway(self) -> Ipv4Addr {
+        Ipv4Addr::from_bits((self.address & self.mask()).to_bits().wrapping_add(1))
+    }
+
     pub fn holds_host(self, address: Ipv4Addr) -> bool {
         const MOST_FOR_HOSTS: u8 = 30;
         let first = self.address & self.mask();

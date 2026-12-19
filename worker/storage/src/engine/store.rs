@@ -1946,13 +1946,15 @@ mod tests {
             "the second went unkept"
         );
         assert!(!store.has(1), "the unkept chunk is not recorded");
+        // Counted unkept as it is offered, the fetch ends just after: what is
+        // waited for is the ending itself.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let fetching = || store.fetching.lock().expect("the fetches").contains_key(&1);
+        while fetching() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(
-            store
-                .fetching
-                .lock()
-                .expect("the fetches")
-                .get(&1)
-                .is_none(),
+            !fetching(),
             "its fetch has ended, so a read of it again fetches it again"
         );
     }

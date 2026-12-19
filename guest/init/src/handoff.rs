@@ -20,6 +20,19 @@ pub struct Handoff {
     pub services: Vec<Service>,
     #[prost(int32, optional, tag = "9")]
     pub unanswered: Option<i32>,
+    #[prost(message, repeated, tag = "10")]
+    pub marks: Vec<Mark>,
+}
+
+/// What init knows of a disk it mounted (disks::Mark), by its path.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Mark {
+    #[prost(string, tag = "1")]
+    pub at: String,
+    #[prost(uint64, tag = "2")]
+    pub id: u64,
+    #[prost(uint64, tag = "3")]
+    pub disk: u64,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -93,6 +106,11 @@ mod tests {
                 ended: None,
             }],
             unanswered: Some(127 << 8),
+            marks: vec![Mark {
+                at: "/data".into(),
+                id: 40,
+                disk: (254 << 8) | 16,
+            }],
         };
         let bytes = handoff.encode_to_vec();
         assert_eq!(Handoff::decode(bytes.as_slice()).unwrap(), handoff);

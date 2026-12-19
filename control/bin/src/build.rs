@@ -29,6 +29,12 @@ pub async fn tell(api: Api, stop: CancellationToken) {
             .table::<ControlApplies>()
             .get(&own)
             .map(|row| *row.applies());
+        if let Some(said) =
+            virtax_cluster::proposer::has_told(&state, &own, Some(virtax_cluster::host_has()))
+            && let Err(status) = api.propose::<Noted>(Change::HasSaid(said)).await
+        {
+            tracing::debug!(%status, "what this control node's host has is not recorded yet");
+        }
         let told = Some(virtax_cluster::APPLIES);
         if recorded.as_deref() == Some(virtax_cluster::BUILD) && applies == told && size.is_none() {
             continue;

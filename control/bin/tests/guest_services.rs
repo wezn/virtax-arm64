@@ -66,6 +66,7 @@ async fn a_machine_is_given_only_the_guest_services_the_configuration_has() {
         .create(machine::CreateRequest {
             start: Some(Start {
                 from: Some(start::From::Oci(Box::new(FromOci {
+                    interrupt_controller: None,
                     disk: "dsk_none".to_owned(),
                     size: Some(Size {
                         cpus: 1,

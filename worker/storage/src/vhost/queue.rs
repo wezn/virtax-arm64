@@ -1,14 +1,15 @@
 use std::os::fd::AsRawFd;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use virtio_queue::desc::split::Descriptor;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::GuestMemoryMmap;
+use vm_memory::{Bytes as _, GuestAddress, GuestMemoryMmap};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use super::Block;
+use super::inflight::Tracked;
 use super::request::{self, Asked, ID_BYTES, Order};
 use super::room::{Gate, Waiting};
 use super::workers::Workers;
@@ -21,6 +22,7 @@ pub struct Serving<B> {
     pub memory: Arc<GuestMemoryMmap>,
     pub workers: Arc<Workers>,
     pub gate: Arc<Gate>,
+    pub mapped: Arc<super::Mapped>,
 }
 
 struct Shared<B> {
@@ -30,6 +32,53 @@ struct Shared<B> {
     call: Call,
     in_flight: Mutex<usize>,
     settled: Condvar,
+    /// The ring's part of the vmm's region of what is in flight, if the
+    /// session has one, and the counter the next request taken is marked
+    /// with.
+    tracked: Option<Tracked>,
+    counter: AtomicU64,
+}
+
+/// A ring's start with the vmm's region: its part of it, the heads it marks
+/// in flight to take again, and the counter to go on from.
+pub struct Tracking {
+    pub tracked: Tracked,
+    pub again: Vec<u16>,
+    pub counter: u64,
+}
+
+/// The descriptors of the chain at `head` of a ring of `size` whose table is
+/// at `table`, an indirect table followed as the ring's own: for a request
+/// taken again from what the region marks, as the ring's iterator would
+/// give them. None for a chain the ring could not have given.
+fn chain_at(memory: &GuestMemoryMmap, table: u64, size: u16, head: u16) -> Option<Vec<Descriptor>> {
+    let read = |table: u64, index: u16| -> Option<Descriptor> {
+        memory
+            .read_obj(GuestAddress(table.checked_add(u64::from(index) * 16)?))
+            .ok()
+    };
+    let first = read(table, head).filter(|_| head < size)?;
+    let (table, size, mut at) = match first.refers_to_indirect_table() {
+        true => {
+            let entries = u16::try_from(first.len() / 16).ok()?;
+            (first.addr().0, entries, 0)
+        }
+        false => (table, size, head),
+    };
+    let mut chain = Vec::new();
+    loop {
+        let descriptor = read(table, at)?;
+        if chain.len() >= usize::from(size) || descriptor.refers_to_indirect_table() {
+            return None;
+        }
+        let next = descriptor.has_next().then(|| descriptor.next());
+        chain.push(descriptor);
+        match next {
+            Some(next) if next < size => at = next,
+            Some(_) => return None,
+            None => return Some(chain),
+        }
+    }
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -73,10 +122,21 @@ pub fn reachable(queue: &Queue, memory: &GuestMemoryMmap) -> Result<(), Broken> 
 impl<B: Block> Shared<B> {
     fn answer(&self, head: u16, written: u32) {
         let memory = self.serving.memory.as_ref();
-        {
+        // Answered only while the machine's memory is mapped: once it is let
+        // go, the answer would reach memory of the storage server's own, and
+        // the request stays marked in flight for the next session to do.
+        self.serving.mapped.while_mapped(|| {
             let mut queue = locked(&self.queue);
+            if let Some(tracked) = &self.tracked {
+                tracked.answering(head);
+            }
             if let Err(error) = queue.add_used(memory, head, written) {
                 tracing::warn!(queue = self.index, %error, "cannot answer a request");
+            }
+            #[cfg(feature = "testing")]
+            super::ending::reached(super::ending::Point::Answered);
+            if let Some(tracked) = &self.tracked {
+                tracked.answered(head, queue.next_used());
             }
             match queue.needs_notification(memory) {
                 Ok(false) => {}
@@ -88,7 +148,7 @@ impl<B: Block> Shared<B> {
                     }
                 }
             }
-        }
+        });
         self.settle_one();
     }
 
@@ -112,11 +172,14 @@ impl<B: Block> Shared<B> {
             let serving = &shared.serving;
             let answer = request::handle(
                 serving.memory.as_ref(),
+                serving.mapped.as_ref(),
                 serving.disk.as_ref(),
                 &serving.id,
                 &descriptors,
                 asked,
             );
+            #[cfg(feature = "testing")]
+            super::ending::reached(super::ending::Point::Written);
             shared.answer(head, answer.written);
             if let Some(done) = done {
                 done();
@@ -136,6 +199,42 @@ impl<B: Block> Shared<B> {
             }
             queue.enable_notification(memory)?
         };
+        if let Some(tracked) = &self.tracked {
+            for (head, _) in &taken {
+                tracked.taken(*head, self.counter.fetch_add(1, Ordering::Relaxed));
+            }
+        }
+        self.dispatch(taken);
+        Ok(more)
+    }
+
+    /// Takes again what the vmm's region marks in flight, in the order it was
+    /// first taken, before anything new: marked still, it is carried out as
+    /// when it was taken.
+    fn take_again(self: &Arc<Self>, heads: &[u16]) {
+        let memory = self.serving.memory.as_ref();
+        let (table, size) = {
+            let queue = locked(&self.queue);
+            (queue.desc_table(), queue.size())
+        };
+        let mut again = Vec::with_capacity(heads.len());
+        for head in heads {
+            match chain_at(memory, table, size, *head) {
+                Some(descriptors) => again.push((*head, descriptors)),
+                None => {
+                    tracing::error!(
+                        queue = self.index,
+                        head,
+                        "a request marked in flight is not a chain the ring could have given; it is not taken again"
+                    );
+                }
+            }
+        }
+        self.dispatch(again);
+    }
+
+    fn dispatch(self: &Arc<Self>, taken: Vec<(u16, Vec<Descriptor>)>) {
+        let memory = self.serving.memory.as_ref();
         *locked(&self.in_flight) += taken.len();
         for (head, descriptors) in taken {
             let asked = request::asked(memory, &descriptors);
@@ -155,7 +254,6 @@ impl<B: Block> Shared<B> {
                 }
             }
         }
-        Ok(more)
     }
 
     fn settle(&self) {
@@ -210,8 +308,17 @@ impl Running {
         kick: EventFd,
         call: Call,
         serving: Serving<B>,
+        tracking: Option<Tracking>,
     ) -> std::io::Result<Self> {
         let stop = EventFd::new(EFD_NONBLOCK)?;
+        let (tracked, again, counter) = match tracking {
+            Some(Tracking {
+                tracked,
+                again,
+                counter,
+            }) => (Some(tracked), again, counter),
+            None => (None, Vec::new(), 1),
+        };
         let shared = Arc::new(Shared {
             index,
             serving,
@@ -219,11 +326,16 @@ impl Running {
             call,
             in_flight: Mutex::new(0),
             settled: Condvar::new(),
+            tracked,
+            counter: AtomicU64::new(counter),
         });
         let stopping = stop.try_clone()?;
         let thread = std::thread::Builder::new()
             .name(format!("virtax-blk-q{index}"))
-            .spawn(move || run(&shared, &kick, &stopping))?;
+            .spawn(move || {
+                shared.take_again(&again);
+                run(&shared, &kick, &stopping)
+            })?;
         Ok(Self { stop, thread })
     }
 
@@ -284,6 +396,13 @@ fn run<B: Block>(shared: &Arc<Shared<B>>, kick: &EventFd, stop: &EventFd) -> u16
             ready = true;
         }
     }
+    // On a save, what was taken after the vmm's stop forced the gate, and
+    // held there because the disk is short of room, is sent now that nothing
+    // more is taken: settle waits for every request taken, and the stop is
+    // answered only once each is, so none may wait for room. At a session's
+    // end the gate is abandoned first, with the machine's memory no longer
+    // mapped, and this sends nothing.
+    shared.serving.gate.force();
     shared.settle();
     locked(&shared.queue).next_avail()
 }

@@ -589,6 +589,10 @@ fn joined(name: &str) -> Change {
             at: String::from("10.0.0.9"),
             kind: kind as i32,
             applies: Some(virtax_cluster::APPLIES),
+            has: Some(model::Has {
+                architecture: model::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     }
 }
@@ -863,6 +867,7 @@ fn captured_and_taken() -> Vec<Change> {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk: String::from("dsk-1"),
                     size: Some(model::Size {
                         cpus: 2,
@@ -939,6 +944,7 @@ fn a_machine() -> Vec<Change> {
             id: "mch_1".to_owned(),
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk: "dsk_1".to_owned(),
                     size: Some(model::Size {
                         cpus: 1,
@@ -993,6 +999,7 @@ fn a_machine_with_its_regions() -> Vec<Change> {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk: String::from("dsk-r"),
                     size: Some(model::Size {
                         cpus: 1,

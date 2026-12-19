@@ -1,0 +1,177 @@
+#!/bin/bash
+# The gic-v2 path on any x86-64 or arm64 machine, without a GICv2 host: QEMU (TCG) emulates an arm64 host, a
+# Cortex-A76 with EL2 and a GICv2, and runs Ubuntu's kernel, whose KVM gives a vGICv2. In it the vmm's gic_v2 test
+# (worker/vmm/tests/gic_v2.rs) boots a machine with a gic-v2 from a vhost-user-blk disk and with a net, through the
+# vmm's v2m frame; saves it, carries it on in a second vmm, and resizes its processors. About a minute a run.
+#   worker/vmm/try/gic-v2-emulated [IMAGE]
+# IMAGE is the arm64 guest kernel (guest/linux/build's Image); without it the script builds it. VIRTAX_TRY_MOST sets
+# the machine's most processors, 4 unless it says another, to 8; VIRTAX_LOG the vmm's log, info unless it says
+# another. Needs qemu-system-aarch64, the aarch64 cross gcc (gcc-aarch64-linux-gnu) on an x86-64 machine, mkfs.ext4,
+# cpio, zstd, dpkg-deb, python3 and curl; installs nothing.
+# The emulated host's kernel, busybox and modules, and every package it runs, come from Ubuntu's archive, each
+# checked by its sha256: the kernel's three by the sums below, the packages by those of the archive's index.
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+ports=http://ports.ubuntu.com/ubuntu-ports
+launchpad=https://launchpad.net/ubuntu/+archive/primary/+files
+kernel=linux-image-unsigned-6.8.0-155-generic_6.8.0-155.155_arm64.deb
+kernel_sha256=5092ad581ef65ae9cfe5603f7f95f7005dbbc8795bb6125a6454579ba9fe425e
+modules=linux-modules-6.8.0-155-generic_6.8.0-155.155_arm64.deb
+modules_sha256=55ef059894d12e08c128676ec099011913e1dc15a68cf70e7a06bb0c242e51cd
+busybox=busybox-static_1.36.1-6ubuntu3_arm64.deb
+busybox_sha256=1a8c03948f99dfbb90efd93d9214418b416ac0737ed4c90938ebbcd645f10682
+alpine_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/aarch64/alpine-minirootfs-3.24.4-aarch64.tar.gz
+alpine_sha256=4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
+
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+work=${VIRTAX_TRY_WORK:-$repository/target/gic-v2-emulated}
+most=${VIRTAX_TRY_MOST:-4}
+
+say() {
+    printf 'gic-v2-emulated: %s\n' "$*"
+}
+
+mkdir -p "$work/download"
+work=$(cd "$work" && pwd)
+download=$work/download
+
+if [ -n "${1:-}" ]; then
+    image=$(realpath "$1")
+else
+    "$repository/guest/linux/build" "$work/linux" arm64
+    image=$work/linux/Image
+fi
+
+cd "$repository"
+if [ "$(uname -m)" = x86_64 ]; then
+    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+    export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+    export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+fi
+test=$(cargo test --release --target aarch64-unknown-linux-gnu --package virtax-vmm --test gic_v2 --no-run \
+    --message-format=json | grep -o '"executable":"[^"]*/gic_v2-[^"]*"' | cut -d'"' -f4)
+
+fetch() {
+    if ! echo "$1  $download/$2" | sha256sum --check --status 2>/dev/null; then
+        curl -fsSL --retry 3 -o "$download/$2" "$3"
+        echo "$1  $download/$2" | sha256sum --check --quiet
+    fi
+}
+fetch $kernel_sha256 $kernel "$launchpad/$kernel"
+fetch $modules_sha256 $modules "$launchpad/$modules"
+fetch $busybox_sha256 $busybox "$ports/pool/main/b/busybox/$busybox"
+fetch $alpine_sha256 alpine.tar.gz "$alpine_url"
+for list in noble/main noble/universe noble-updates/main noble-updates/universe; do
+    index="$download/$(echo "$list" | tr / _).gz"
+    [ -f "$index" ] || curl -fsSL --retry 3 -o "$index" "$ports/dists/${list%/*}/${list#*/}/binary-arm64/Packages.gz"
+done
+
+# Every package the emulated host runs and what each needs, from the archive's indexes: the file and its sha256.
+resolve() {
+    python3 -I - "$download" "$@" <<'PYTHON'
+import gzip, os, re, sys
+download, wanted = sys.argv[1], sys.argv[2:]
+left_out = {"debconf", "dpkg", "perl-base", "ucf", "adduser", "init-system-helpers"}
+packages = {}
+for index in ["noble_main.gz", "noble_universe.gz", "noble-updates_main.gz", "noble-updates_universe.gz"]:
+    for block in gzip.open(os.path.join(download, index), "rt").read().split("\n\n"):
+        fields, key = {}, None
+        for line in block.split("\n"):
+            if line.startswith(" ") and key:
+                fields[key] += line
+            elif ":" in line:
+                key, _, value = line.partition(":")
+                fields[key] = value.strip()
+        if "Package" in fields:
+            packages[fields["Package"]] = fields
+provides = {}
+for name, fields in packages.items():
+    for provided in fields.get("Provides", "").split(","):
+        provided = provided.strip().split(" ")[0]
+        if provided:
+            provides.setdefault(provided, name)
+taken = set()
+while wanted:
+    name = wanted.pop().split(":")[0]
+    if name in left_out or name in taken:
+        continue
+    if name not in packages:
+        if name not in provides:
+            sys.exit(f"no package {name} in the archive's indexes")
+        name = provides[name]
+    if name in taken:
+        continue
+    taken.add(name)
+    for dependency in (packages[name].get("Depends", "") + "," + packages[name].get("Pre-Depends", "")).split(","):
+        first = dependency.split("|")[0].strip()
+        if first:
+            wanted.append(re.split(r"[\s(]", first)[0])
+for name in sorted(taken):
+    print(packages[name]["Filename"], packages[name]["SHA256"])
+PYTHON
+}
+
+host=$work/host
+rm -rf "$host" "$work/guest" "$work/unpacked" && mkdir -p "$host/usr/lib" "$host/ko" "$work/guest" "$work/unpacked"
+resolve qemu-utils iproute2 libgcc-s1 | while read -r file sha256; do
+    fetch "$sha256" "$(basename "$file")" "$ports/$file"
+    dpkg-deb -x "$download/$(basename "$file")" "$host"
+done
+dpkg-deb -x "$download/$kernel" "$work/unpacked"
+dpkg-deb -x "$download/$modules" "$work/unpacked"
+dpkg-deb -x "$download/$busybox" "$work/unpacked"
+zcat "$work/unpacked"/boot/vmlinuz-* >"$work/host-Image"
+# vhost_net and what it needs: modules in Ubuntu's kernel, compressed as busybox's insmod cannot read.
+for module in drivers/vhost/vhost_iotlb drivers/vhost/vhost drivers/net/tap drivers/vhost/vhost_net; do
+    zstd -qdf "$work/unpacked"/lib/modules/*/kernel/$module.ko.zst -o "$host/ko/$(basename $module).ko"
+done
+
+# The guest's root: alpine and the init of worker/vmm/try/guest, which says "virtax-guest: up" and gives a shell.
+tar -xzf "$download/alpine.tar.gz" -C "$work/guest"
+sed -n '/^cat >"\$tree\/init" <<.INIT.$/,/^INIT$/p' "$here/guest" | sed '1d;$d' >"$work/guest/init"
+chmod 755 "$work/guest/init"
+
+cd "$host"
+for top in lib sbin bin; do
+    if [ -d $top ] && [ ! -L $top ]; then
+        mkdir -p usr/$top && cp -a $top/. usr/$top/ && rm -rf $top
+    fi
+done
+ln -sfn usr/lib lib
+ln -sfn usr/sbin sbin
+rm -rf usr/share/doc usr/share/man usr/share/locale
+mkdir -p bin proc sys dev tmp
+cp "$work/unpacked/usr/bin/busybox" bin/busybox
+mkfs.ext4 -q -F -L virtax-root -d "$work/guest" root.ext4 64M
+cp "$image" guest-Image
+cp "$test" gic_v2
+cat >init <<INIT
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+for module in vhost_iotlb vhost tap vhost_net; do insmod /ko/\$module.ko; done
+/usr/bin/ip link set lo up
+/usr/bin/ip tuntap add dev virtax-tap0 mode tap multi_queue vnet_hdr
+/usr/bin/ip addr add 192.168.77.1/24 dev virtax-tap0
+/usr/bin/ip link set virtax-tap0 up
+env TMPDIR=/tmp VIRTAX_LOG=${VIRTAX_LOG:-info} VIRTAX_TRY_KERNEL=/guest-Image VIRTAX_TRY_ROOT=/root.ext4 \\
+    VIRTAX_TRY_TAP=virtax-tap0 VIRTAX_TRY_ADDRESS=192.168.77.2 VIRTAX_TRY_MOST=$most \\
+    /gic_v2 --ignored --nocapture --test-threads 1
+echo "gic-v2-emulated: the test ended with \$?"
+poweroff -f
+INIT
+chmod 755 init
+find . | cpio -o -H newc --quiet | gzip -1 >"$work/host.gz"
+
+say "the emulated host starts: a Cortex-A76 with EL2 and a GICv2, 4 processors, 4 GiB"
+started=$(date +%s)
+qemu-system-aarch64 -machine virt,virtualization=on,gic-version=2 -cpu cortex-a76 -smp 4 -m 4096 -nic none \
+    -nographic -no-reboot -kernel "$work/host-Image" -initrd "$work/host.gz" \
+    -append "console=ttyAMA0 rdinit=/init quiet" 2>&1 | tee "$work/console.log"
+say "the emulated host ran $(($(date +%s) - started)) s"
+grep -q "gic-v2-emulated: the test ended with 0" "$work/console.log"

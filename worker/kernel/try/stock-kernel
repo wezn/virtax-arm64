@@ -11,7 +11,7 @@ set -euo pipefail
 # exact release (6.17.0-42-generic).
 given=${1:-6.17}
 case "$given" in
-*-generic) release=$given ;;
+*-generic | *-generic-64k) release=$given ;;
 [0-9]*.[0-9]*)
     release=$(apt-cache search --names-only "^linux-image-unsigned-$given\.0-[0-9]+-generic\$" |
         sed -n 's/^linux-image-unsigned-\([^ ]*\) .*/\1/p' | sort -V | tail -n 1)

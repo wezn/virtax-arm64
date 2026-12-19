@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""The nightly's proof of arm64 on hosts made for it: installer/try/hosts-proof's mixed stage, with no x86-64 worker.
+
+The runner's file (aws.py, --aws FILE) gives a small arm64 `control` host with a `second` address (control, and an
+ingress node beside it at that address) and two arm64 bare-metal workers, `worker-0` and `worker-1`; the one with
+`pool_disk` carries an empty disk that hosts-proof serves over NVMe/TCP as the pool. The hosts' keys are taken when
+first met.
+
+hosts-proof brings the cluster up from the release and proves it: each worker's architecture said; a machine from an
+arm64 image (exec, DNS, a public port); resize 1 -> 2 -> 4 -> 1 seen inside; hibernate and wake under a counter; a
+point and a machine from it; a disk and a net plugged into a running machine (traffic over the net, both unplugged);
+a plug right after create; a wake with both plugged, then a memory resize that must change MemTotal; 20 live moves
+of move-judge's idle machine between the two workers (zero differing pages); a machine moved six times under a
+public port polled ten times a second. Then it takes every host down and looks at each again: what is left but
+the installer's packages fails. Each of its "ok:" and "FAILED:" lines is a check here.
+
+Figures (judged night to night): up_seconds, cold_boot_ms (create to running), wake_ms, held_ms_median and
+held_ms_worst (move-judge's moves, from the workers' journals), moves, moves_called_off, differing_pages,
+port_longest_gap_ms (the public port during the moves).
+
+    arm --out DIR --budget SECONDS --run RUN --aws FILE
+    arm --cleanup --run RUN --aws FILE     takes the hosts down when a run stopped before hosts-proof did
+"""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import aws  # noqa: E402
+import nightly  # noqa: E402
+
+FIGURES = {
+    "up_seconds": ("up_seconds", "s", "lower"),
+    "cold_boot_ms": ("cold_boot_ms", "ms", "lower"),
+    "wake_ms_a_running_machine": ("wake_ms", "ms", "lower"),
+    "held_ms_median": ("held_ms_median", "ms", "lower"),
+    "held_ms_worst": ("held_ms_worst", "ms", "lower"),
+    "moves": ("moves", "moves", "higher"),
+    "moves_called_off": ("moves_called_off", "moves", "lower"),
+    "differing_pages": ("differing_pages", "pages", "lower"),
+    "port_longest_gap_ms": ("port_longest_gap_ms", "ms", "lower"),
+}
+NAMES = ("CONTROL", "ARM_A", "ARM_B")
+
+
+def prepared(stage):
+    """hosts-proof's FILE for the runner's hosts, checked for what this stage needs."""
+    file = aws.given(stage)
+    control, first, second = (aws.role(file, name) for name in ("control", "worker-0", "worker-1"))
+    if not control or not control.get("second"):
+        raise nightly.Failed("the runner's file wants a control host with a second address for ingress")
+    if not first or not second or first["arch"] != "arm64" or second["arch"] != "arm64":
+        raise nightly.Failed("the runner's file wants two arm64 workers, worker-0 and worker-1")
+    pool = "ARM_A" if first.get("pool_disk") else "ARM_B" if second.get("pool_disk") else None
+    if not pool:
+        raise nightly.Failed("the runner's file says no worker with pool_disk")
+    path = aws.proof_file(stage, file, {"CONTROL": control, "ARM_A": first, "ARM_B": second},
+                          {"PROOF_POOL_HOST": pool, "PROOF_POOL_DEVICE": "auto", "PROOF_JUDGE_ONLY": "idle",
+                           "PROOF_JUDGE_MOVES": "20"})
+    stage.notes.append(f"release {aws.release(file)}; control {control.get('type')} with ingress beside it, "
+                       f"workers {first.get('type')} and {second.get('type')}, the pool on {pool}.")
+    return path
+
+
+def body(stage):
+    path = prepared(stage)
+    figures, verdict = aws.run(stage, ["mixed", str(path)], max(60, stage.left()))
+    aws.keep(stage, figures, FIGURES)
+    aws.finish(stage, path, NAMES, verdict)
+
+
+def cleanup(stage):
+    aws.cleanup_out(stage)
+    try:
+        path = prepared(stage)
+    except nightly.Failed as error:
+        print(f"nothing to take down: {error}")
+        return []
+    return aws.down(stage, path, NAMES)
+
+
+nightly.main("arm", 900, body, cleanup, staging=False)

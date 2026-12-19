@@ -81,6 +81,7 @@ impl Trial {
     fn hosts_as(&self, users: Arc<dyn Users>) -> Arc<Hosts> {
         let secrets = Arc::clone(&self.secrets);
         Arc::new(Hosts {
+            node: "worker-7".to_owned(),
             root: self.place.path().join("host"),
             pids: self.place.path().join("pids"),
             fetch: Arc::new(self.fake.clone()),
@@ -179,6 +180,10 @@ async fn a_host_service_starts_with_its_arguments_then_the_workers_and_its_varia
     );
     let env = &trial.started("env")[0];
     assert!(env.lines().any(|line| line == "TOKEN=s3cret"), "{env}");
+    assert!(
+        env.lines().any(|line| line == "VIRTAX_NODE=worker-7"),
+        "the worker's name, beside the configuration's variables: {env}"
+    );
     assert!(env.lines().any(|line| line.starts_with("PATH=")), "{env}");
     assert_eq!(
         trial.started("pwd")[0].trim(),

@@ -132,6 +132,9 @@ struct Holding {
     held: VecDeque<Box<dyn Waiting>>,
     going: usize,
     forced: bool,
+    /// The session ended: the machine's memory is no longer mapped, so
+    /// nothing held or held from now on is carried out.
+    abandoned: bool,
 }
 
 /// One disk's writes: they go on while there is room, and wait in order, one
@@ -147,6 +150,11 @@ impl Gate {
     /// at once, or keeps it while the disk's writes wait.
     pub fn admit(&self, request: Box<dyn Waiting>) -> Option<Box<dyn Waiting>> {
         let mut holding = locked(&self.holding);
+        if holding.abandoned {
+            drop(holding);
+            request.drop_unanswered();
+            return None;
+        }
         if holding.short.is_none() && holding.held.is_empty() {
             return Some(request);
         }
@@ -199,6 +207,11 @@ impl Gate {
     pub fn force(self: &Arc<Self>) {
         {
             let mut holding = locked(&self.holding);
+            if holding.abandoned {
+                drop(holding);
+                self.abandon();
+                return;
+            }
             if holding.held.is_empty() {
                 return;
             }
@@ -208,9 +221,16 @@ impl Gate {
         self.release();
     }
 
-    /// Lets go of everything that waits, unanswered: the vmm is gone.
+    /// Lets go of everything that waits, unanswered, and of anything held
+    /// from now on: the vmm is gone and the machine's memory is no longer
+    /// mapped, so what a request would write is not the machine's. A force
+    /// after it sends nothing.
     pub fn abandon(&self) {
-        let held: Vec<Box<dyn Waiting>> = locked(&self.holding).held.drain(..).collect();
+        let held: Vec<Box<dyn Waiting>> = {
+            let mut holding = locked(&self.holding);
+            holding.abandoned = true;
+            holding.held.drain(..).collect()
+        };
         if !held.is_empty() {
             tracing::info!(volume = %self.name, dropped = held.len(), "the vmm is gone; what waited is dropped unanswered");
         }

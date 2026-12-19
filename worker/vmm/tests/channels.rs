@@ -31,6 +31,7 @@ fn a_machine() -> machine::Machine {
 
 fn its_fittings() -> Fittings {
     Fittings {
+        interrupt_controller: virtax_vmm::proto::saved::InterruptController::GicV3.into(),
         seen: None,
         boot: Some(fittings::Boot::Kernel(KernelBoot {
             kernel: "/nowhere/kernel".into(),
@@ -85,7 +86,7 @@ async fn answers_orders_by_what_it_holds_and_stops() {
         .into_inner();
     assert_eq!(
         holding.holding,
-        Some(holding_answer::Holding::Spare(Spare {}))
+        Some(holding_answer::Holding::Spare(spare()))
     );
     let mut changes = vmm
         .changes(ChangesRequest::default())
@@ -94,7 +95,7 @@ async fn answers_orders_by_what_it_holds_and_stops() {
         .into_inner();
     assert_eq!(
         changes.message().await.unwrap().unwrap().holding,
-        Some(changes_answer::Holding::Spare(Spare {}))
+        Some(changes_answer::Holding::Spare(spare()))
     );
     let unoccupied = failed(
         vmm.start(StartRequest::default()).await,
@@ -566,9 +567,18 @@ async fn stops_while_its_last_telemetry_is_still_being_closed() {
         .into_inner();
     assert_eq!(
         holding.holding,
-        Some(holding_answer::Holding::Spare(Spare {}))
+        Some(holding_answer::Holding::Spare(spare()))
     );
     drop(vmm);
     assert!(running.stop().await.success());
     assert!(!orders.exists());
+}
+
+fn spare() -> Spare {
+    Spare {
+        interrupt_controllers: virtax_vmm::vm::arch::controllers()
+            .into_iter()
+            .map(i32::from)
+            .collect(),
+    }
 }

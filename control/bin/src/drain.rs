@@ -125,11 +125,26 @@ pub async fn drain(api: Api, stop: CancellationToken) {
                     .instrument(span)
                     .await
                 {
-                    Ok(placed) => {
-                        let to = placed.moving.unwrap_or_default();
-                        tracing::info!(machine, from, to, "moving a machine off a draining worker");
-                        true
-                    }
+                    Ok(placed) => match placed.moving {
+                        Some(to) => {
+                            tracing::info!(
+                                machine,
+                                from,
+                                to,
+                                "moving a machine off a draining worker"
+                            );
+                            true
+                        }
+                        None => {
+                            tracing::info!(
+                                machine,
+                                from,
+                                why = placed.waiting.unwrap_or_default(),
+                                "a draining worker's machine stays for now"
+                            );
+                            false
+                        }
+                    },
                     Err(status) => {
                         tracing::info!(
                             machine,

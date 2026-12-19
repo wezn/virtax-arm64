@@ -155,6 +155,7 @@ async fn an_efi_machine_and_one_from_a_point_start_as_they_say() {
     assert_eq!(
         efi.start.unwrap().from,
         Some(model::start::From::Efi(model::FromEfi {
+            architecture: None,
             disk: "dsk_win".into(),
             size: Some(model::Size {
                 cpus: 4,

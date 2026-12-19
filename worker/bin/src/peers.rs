@@ -32,6 +32,9 @@ pub enum Asked {
         attempt: String,
         /// Whether the other worker answers for the assets its machines see.
         shows: bool,
+        /// The agreed position at which the other worker saw the move; 0
+        /// when it does not say.
+        position: u64,
     },
     Bring(wire::Coming),
     Forget {
@@ -380,6 +383,7 @@ impl Workers for Peers {
             built,
             attempt,
             assets,
+            position,
         } = request.into_inner();
         self.runs_here(&machine, built.as_ref())?;
         self.ask(Asked::Expect {
@@ -388,6 +392,7 @@ impl Workers for Peers {
             built,
             attempt,
             shows: assets,
+            position,
         })
         .await?;
         Ok(Response::new(wire::ExpectAnswer {

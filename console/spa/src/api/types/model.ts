@@ -1,8 +1,8 @@
-import type { Conflict, Exhausted, Forbidden, Invalid, Missing, Rfc3339 } from "./failures";
+import type { Conflict, Exhausted, Forbidden, Invalid, Missing, Rfc3339, Unavailable } from "./failures";
 import type { NodeName } from "./cluster";
 import type { AddressBlock, PortNumber, Ports } from "./ingress";
 import type { ImageName } from "./images";
-import type { BlockName, Bytes, MachineAddress, MachineId, NetName, VolumeName } from "./machine";
+import type { Architecture, BlockName, Bytes, MachineAddress, MachineId, NetName, VolumeName } from "./machine";
 import type { Json, ServiceName } from "./services";
 
 export type Labels = Record<string, string>;
@@ -84,9 +84,19 @@ export type Disk = {
   says?: ImageSays;
   failed?: string;
   doubtful?: string;
+  architecture?: Architecture;
 } & Described & Made;
 
 export type Kind = "oci" | "efi";
+
+export type InterruptController = "gic-v3" | "gic-v2";
+export type Needs = { architecture: Architecture; interruptController?: InterruptController };
+export type Has = { architecture: Architecture; interruptControllers?: InterruptController[] };
+export type Lacking = { key: "architecture"; has: Architecture; needs: Architecture } | { key: "interruptController"; has: InterruptController[]; needs: InterruptController };
+
+export function needed(of: { needs?: Needs }): Architecture {
+  return of.needs?.architecture ?? "x86-64";
+}
 
 export type Rule = {
   action: "allow" | "deny";
@@ -155,8 +165,8 @@ export type Inside = Run & Environment & { services?: UsesService[] };
 
 
 export type Start =
-  | ({ from: { kind: "oci"; disk: DiskId } } & Size & Inside)
-  | ({ from: { kind: "efi"; disk: DiskId } } & Size)
+  | ({ from: { kind: "oci"; disk: DiskId; interruptController?: InterruptController } } & Size & Inside)
+  | ({ from: { kind: "efi"; disk: DiskId; architecture?: Architecture } } & Size)
   | { from: { point: PointId; disk: DiskId } };
 
 export type Point = {
@@ -167,6 +177,7 @@ export type Point = {
   ready: boolean;
   failed?: string;
   doubtful?: string;
+  needs?: Needs;
 } & Described & Made;
 
 export type NoSuchNetwork = Missing<"no such network", { network: NetworkId }>;
@@ -189,7 +200,11 @@ export type Mismatch = Conflict<"the devices do not line up with the point the m
 export type AddressTaken = Conflict<"another net in the cluster has the address", { address: MachineAddress }>;
 export type NotOfTheNetwork = Invalid<"the address is not one of the network's range", { address: MachineAddress; range: AddressBlock }>;
 export type NoInit = Conflict<"nothing of virtax runs inside an efi machine", { machine: MachineId }>;
-export type NoRoom = Exhausted<"no worker has room for the machine", { why?: string }>;
+export type NoRoom = Exhausted<"no worker has room for the machine", { why?: string; lacks?: Lacking[] }>;
+export type NoFirmwareThere = Unavailable<"efi machines of arm64 are not there yet: the firmware for them is not part of virtax", { architecture: Architecture }>;
+export type GicV2Processors = Invalid<"a machine with a gic-v2 has at most 8 processors", { cpus: number }>;
+export type NoInterruptControllerThere = Invalid<"only an arm64 machine has an interrupt controller to choose", { architecture: Architecture }>;
+export type OtherArchitecture = Conflict<"the boot disk is of another architecture than the machine", { disk: DiskId; diskArchitecture: Architecture; machine: Architecture }>;
 
 export type RangeTaken = Conflict<"the range shares addresses with another network's range, or holds an address a net already has", { range: AddressBlock; network?: NetworkId; address?: MachineAddress }>;
 export type NotInAddresses = Invalid<"the range is not within the addresses the cluster gives machines, or holds the gateway's address", { range: AddressBlock; addresses: AddressBlock }>;

@@ -176,6 +176,7 @@ pub fn asked(memory: &GuestMemoryMmap, descriptors: &[Descriptor]) -> Asked {
 /// header is not read again.
 pub fn handle<B: Block>(
     memory: &GuestMemoryMmap,
+    mapped: &super::Mapped,
     disk: &B,
     id: &[u8; ID_BYTES],
     descriptors: &[Descriptor],
@@ -199,7 +200,18 @@ pub fn handle<B: Block>(
     let (data_in, status) = writable.split_at(status_at);
     let (_, data_out) = readable.split_at(HEADER);
     let (outcome, written) = match asked.0 {
-        Ok((kind, sector)) => serve(memory, disk, id, kind, sector, &data_out, &data_in),
+        Ok((kind, sector)) => serve(
+            memory,
+            mapped,
+            disk,
+            id,
+            Asking {
+                kind,
+                sector,
+                data_out: &data_out,
+                data_in: &data_in,
+            },
+        ),
         Err(status) => (Err(status), 0),
     };
     let code = match outcome {
@@ -239,29 +251,42 @@ fn failed(error: &impl std::fmt::Display) -> Status {
     Status::Failed
 }
 
-fn serve<B: Block>(
-    memory: &GuestMemoryMmap,
-    disk: &B,
-    id: &[u8; ID_BYTES],
+/// What a request asks of the disk: its kind, its sector, and the runs of
+/// the machine's memory it reads from and writes to.
+struct Asking<'a> {
     kind: Kind,
     sector: u64,
-    data_out: &Runs,
-    data_in: &Runs,
+    data_out: &'a Runs,
+    data_in: &'a Runs,
+}
+
+fn serve<B: Block>(
+    memory: &GuestMemoryMmap,
+    mapped: &super::Mapped,
+    disk: &B,
+    id: &[u8; ID_BYTES],
+    asking: Asking<'_>,
 ) -> (Result<(), Status>, u64) {
+    let Asking {
+        kind,
+        sector,
+        data_out,
+        data_in,
+    } = asking;
     match kind {
         Kind::In => {
             let len = data_in.len();
             (read(memory, disk, sector, data_in), len)
         }
-        Kind::Out => (write(memory, disk, sector, data_out), 0),
+        Kind::Out => (write(memory, mapped, disk, sector, data_out), 0),
         Kind::Flush => (disk.flush().map_err(|error| failed(&error)), 0),
         Kind::Id => {
             let len = data_in.len().min(ID_BYTES as u64);
             let (target, _) = data_in.split_at(len);
             (target.scatter(memory, &id[..len as usize]), len)
         }
-        Kind::Discard => (ranges(memory, disk, data_out, Kind::Discard), 0),
-        Kind::WriteZeroes => (ranges(memory, disk, data_out, Kind::WriteZeroes), 0),
+        Kind::Discard => (ranges(memory, mapped, disk, data_out, Kind::Discard), 0),
+        Kind::WriteZeroes => (ranges(memory, mapped, disk, data_out, Kind::WriteZeroes), 0),
         Kind::Other => (Err(Status::Unsupported), 0),
     }
 }
@@ -285,8 +310,14 @@ fn read<B: Block>(
     data.scatter(memory, &buffer)
 }
 
+/// Writes what the machine's memory holds at `data`, copied only while that
+/// memory is mapped: a write whose session has ended writes nothing. The
+/// disk is given the copy, outside the mapping's lock, so a write that waits
+/// in the disk (for room, or behind the log's bound) never keeps the
+/// machine's memory from being let go.
 fn write<B: Block>(
     memory: &GuestMemoryMmap,
+    mapped: &super::Mapped,
     disk: &B,
     sector: u64,
     data: &Runs,
@@ -296,16 +327,19 @@ fn write<B: Block>(
         return Err(Status::Failed);
     }
     let at = place(disk, sector, len)?;
-    if let Some(done) = data.direct(memory, |direct| disk.write(at, direct)) {
-        return done.map_err(|error| failed(&error));
-    }
     let mut buffer = vec![0u8; usize::try_from(len).map_err(|_| Status::Failed)?];
-    data.gather(memory, &mut buffer)?;
-    disk.write(at, &buffer).map_err(|error| failed(&error))
+    let (copied, landed) = mapped
+        .copy_for_disk(|| data.gather(memory, &mut buffer))
+        .ok_or(Status::Failed)?;
+    copied?;
+    let written = disk.write(at, &buffer).map_err(|error| failed(&error));
+    drop(landed);
+    written
 }
 
 fn ranges<B: Block>(
     memory: &GuestMemoryMmap,
+    mapped: &super::Mapped,
     disk: &B,
     data: &Runs,
     kind: Kind,
@@ -315,7 +349,10 @@ fn ranges<B: Block>(
         return Err(Status::Failed);
     }
     let mut bytes = vec![0u8; usize::try_from(len).map_err(|_| Status::Failed)?];
-    data.gather(memory, &mut bytes)?;
+    let (copied, _landed) = mapped
+        .copy_for_disk(|| data.gather(memory, &mut bytes))
+        .ok_or(Status::Failed)?;
+    copied?;
     for range in bytes.as_chunks::<{ RANGE as usize }>().0 {
         let sector = u64::from_le_bytes(range[0..8].try_into().map_err(|_| Status::Failed)?);
         let sectors = u32::from_le_bytes(range[8..12].try_into().map_err(|_| Status::Failed)?);

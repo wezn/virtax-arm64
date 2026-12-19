@@ -405,3 +405,43 @@ fn a_kernel_built_without_the_helpers_for_dirty_shared_mappings_is_refused_befor
         "this host runs kernel 7.3.4+deb13-cloud-amd64, and the host module cannot be built for it here: it lacks a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as a cloud or minimal flavour may be, such as Debian's linux-image-cloud-amd64: the distribution's generic kernel has it)"
     );
 }
+
+/// What a Raspberry Pi 5's kernels say of themselves, from their packages: Ubuntu 26.04's linux-raspi 7.0 (pages of
+/// 4 KiB, the helpers), and Raspberry Pi OS's 6.18 kernels, the one it boots by default (pages of 16 KiB) and its
+/// kernel8.img (pages of 4 KiB, no helpers).
+fn raspberry_pi(running: &str, pages: &str, helpers: bool) -> (bool, String) {
+    preflight_package_with(
+        running,
+        &format!(
+            "CONFIG_ARM64=y\nCONFIG_ARM64_{pages}_PAGES=y\nCONFIG_CC_VERSION_TEXT=\"aarch64-linux-gnu-gcc-15 (Ubuntu 15.2.0-16ubuntu1) 15.2.0\"\nCONFIG_GCC_VERSION=150200\nCONFIG_CC_IS_GCC=y\n{}",
+            if helpers {
+                "CONFIG_MAPPING_DIRTY_HELPERS=y\n"
+            } else {
+                ""
+            }
+        ),
+        &[&format!("linux-headers-{running}"), "gcc-15"],
+        &[],
+        Some("3.2.2-1ubuntu1"),
+        "3.2.2-1ubuntu1",
+    )
+}
+
+#[test]
+fn a_raspberry_pi_s_kernel_is_taken_with_4_kib_pages_and_the_helpers_and_refused_in_words_otherwise()
+ {
+    let (ok, said) = raspberry_pi("7.0.0-1024-raspi", "4K", true);
+    assert!(ok, "Ubuntu 26.04's linux-raspi: {said}");
+    let (ok, said) = raspberry_pi("6.18.65+rpt-rpi-2712", "16K", false);
+    assert!(!ok);
+    assert_eq!(
+        said,
+        "this host runs kernel 6.18.65+rpt-rpi-2712, and the host module cannot be built for it here: it lacks a kernel of 4 KiB pages, which the module works in (this one's pages are larger, as Raspberry Pi OS's kernel for a Raspberry Pi 5 is: Ubuntu's linux-raspi kernel has pages of 4 KiB); a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as Raspberry Pi OS's kernels are: on a Raspberry Pi, Ubuntu's linux-raspi kernel has it, and elsewhere the distribution's generic kernel)"
+    );
+    let (ok, said) = raspberry_pi("6.18.65+rpt-rpi-v8", "4K", false);
+    assert!(!ok);
+    assert!(
+        said.ends_with("it lacks a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as Raspberry Pi OS's kernels are: on a Raspberry Pi, Ubuntu's linux-raspi kernel has it, and elsewhere the distribution's generic kernel)"),
+        "{said}"
+    );
+}

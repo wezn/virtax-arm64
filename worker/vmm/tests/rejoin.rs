@@ -141,6 +141,9 @@ struct StandIn {
     /// Holds each attach unanswered while set, as a wedged storage server.
     stalling: Arc<AtomicBool>,
     detached: Arc<Mutex<usize>>,
+    /// The volume is served by a process of its own (helper_link_to_kill),
+    /// which the test kills and starts again: an attach only answers.
+    outside: Arc<AtomicBool>,
 }
 
 impl StandIn {
@@ -252,15 +255,17 @@ impl storage_server::Storage for StandIn {
         while self.stalling.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let stand_in = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut serving = stand_in.serving.lock().expect("the lock is not poisoned");
-            if serving.is_none() {
-                *serving = Some(stand_in.listen());
-            }
-        })
-        .await
-        .expect("the try is set up");
+        if !self.outside.load(Ordering::SeqCst) {
+            let stand_in = self.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut serving = stand_in.serving.lock().expect("the lock is not poisoned");
+                if serving.is_none() {
+                    *serving = Some(stand_in.listen());
+                }
+            })
+            .await
+            .expect("the try is set up");
+        }
         *self.attached.lock().expect("the lock is not poisoned") += 1;
         Ok(Response::new(AttachAnswer {
             attached: volume,
@@ -391,6 +396,7 @@ impl Try {
             stalling: Arc::default(),
             detached: Arc::default(),
             attached: Arc::default(),
+            outside: Arc::default(),
         };
         let stop = CancellationToken::new();
         {
@@ -426,6 +432,7 @@ impl Try {
             nets: Vec::new(),
         };
         let fittings = Fittings {
+            interrupt_controller: fitting::InterruptController::GicV3,
             seen: None,
             boot: fitting::Boot::Kernel {
                 kernel: wanted("VIRTAX_TRY_KERNEL").into(),
@@ -1059,3 +1066,160 @@ async fn a_machine_built_ahead_is_restored_with_its_disk_joined_in_milliseconds(
     drop_vm(vm).await;
     machine.stop.cancel();
 }
+
+const LINK: &str = "VIRTAX_TEST_LINK";
+const LINK_DISK: &str = "VIRTAX_TEST_LINK_DISK";
+
+/// Serves the volume's disk (`VIRTAX_TEST_LINK_DISK`) on the vmm's socket
+/// (`VIRTAX_TEST_LINK`) with the storage server's own vhost-user server, one
+/// connection after another, says it listens, and serves until it is killed.
+#[test]
+#[ignore = "run by a_storage_server_killed_under_a_writing_machine_loses_none_of_its_writes, as a process of its own"]
+fn helper_link_to_kill() {
+    let (Some(socket), Some(disk)) = (std::env::var_os(LINK), std::env::var_os(LINK_DISK)) else {
+        return;
+    };
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).expect("the link listens");
+    let file = Arc::new(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(disk)
+            .expect("the disk opens"),
+    );
+    let size = file.metadata().expect("the disk is there").len();
+    let watcher =
+        vhost::Watcher::start(Arc::new(Plenty), vhost::BUDGET).expect("the watcher starts");
+    println!("LISTENING");
+    use std::io::Write as _;
+    std::io::stdout().flush().expect("said");
+    while let Ok((stream, _)) = listener.accept() {
+        let block = Arc::new(FileBlock {
+            file: file.clone(),
+            size,
+            gate: Arc::new(Gate::default()),
+        });
+        let mapped = Arc::new(vhost::Mapped::default());
+        let around = vhost::Around {
+            channel: &vhost::Channel::default(),
+            watcher: &watcher,
+            volume: VOLUME,
+            mapped: &mapped,
+        };
+        let _ = vhost::serve(stream, block, [7; vhost::ID_BYTES], 2, around);
+    }
+}
+
+/// The volume served by a new helper process, once it listens.
+fn link_started(socket: &std::path::Path, disk: &std::path::Path) -> std::process::Child {
+    let mut child =
+        std::process::Command::new(std::env::current_exe().expect("the test knows itself"))
+            .args([
+                "--exact",
+                "helper_link_to_kill",
+                "--ignored",
+                "--quiet",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(LINK, socket)
+            .env(LINK_DISK, disk)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("the helper starts");
+    let mut said = std::io::BufReader::new(child.stdout.take().expect("its output"));
+    let mut line = String::new();
+    while std::io::BufRead::read_line(&mut said, &mut line).expect("it says") > 0 {
+        if line.contains("LISTENING") {
+            return child;
+        }
+        line.clear();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("the helper never listened");
+}
+
+/// A storage server killed (SIGKILL, not stopped) under a machine that
+/// writes, again and again, a new one started on the same socket each time:
+/// the vmm joins each new one, giving it the region of what was in flight,
+/// and the machine goes on. Every file the machine wrote reads back as
+/// written, its writes went on, and it saw no error on its disk: as the guest
+/// counts, each write was done, once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
+async fn a_storage_server_killed_under_a_writing_machine_loses_none_of_its_writes() {
+    virtax_program::logs();
+    let machine = Try::new().await;
+    machine.stand_in.outside.store(true, Ordering::SeqCst);
+    let disk = machine._directory.path().join("root.ext4");
+    let socket = machine.stand_in.socket.clone();
+    let mut link = link_started(&socket, &disk);
+    let (vm, mut console) = machine.start(None).await.expect("the machine boots");
+    console.wait(UP).await;
+    type_line(&vm, ROTATING).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut before = number(&console.run(&vm, "cat /count", "first").await);
+    for round in 0..5 {
+        tokio::time::sleep(Duration::from_millis(700 + 300 * round)).await;
+        link.kill().expect("the storage server is killed");
+        link.wait().expect("it is gone");
+        link = link_started(&socket, &disk);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = number(
+            &console
+                .run(&vm, "cat /count", &format!("round{round}"))
+                .await,
+        );
+        println!(
+            "\nvirtax-try: storage server killed and started again ({round}): {now} writes done"
+        );
+        assert!(
+            now > before,
+            "round {round}: the writes did not go on: {before} then {now}"
+        );
+        before = now;
+    }
+    assert!(vm.lost().is_empty(), "no block is lost");
+    console
+        .run(
+            &vm,
+            "touch /stop; while [ ! -e /stopped ]; do sleep 0.1; done; sync; echo 3 > /proc/sys/vm/drop_caches; echo",
+            "stopped",
+        )
+        .await;
+    let good = number(
+        &console
+            .run(
+                &vm,
+                "cat /w.*.sum | sha256sum -c 2>/dev/null | grep -c ': OK$'",
+                "good",
+            )
+            .await,
+    );
+    let errors = number(
+        &console
+            .run(
+                &vm,
+                "dmesg | grep -ciE 'i/o error|ext4-fs error|blk_update'",
+                "errors",
+            )
+            .await,
+    );
+    println!(
+        "virtax-try: {before} writes, {good} of 64 files read back as written, {errors} disk errors"
+    );
+    assert_eq!((good, errors), (64, 0), "every file as written, no error");
+    drop_vm(vm).await;
+    let _ = link.kill();
+    let _ = link.wait();
+    machine.stop.cancel();
+}
+
+/// Writes 64 files over and over, each with its sum, and counts the writes
+/// done: a disk of any size goes on being written.
+/// It stops only between two files, once /stop is there, and says so in
+/// /stopped: a file is never left half rewritten under its old sum.
+const ROTATING: &str = "(i=0; while [ ! -e /stop ]; do f=/w.$((i % 64)); dd if=/dev/urandom of=$f bs=64k count=8 conv=fsync 2>/dev/null && sha256sum $f > $f.sum && sync $f.sum; i=$((i + 1)); echo $i > /count; done; touch /stopped) &";

@@ -37,6 +37,25 @@ SSH = [
     "-o", "ControlPath=/tmp/nightly-ssh-%C",
     "-o", "ControlPersist=120",
 ]
+# The architecture of the workers the night's machines run on, in the spec's words: staging's x86-64 unless given. A
+# machine runs on a worker of its own architecture, so what it is given to run, and what it can do, follow it.
+ARCHITECTURE = os.environ.get("NIGHTLY_ARCH", "x86-64")
+if ARCHITECTURE not in ("x86-64", "arm64"):
+    sys.exit(f"nightly: NIGHTLY_ARCH is {ARCHITECTURE!r}; the architectures are x86-64 and arm64")
+GOARCH = {"x86-64": "amd64", "arm64": "arm64"}[ARCHITECTURE]
+# What a first version on arm64 leaves out (virtax-workspace notes/arm64.md): no efi machines, no resize or device
+# plug on a running machine, no moves between hosts. A part that needs one is said and not run there.
+ARM64_LEAVES_OUT = {"efi": "an efi machine", "resize": "a resize of a running machine",
+                    "plug": "a device plugged into a running machine", "move": "a move between hosts"}
+
+
+def left_out(need):
+    """Why this night does not run a part that needs `need` (a key of ARM64_LEAVES_OUT), or None when it runs it."""
+    if ARCHITECTURE == "arm64" and need in ARM64_LEAVES_OUT:
+        return f"arm64 has no {ARM64_LEAVES_OUT[need]} yet"
+    return None
+
+
 KINDS = ("machine", "point", "disk", "network", "port", "host", "gateway", "certificate")
 LISTED = {"machine": "machines", "point": "points", "disk": "disks", "network": "networks", "port": "ports",
           "host": "hosts", "gateway": "gateways", "certificate": "certificates"}
@@ -86,12 +105,13 @@ class Failed(Exception):
 class Stage:
     """One stage's run: its arguments, its clock, its log, what it made and its result."""
 
-    def __init__(self, name, cleanup_reserve):
+    def __init__(self, name, cleanup_reserve, staging=True):
         parser = argparse.ArgumentParser(prog=name)
         parser.add_argument("--out")
         parser.add_argument("--budget", type=int, default=0)
         parser.add_argument("--run", required=True)
         parser.add_argument("--cleanup", action="store_true")
+        parser.add_argument("--aws", help="the runner's file, for a stage on hosts made for it (aws.py)")
         args = parser.parse_args()
         if not args.cleanup and not (args.out and args.budget):
             parser.error("--out and --budget are wanted unless --cleanup is given")
@@ -99,6 +119,7 @@ class Stage:
         self.run = args.run
         self.label = f"virtax.test=nightly-{args.run}"
         self.cleaning = args.cleanup
+        self.aws = args.aws
         self.began = time.monotonic()
         self.budget = args.budget
         self.reserve = min(cleanup_reserve, max(30, args.budget // 3)) if args.budget else 0
@@ -113,6 +134,12 @@ class Stage:
         self.notes = []
         self.made = []
         self.removed = set()
+        self.staging = staging
+        if not staging:
+            # A stage on hosts made for it alone (arm, bucket): staging is not reached, and its own tools do the work.
+            self.sha, self.vx_path = None, None
+            self.say(f"{name} of run {args.run}: on hosts made for it")
+            return
         sha, directory = staging_build()
         self.sha = sha
         self.vx_path = f"{directory}/vx" if directory else "/usr/local/bin/vx"
@@ -412,13 +439,14 @@ def move_held(worker, path, since, machine):
     return micro("held_us", switch), micro("still_us", switch)
 
 
-def main(stage_name, cleanup_reserve, body, cleanup=None):
+def main(stage_name, cleanup_reserve, body, cleanup=None, staging=True):
     """Runs BODY(stage) as the stage NAME, or its cleanup; exits 0 when it ran to its end, 2 when it could not.
     CLEANUP(stage), when given, removes in --cleanup what a stopped run made outside the API (it returns the
-    names it could not remove)."""
-    stage = Stage(stage_name, cleanup_reserve)
+    names it could not remove). A stage with STAGING false runs on hosts made for it alone: staging is not read
+    after it, and its cleanup is CLEANUP's alone."""
+    stage = Stage(stage_name, cleanup_reserve, staging)
     if stage.cleaning:
-        status = cleanup_main(stage)
+        status = cleanup_main(stage) if staging else 0
         if cleanup:
             left = cleanup(stage)
             if left:
@@ -438,8 +466,9 @@ def main(stage_name, cleanup_reserve, body, cleanup=None):
         if stage.made:
             stage.say(f"removing what it made: {len(stage.made) - len(stage.removed)} things")
             stage.remove_made()
-    import hosts  # noqa: PLC0415: hosts imports this module
+    if staging:
+        import hosts  # noqa: PLC0415: hosts imports this module
 
-    hosts.after_stage(stage)
+        hosts.after_stage(stage)
     stage.finish(extra)
     sys.exit(0)

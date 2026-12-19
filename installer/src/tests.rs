@@ -788,6 +788,16 @@ size = "32GiB"
     let err = ClusterSpec::parse(zero_put_away).expect_err("put_away.size = 0 must fail");
     assert!(err.to_string().contains("put_away.size"));
 
+    let relative = zero_put_away.replace(
+        "{ file = \"/var/lib/virtax/put-away\", size = 0 }",
+        "{ file = \"virtax/put-away\", size = \"1GiB\" }",
+    );
+    let err = ClusterSpec::parse(&relative).expect_err("a relative put_away.file must fail");
+    assert_eq!(
+        err.to_string(),
+        "worker 'worker-0' put_away.file = \"virtax/put-away\" is not an absolute path: a worker's file to put memory away in is named from /, as the worker reads it, never from a home or a working directory"
+    );
+
     let mapping_put_away = r#"
 [[control]]
 name = "ctl-0"

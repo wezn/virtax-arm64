@@ -67,18 +67,23 @@ fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> ListAn
 #[path = "point_tests.rs"]
 mod tests;
 
+use crate::answered::Answered;
+
 #[tonic::async_trait]
 impl Service for Api {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Point>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        got(&self.state(), &request.point).map(Response::new)
+        got(&self.state(), &request.point).map(crate::answered::answer)
     }
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        Ok(Response::new(listed(&self.state(), &request)))
+        let ListAnswer { points } = listed(&self.state(), &request);
+        Ok(Response::new(ListAnswer {
+            points: points.into_iter().map(Answered::answered).collect(),
+        }))
     }
 
     async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Point>, Status> {
@@ -89,7 +94,7 @@ impl Service for Api {
             described: request.described,
         }))
         .await
-        .map(Response::new)
+        .map(crate::answered::answer)
     }
 
     async fn ready(&self, request: Request<ReadyRequest>) -> Result<Response<Point>, Status> {
@@ -100,7 +105,7 @@ impl Service for Api {
             .until(|state| readied(state, &id))
             .await
             .unwrap_or_else(|| Err(Status::unavailable("this node stopped")))
-            .map(Response::new)
+            .map(crate::answered::answer)
     }
 
     async fn remove(

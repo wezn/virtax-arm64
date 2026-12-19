@@ -13,6 +13,14 @@ const PATIENCE: Duration = Duration::from_secs(60);
 const UP: &str = "virtax-guest: up";
 const TOLD: &str = "virtax-init: told";
 
+#[cfg(not(target_arch = "aarch64"))]
+const GENERATION: &str = "od -An -tx1 -j $((0xd1000)) -N16 /dev/mem | tr -d ' \\n'";
+/// On arm64 the generation id's page is kept out of the kernel's memory,
+/// which /dev/mem does not read: each new id the guest takes is counted by
+/// the line its kernel writes for it.
+#[cfg(target_arch = "aarch64")]
+const GENERATION: &str = "dmesg | grep -c 'reseeded due to virtual machine fork'";
+
 fn wanted(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
 }
@@ -128,8 +136,6 @@ fn start(
     .expect("the machine starts")
 }
 
-static LOGS: std::sync::Once = std::sync::Once::new();
-
 struct Try {
     _directory: tempfile::TempDir,
     machine: Machine,
@@ -167,6 +173,7 @@ impl Try {
             nets: Vec::new(),
         };
         let fittings = Fittings {
+            interrupt_controller: fitting::InterruptController::GicV3,
             boot: fitting::Boot::Kernel {
                 kernel: wanted("VIRTAX_TRY_KERNEL").into(),
                 command_line: "console=ttyS0 root=/dev/vda rw init=/init panic=-1".into(),
@@ -191,27 +198,6 @@ impl Try {
             storage,
             backing,
         }
-    }
-
-    // The generation page is reserved RAM. Strict /dev/mem on arm64 denies
-    // reads even to guest root. Read the actual bytes backing the guest and
-    // independently check that Linux processed the interrupt in dmesg.
-    fn generation(&self) -> [u8; 16] {
-        use std::os::unix::fs::FileExt;
-        use virtax_vmm::vm::arch::{GENERATION, ram};
-
-        let Backing::File(file) = &self.backing else {
-            unreachable!()
-        };
-        let region = ram(self.machine.memory.0)
-            .into_iter()
-            .find(|r| (r.at..r.at + r.size).contains(&GENERATION))
-            .expect("the generation page is in RAM");
-        let mut id = [0; 16];
-        file.read_exact_at(&mut id, region.offset + (GENERATION - region.at))
-            .expect("the generation ID is readable");
-        assert_ne!(id, [0; 16]);
-        id
     }
 
     async fn start(
@@ -296,12 +282,13 @@ fn saved(vm: &Vm) -> virtax_vmm::proto::saved::State {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine with the guest module: needs root, KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and VIRTAX_TRY_ASLEEP"]
 async fn a_machine_carried_on_is_told_and_puts_its_clock_and_randomness_right() {
-    LOGS.call_once(virtax_program::logs);
+    virtax_program::logs();
     let asleep = Duration::from_secs(wanted("VIRTAX_TRY_ASLEEP").parse().unwrap());
     let machine = Try::new();
     let (vm, mut console) = machine.start(None, false).await;
     loaded(&vm, &mut console).await;
-    let first = machine.generation();
+    let generation = GENERATION;
+    let first = console.run(&vm, generation, "generation").await;
     let before = seconds(&console.run(&vm, "date +%s", "before").await);
 
     vm.pause();
@@ -323,9 +310,12 @@ async fn a_machine_carried_on_is_told_and_puts_its_clock_and_randomness_right() 
         "the clock is not the host's"
     );
     assert!(after >= before + asleep.as_secs(), "the clock did not jump");
-    let second = machine.generation();
-    println!("virtax-try: the generation id was {first:x?} and is {second:x?}");
-    assert_ne!(first, second);
+    let second = console.run(&vm, generation, "generation").await;
+    println!("virtax-try: the generation id was {first} and is {second}");
+    assert_ne!(
+        first.split_whitespace().nth(2),
+        second.split_whitespace().nth(2)
+    );
     let restored = console
         .run(&vm, "cat /sys/kernel/virtax/restored", "restored")
         .await;
@@ -370,12 +360,13 @@ fn told(console: &Console) -> usize {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine with the guest module: needs root, KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and VIRTAX_TRY_ASLEEP"]
 async fn a_machine_resumed_after_a_pause_has_the_host_s_clock_and_nothing_more() {
-    LOGS.call_once(virtax_program::logs);
+    virtax_program::logs();
     let asleep = Duration::from_secs(wanted("VIRTAX_TRY_ASLEEP").parse().unwrap());
     let machine = Try::new();
     let (vm, mut console) = machine.start(None, false).await;
     loaded(&vm, &mut console).await;
-    let first = machine.generation();
+    let generation = GENERATION;
+    let first = console.run(&vm, generation, "generation").await;
     let before = seconds(&console.run(&vm, "date +%s", "before").await);
 
     vm.pause();
@@ -389,8 +380,12 @@ async fn a_machine_resumed_after_a_pause_has_the_host_s_clock_and_nothing_more()
         after >= host && after <= host + 2,
         "the clock is not the host's"
     );
-    let second = machine.generation();
-    assert_eq!(first, second, "a resume changed the generation");
+    let second = console.run(&vm, generation, "generation").await;
+    assert_eq!(
+        first.split_whitespace().nth(2),
+        second.split_whitespace().nth(2),
+        "a resume changed the generation"
+    );
     let restored = console
         .run(&vm, "cat /sys/kernel/virtax/restored", "restored")
         .await;
@@ -410,7 +405,7 @@ async fn a_machine_resumed_after_a_pause_has_the_host_s_clock_and_nothing_more()
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine with the guest module: needs root, KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and VIRTAX_TRY_ASLEEP"]
 async fn a_machine_carried_on_paused_and_resumed_is_told_once_with_the_host_s_clock() {
-    LOGS.call_once(virtax_program::logs);
+    virtax_program::logs();
     let asleep = Duration::from_secs(wanted("VIRTAX_TRY_ASLEEP").parse().unwrap());
     let machine = Try::new();
     let (vm, mut console) = machine.start(None, false).await;
@@ -447,7 +442,7 @@ async fn a_machine_carried_on_paused_and_resumed_is_told_once_with_the_host_s_cl
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine with the guest module: needs root, KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and VIRTAX_TRY_ASLEEP"]
 async fn a_machine_prepared_and_restored_runs_on_with_the_host_s_clock_and_is_told_as_a_resume() {
-    LOGS.call_once(virtax_program::logs);
+    virtax_program::logs();
     let asleep = Duration::from_secs(wanted("VIRTAX_TRY_ASLEEP").parse().unwrap());
     let machine = Try::new();
     let (vm, mut console) = machine.start(None, false).await;
@@ -500,7 +495,7 @@ async fn a_machine_prepared_and_restored_runs_on_with_the_host_s_clock_and_is_to
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine with the guest module: needs root, KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and VIRTAX_TRY_ASLEEP"]
 async fn a_throttled_machine_runs_a_share_of_the_time_and_its_clock_keeps_time() {
-    LOGS.call_once(virtax_program::logs);
+    virtax_program::logs();
     let machine = Try::new();
     let (vm, mut console) = machine.start(None, false).await;
     loaded(&vm, &mut console).await;

@@ -16,7 +16,7 @@ pub use disk::{
     open_pools,
 };
 pub use e2fsprogs::{FinishError, Tool, finish};
-pub use files::{UnpackError, Unpacked, unpack, unpack_tar};
+pub use files::{UnpackError, Unpacked, unpack, unpack_for, unpack_tar};
 
 /// Takes the bytes of a disk at the places they belong. A place never written
 /// must read as zero.
@@ -271,14 +271,56 @@ impl Reach {
     }
 }
 
-/// The digest of the manifest `image` stands for on this host's architecture,
-/// asked of the registry without fetching any of the image's layers.
+/// The architecture an image's variant is taken for: of an index, the
+/// manifest for it; an image of one manifest built for another is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Architecture {
+    X86_64,
+    Arm64,
+}
+
+impl Architecture {
+    /// The architecture this program was built for.
+    #[cfg(not(target_arch = "aarch64"))]
+    pub const fn of_this_host() -> Self {
+        Self::X86_64
+    }
+
+    /// The architecture this program was built for.
+    #[cfg(target_arch = "aarch64")]
+    pub const fn of_this_host() -> Self {
+        Self::Arm64
+    }
+
+    /// The architecture as OCI names it in a platform and a config.
+    pub const fn oci(self) -> &'static str {
+        match self {
+            Self::X86_64 => "amd64",
+            Self::Arm64 => "arm64",
+        }
+    }
+}
+
+/// The digest of the manifest `image` stands for on this host's
+/// architecture, asked of the registry without fetching any of the image's
+/// layers.
 pub fn resolve(
     image: &ImageName,
     credentials: Option<&Credentials>,
     reach: &Reach,
 ) -> Result<ImageDigest, ImageError> {
-    match go::resolve(image.as_str(), credentials, &reach.told()) {
+    resolve_for(image, credentials, reach, Architecture::of_this_host())
+}
+
+/// The digest of the manifest `image` stands for on `architecture`, asked of
+/// the registry without fetching any of the image's layers.
+pub fn resolve_for(
+    image: &ImageName,
+    credentials: Option<&Credentials>,
+    reach: &Reach,
+    architecture: Architecture,
+) -> Result<ImageDigest, ImageError> {
+    match go::resolve(image.as_str(), credentials, &reach.told(), architecture) {
         go::Resolved::Digest(digest) => Ok(ImageDigest(digest)),
         go::Resolved::Unusable(reason) => Err(ImageError::NoSuchImage {
             image: image.clone(),
@@ -289,12 +331,33 @@ pub fn resolve(
 
 /// Fetches the manifest `digest` from the repository of `image`, without
 /// credentials unless they are given, and writes its files into `sink` as one
-/// ext4 file system. What it says to run names `image`.
+/// ext4 file system. What it says to run names `image`. The image is taken
+/// for this host's architecture.
 pub fn convert(
     image: &ImageName,
     digest: &ImageDigest,
     credentials: Option<&Credentials>,
     reach: &Reach,
+    sink: &mut dyn Sink,
+) -> Result<Converted, ImageError> {
+    convert_for(
+        image,
+        digest,
+        credentials,
+        reach,
+        Architecture::of_this_host(),
+        sink,
+    )
+}
+
+/// As [`convert`], for `architecture`: unpacking runs nothing of the image,
+/// so a worker of one architecture makes a disk of the other.
+pub fn convert_for(
+    image: &ImageName,
+    digest: &ImageDigest,
+    credentials: Option<&Credentials>,
+    reach: &Reach,
+    architecture: Architecture,
     sink: &mut dyn Sink,
 ) -> Result<Converted, ImageError> {
     let no_such = |reason: String| ImageError::NoSuchImage {
@@ -306,6 +369,7 @@ pub fn convert(
         digest.as_str(),
         credentials,
         &reach.told(),
+        architecture,
         sink,
     ) {
         go::Outcome::Done { bytes, text } => {

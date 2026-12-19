@@ -155,6 +155,7 @@ impl Log {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk: disk.clone(),
                     size: Some(model::Size {
                         cpus: 1,
@@ -330,6 +331,7 @@ fn generated() -> Vec<Change> {
             at: String::from(at),
             kind: proto::NodeKind::Worker as i32,
             applies: Some(proto::Applies { from: 1, to: 4 }),
+            has: None,
         }));
         log.push(C::Health(proto::FoundHealth {
             node: String::from(name),

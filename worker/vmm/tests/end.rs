@@ -268,6 +268,7 @@ async fn powers_off(never: bool) {
             nets: Vec::new(),
         }),
         fittings: Some(Fittings {
+            interrupt_controller: virtax_vmm::proto::saved::InterruptController::GicV3.into(),
             seen: None,
             boot: Some(fittings::Boot::Kernel(KernelBoot {
                 kernel: wanted("VIRTAX_TRY_KERNEL"),

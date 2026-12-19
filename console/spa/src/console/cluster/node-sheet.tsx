@@ -123,6 +123,8 @@ export function NodeSheet({ name }: { name: NodeName }) {
               fields={{
                 Kind: (one) => (one.kind === "worker" ? "Worker: it runs machines" : "Ingress node: the outside reaches the cluster through it"),
                 Address: (one) => <CopyText value={one.at} />,
+                Architecture: (one) => (one.kind === "worker" ? one.has?.architecture : one.architecture),
+                "Interrupt controllers": (one) => (one.kind === "worker" ? one.has?.interruptControllers?.join(", ") : undefined),
                 Health: (one) => <HealthMark health={one.health} />,
                 Membership: (one) => <MembershipMark member={one} />,
                 Placement: (one) => (one.kind === "worker" ? <PlacementMark placement={one.placement} /> : "Not placed on: it runs no machines"),

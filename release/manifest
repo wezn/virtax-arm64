@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Writes a build's manifest.json, which virtax-install reads first: the version, the commit and the branch it is made
-# from (source_ref: main for a release, a preview's own branch), the cluster build, the host module's source and
-# package, the guest's proof, what the build knows, the rules it applies (VIRTAX_APPLIES, as JSON) and the C library
+# from (source_ref: main for a release, a preview's own branch), the cluster build, the host module's source for each
+# architecture (host_module_source x86-64's, host_module_source_arm64 arm64's, from VIRTAX_HOST_MODULE_SOURCE_ARM64)
+# and its package, the guest's proof, what the build knows, the rules it applies (VIRTAX_APPLIES, as JSON) and the C library
 # its programs need at the least (VIRTAX_GLIBC, when given).
 #
 # usage: release/manifest PATH VERSION COMMIT SOURCE_REF CLUSTER GUEST_LIBRARY GUEST_SOURCE GUEST_FILES GUEST_CHANGE
@@ -18,17 +19,17 @@ if not commit:
     sys.exit("release: the commit the release is built from is empty: manifest.json is not written")
 if not re.fullmatch(r"[A-Za-z0-9._/-]+", source_ref):
     sys.exit(f"release: the source ref {source_ref!r} is not a branch's name: manifest.json is not written")
-linux_arch = os.environ.get("VIRTAX_LINUX_ARCH", "x86_64")
-if linux_arch not in ("arm64", "x86_64"):
-    sys.exit("release: unsupported Linux architecture")
+arm64_source = os.environ.get("VIRTAX_HOST_MODULE_SOURCE_ARM64", "")
+if arm64_source and not re.fullmatch(r"[0-9a-f]{64}", arm64_source):
+    sys.exit(f"release: the host module's arm64 source {arm64_source!r} is not a sha256: manifest.json is not written")
 manifest = {
-    "linux_arch": linux_arch,
     "version": version,
     "commit": commit,
     "source_ref": source_ref,
     "cluster": cluster,
     "host_module_source": module_source,
     "host_module_deb": module_deb,
+    **({"host_module_source_arm64": arm64_source} if arm64_source else {}),
     "guest_library": library,
     "guest_source": source,
     "guest_files": files,

@@ -1,0 +1,20 @@
+# What arm64's tree adds to the module's Kbuild (../Kbuild), after it: an arm64 kernel's build reads both, an x86-64
+# one reads ../Kbuild alone, so that x86-64's source and its identity stay what they are.
+
+# The compiler's atomic builtins (zig.h's, and any the C may use) would be called out of the module to libgcc's
+# helpers (__aarch64_cas8_acq_rel and the like), which no kernel exports: written in place instead, in every object
+# of the module, as ARMv8.0's exclusive loads and stores, which run on every arm64 processor.
+ccflags-y += $(call cc-option,-mno-outline-atomics)
+
+# The module's Zig counts in pages of 4 KiB (zig/kernel.zig's page_size), and so do the ABI's page-sized records: a
+# kernel of 16 KiB or 64 KiB pages is refused, in words, until they take the kernel's size.
+# The module write-protects a file's shared mappings (c/inode.c, wp_shared_mapping_range), which a kernel has only
+# with CONFIG_MAPPING_DIRTY_HELPERS: no option of its own, selected only by DRM_VMWGFX, so some arm64 kernels lack it
+# (Raspberry Pi OS's; Ubuntu's linux-raspi has it). Refused in words, before the C fails on an implicit declaration.
+ifneq ($(CONFIG_MAPPING_DIRTY_HELPERS),y)
+$(error virtax-host: this kernel has no CONFIG_MAPPING_DIRTY_HELPERS (wp_shared_mapping_range), which the module write-protects files' shared mappings with: it needs a kernel built with it, as Ubuntu's are)
+endif
+
+ifneq ($(CONFIG_ARM64_4K_PAGES),y)
+$(error virtax-host: this kernel's pages are not of 4 KiB (CONFIG_ARM64_4K_PAGES is not set), and the module works in pages of 4 KiB alone: it needs a kernel of 4 KiB pages)
+endif

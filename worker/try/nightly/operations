@@ -754,6 +754,7 @@ PARTS = [
     ("cold_boot_efi", 420, Operations.cold_boot_efi),
     ("remove", 20, Operations.remove),
 ]
+LEAVES = {"cold_boot_efi": "efi", "resize": "resize", "plug_unplug": "plug", "move": "move"}
 NEEDS = {"pause_resume": "oci", "stop_start": "oci", "plug_unplug": "oci", "disk_copy": "oci", "remove": "oci",
          "hibernate_2g": "idle", "capture": "idle"}
 
@@ -767,6 +768,10 @@ def body(stage):
     try:
         for name, estimate, part in PARTS:
             if only and name not in only:
+                continue
+            why = nightly.left_out(LEAVES.get(name, ""))
+            if why:
+                skipped.append(f"{name} ({why})")
                 continue
             need = NEEDS.get(name)
             if need and not hasattr(operations, need):

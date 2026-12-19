@@ -10,13 +10,29 @@
 # builder and no file of the builder's own system is built into it, so the
 # same source gives the same bytes on any builder (guest/init/try/source says
 # what that source is). Needs docker.
+#
+# With --architecture arm64 it builds the arm64 guest's init: in the arm64
+# variant of the same image, with the aarch64 build of the same toolchain, so
+# that an arm64 builder and one that runs the container under emulation
+# (qemu-user, as ./setup installs it) run the very same programs and give the
+# same bytes. x86-64 is the default.
 set -eu
 # Every directory made here has the same mode on every builder, whatever its
 # umask: a directory's mode is part of the image a vmm makes of the assets.
 umask 022
 
-if [ $# -lt 1 ] || [ $# -gt 2 ]; then
-    echo "usage: guest/init/try/assets DIRECTORY [GUEST-KERNEL-TREE]" >&2
+architecture=x86-64
+if [ "${1:-}" = --architecture ]; then
+    architecture=${2:-}
+    [ $# -lt 2 ] || shift 2
+fi
+case "$architecture" in
+x86-64) platform="" toolchain_name="" place=guest-init ;;
+arm64) platform=linux/arm64 toolchain_name=aarch64-unknown-linux-gnu place=guest-init-arm64 ;;
+*) architecture="" ;;
+esac
+if [ -z "$architecture" ] || [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    echo "usage: guest/init/try/assets [--architecture x86-64|arm64] DIRECTORY [GUEST-KERNEL-TREE]" >&2
     exit 2
 fi
 tree=${2:-}
@@ -30,28 +46,32 @@ repo=$(pwd)
 
 target=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 toolchain=$(rustc --print sysroot)
+if [ -n "$toolchain_name" ]; then
+    # The same channel, built for the guest's architecture: rustup's own
+    # directory for it beside this one.
+    channel=$(basename "$toolchain")
+    toolchain=$(dirname "$toolchain")/${channel%%-*}-$toolchain_name
+    [ -x "$toolchain/bin/rustc" ] || {
+        echo "assets: no $toolchain_name toolchain of ${channel%%-*} at $toolchain: rustup toolchain install ${channel%%-*}-$toolchain_name --force-non-host --profile minimal" >&2
+        exit 1
+    }
+fi
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
-mkdir -p "$target/guest-init" "$cargo_home/registry" "$cargo_home/git"
+mkdir -p "$target/$place" "$cargo_home/registry" "$cargo_home/git"
 
 recipe=guest/init/builder/Dockerfile
-image=virtax-guest-builder:$(sha256sum "$recipe" | cut -c1-16)
+image=virtax-guest-builder:$(sha256sum "$recipe" | cut -c1-16)${platform:+-arm64}
 if ! docker image inspect "$image" >/dev/null 2>&1; then
     echo "assets: building $image from $recipe" >&2
-    docker build --quiet --tag "$image" - <"$recipe" >&2
+    docker build --quiet ${platform:+--platform "$platform"} --tag "$image" - <"$recipe" >&2
 fi
 
-# With rootless Docker the caller owns bind-mounted files as uid 0 in the
-# container. Using the host uid there would write as an unrelated subuid.
-user=$(id -u):$(id -g)
-if docker info --format '{{range .SecurityOptions}}{{println .}}{{end}}' | grep -qx name=rootless; then
-    user=0:0
-fi
-docker run --rm --user "$user" --network host \
+docker run --rm ${platform:+--platform "$platform"} --user "$(id -u):$(id -g)" --network host \
     --volume "$repo:/src:ro" \
     --volume "$toolchain:/toolchain:ro" \
     --volume "$cargo_home/registry:/cargo/registry" \
     --volume "$cargo_home/git:/cargo/git" \
-    --volume "$target/guest-init:/target" \
+    --volume "$target/$place:/target" \
     --volume "$out/init:/out" \
     --env HOME=/tmp --env CARGO_HOME=/cargo --env CARGO_TARGET_DIR=/target \
     --env PATH=/toolchain/bin:/usr/bin:/bin --env CARGO_INCREMENTAL=0 \
@@ -70,7 +90,7 @@ name=$(cat "$out/init/.library")
 rm -f "$out/init/.library"
 
 if [ -n "$tree" ]; then
-    module=$(VIRTAX_KERNEL_HEADERS=$tree cargo build --release --package virtax-guest-module --message-format=json |
+    module=$(VIRTAX_KERNEL_HEADERS=$tree cargo build --release --locked --package virtax-guest-module --message-format=json |
         sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*guest\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' | tail -n 1)/module/virtax_guest.ko
     release=$(cat "$tree/include/config/kernel.release")
     test "$(/usr/sbin/modinfo -F vermagic "$module" | cut -d ' ' -f 1)" = "$release" ||

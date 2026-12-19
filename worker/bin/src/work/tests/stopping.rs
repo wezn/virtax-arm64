@@ -161,6 +161,7 @@ impl Restartable {
                     name: "root".into(),
                     volume: volume.as_str().into(),
                 }],
+                begin: None,
             },
         )
         .await;

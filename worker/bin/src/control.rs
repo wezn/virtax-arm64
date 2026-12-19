@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cluster::{Cluster, Local};
 use crate::names::*;
-use crate::state::{Boot, Disk, Kept, Machine, Phase, Point, Shape, State, Wanted};
+use crate::state::{Boot, Disk, Kept, Machine, Net, Phase, Point, Shape, State, Wanted};
 
 pub const AT: &str = "/run/virtax/worker/control.sock";
 
@@ -31,6 +31,27 @@ pub enum Request {
         shape: Shape,
         boot: Boot,
         disks: Vec<Disk>,
+        /// What virtax's own init is told to begin with, for a machine that
+        /// boots through it.
+        #[serde(default)]
+        begin: Option<Vec<u8>>,
+    },
+    Plug {
+        machine: MachineId,
+        disk: Disk,
+        at: Option<String>,
+    },
+    Unplug {
+        machine: MachineId,
+        disk: BlockName,
+    },
+    PlugNet {
+        machine: MachineId,
+        net: Net,
+    },
+    UnplugNet {
+        machine: MachineId,
+        net: NetName,
     },
     Want {
         machine: MachineId,
@@ -140,6 +161,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
             shape,
             boot,
             disks,
+            begin,
         } => {
             local.change(|state| {
                 if state.machines.contains_key(&machine) {
@@ -163,6 +185,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                 state.machines.insert(
                     machine.clone(),
                     Machine {
+                        interrupt_controller: crate::state::InterruptController::GicV3,
                         most: None,
                         shape,
                         boot,
@@ -176,12 +199,104 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         gently: None,
                         held_still_at_most: None,
                         arriving: None,
-                        begin: None,
+                        begin,
                     },
                 );
                 Ok(())
             })??;
             Ok(vec![format!("machine {machine} is wanted running")])
+        }
+        Request::Plug { machine, disk, at } => {
+            local.change(|state| {
+                let volume = state
+                    .volumes
+                    .get(&disk.volume)
+                    .ok_or_else(|| anyhow!("no such volume {}", disk.volume))?;
+                if volume.live.is_none() {
+                    bail!(
+                        "{} is frozen: no machine can have it as a block",
+                        disk.volume
+                    );
+                }
+                if in_use(state, &disk.volume) {
+                    bail!("{} is a block of a machine", disk.volume);
+                }
+                let found = state
+                    .machines
+                    .get_mut(&machine)
+                    .ok_or_else(|| anyhow!("no such machine {machine}"))?;
+                if found.disks.iter().any(|had| had.name == disk.name) {
+                    bail!("machine {machine} has a block named {} already", disk.name);
+                }
+                if let Some(at) = &at {
+                    found.begin = Some(mounted(found.begin.as_deref(), |mounts| {
+                        mounts.push(virtax_init_proto::init::Mount {
+                            block: disk.name.0.clone(),
+                            at: at.clone(),
+                        });
+                    })?);
+                }
+                found.disks.push(disk.clone());
+                Ok(())
+            })??;
+            Ok(vec![match &at {
+                Some(at) => format!("{} is wanted in {machine} at {at}", disk.volume),
+                None => format!("{} is wanted in {machine}", disk.volume),
+            }])
+        }
+        Request::Unplug { machine, disk } => {
+            local.change(|state| {
+                let found = state
+                    .machines
+                    .get_mut(&machine)
+                    .ok_or_else(|| anyhow!("no such machine {machine}"))?;
+                let Some(at) = found.disks.iter().position(|had| had.name == disk) else {
+                    bail!("machine {machine} has no block named {disk}");
+                };
+                if at == 0 {
+                    bail!("{disk} is the machine's boot disk");
+                }
+                found.disks.remove(at);
+                if found.begin.is_some() {
+                    found.begin = Some(mounted(found.begin.as_deref(), |mounts| {
+                        mounts.retain(|mount| mount.block != disk.0);
+                    })?);
+                }
+                Ok(())
+            })??;
+            Ok(vec![format!("{disk} is wanted out of {machine}")])
+        }
+        Request::PlugNet { machine, net } => {
+            local.change(|state| {
+                let found = state
+                    .machines
+                    .get_mut(&machine)
+                    .ok_or_else(|| anyhow!("no such machine {machine}"))?;
+                if found.shape.nets.iter().any(|had| had.name == net.name) {
+                    bail!("machine {machine} has a net named {} already", net.name);
+                }
+                found.shape.nets.push(net.clone());
+                Ok(())
+            })??;
+            Ok(vec![format!(
+                "net {} ({}) is wanted in {machine}",
+                net.name, net.address
+            )])
+        }
+        Request::UnplugNet { machine, net } => {
+            local.change(|state| {
+                let found = state
+                    .machines
+                    .get_mut(&machine)
+                    .ok_or_else(|| anyhow!("no such machine {machine}"))?;
+                let before = found.shape.nets.len();
+                found.shape.nets.retain(|had| had.name != net);
+                if found.shape.nets.len() == before {
+                    bail!("machine {machine} has no net named {net}");
+                }
+                Ok(())
+            })??;
+            Ok(vec![format!("net {net} is wanted out of {machine}")])
         }
         Request::Want { machine, phase } => {
             let point = local.change(|state| {
@@ -277,6 +392,12 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                     .taken
                     .clone()
                     .ok_or_else(|| anyhow!("point {point} is not taken yet"))?;
+                let begin = state
+                    .machines
+                    .get(&found.of)
+                    .and_then(|of| of.begin.as_deref())
+                    .map(|begin| named(begin, &machine))
+                    .transpose()?;
                 let mut disks = Vec::new();
                 for disk in &taken.disks {
                     let copy = VolumeName::from(format!("{machine}.{}", disk.name));
@@ -289,6 +410,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                 state.machines.insert(
                     machine.clone(),
                     Machine {
+                        interrupt_controller: crate::state::InterruptController::GicV3,
                         most: None,
                         shape: found.shape,
                         boot: found.boot,
@@ -302,7 +424,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         gently: None,
                         held_still_at_most: None,
                         arriving: None,
-                        begin: None,
+                        begin,
                     },
                 );
                 anyhow::Ok(())
@@ -369,6 +491,32 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
             Ok(lines)
         }
     }
+}
+
+/// `begin` with its mounts changed by `change`: what init is told anew.
+fn mounted(
+    begin: Option<&[u8]>,
+    change: impl FnOnce(&mut Vec<virtax_init_proto::init::Mount>),
+) -> anyhow::Result<Vec<u8>> {
+    use prost::Message;
+    let Some(begin) = begin else {
+        bail!("the machine does not boot through virtax's own init: nothing would mount it");
+    };
+    let mut told = virtax_init_proto::init::BeginRequest::decode(begin)
+        .context("what init is told is no BeginRequest")?;
+    change(&mut told.mounts);
+    Ok(told.encode_to_vec())
+}
+
+/// `begin`, of the machine a point was taken from, told to the machine
+/// `machine` carried on from it: init keeps mounting its disks and taking its
+/// nets as they change.
+fn named(begin: &[u8], machine: &MachineId) -> anyhow::Result<Vec<u8>> {
+    use prost::Message;
+    let mut told = virtax_init_proto::init::BeginRequest::decode(begin)
+        .context("what init is told is no BeginRequest")?;
+    told.machine = machine.0.clone();
+    Ok(told.encode_to_vec())
 }
 
 fn in_use(state: &State, volume: &VolumeName) -> bool {
@@ -500,4 +648,33 @@ pub fn show(state: &State) -> Vec<String> {
         ));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+    use virtax_init_proto::init::{BeginRequest, Mount};
+
+    use super::*;
+
+    #[test]
+    fn a_machine_carried_on_is_told_its_own_name_and_keeps_the_mounts() {
+        let begin = BeginRequest {
+            machine: "m2".to_owned(),
+            mounts: vec![Mount {
+                block: "data".to_owned(),
+                at: "/data".to_owned(),
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let told = BeginRequest::decode(named(&begin, &MachineId::from("m4")).unwrap().as_slice())
+            .unwrap();
+        assert_eq!(told.machine, "m4");
+        assert_eq!(told.mounts.len(), 1);
+        assert_eq!(
+            (told.mounts[0].block.as_str(), told.mounts[0].at.as_str()),
+            ("data", "/data")
+        );
+    }
 }

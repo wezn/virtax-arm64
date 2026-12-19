@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package virtax.control.disk;
 
+import "virtax/machine/machine.proto";
 import "virtax/machine/model.proto";
 
 service Disk {
@@ -35,6 +36,9 @@ message FromImageRequest {
   Credentials credentials = 2;
   optional string credential = 4;
   virtax.machine.Described described = 3;
+  // Which of the image's variants the disk is made of; when not given, the
+  // cluster's default. Anything but x86-64 needs rules 8.
+  optional virtax.machine.Architecture architecture = 5;
 }
 
 message FromUrlRequest {

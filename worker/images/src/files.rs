@@ -39,6 +39,25 @@ pub fn unpack(
     reach: &Reach,
     into: &Path,
 ) -> Result<Unpacked, UnpackError> {
+    unpack_for(
+        image,
+        digest,
+        credentials,
+        reach,
+        crate::Architecture::of_this_host(),
+        into,
+    )
+}
+
+/// As [`unpack`], for `architecture`.
+pub fn unpack_for(
+    image: &ImageName,
+    digest: &ImageDigest,
+    credentials: Option<&Credentials>,
+    reach: &Reach,
+    architecture: crate::Architecture,
+    into: &Path,
+) -> Result<Unpacked, UnpackError> {
     let unwritten = |error| UnpackError::Unwritten {
         into: into.display().to_string(),
         error,
@@ -50,6 +69,7 @@ pub fn unpack(
         digest.as_str(),
         credentials,
         &reach.told(),
+        architecture,
         &mut tar,
     ) {
         go::Outcome::Done { text, .. } => text,

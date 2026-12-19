@@ -7,13 +7,39 @@ url=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$version.tar.xz
 
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../.." && pwd)
-case $(uname -m) in
-    x86_64) target=x86_64_defconfig; image=bzImage; output=arch/x86/boot/bzImage ;;
-    aarch64) target=defconfig; image=Image; output=arch/arm64/boot/Image ;;
-    *) echo "unsupported guest architecture $(uname -m)" >&2; exit 1 ;;
+# The guest's architecture: x86-64 (bzImage, from guest/linux/config) unless
+# arm64 is asked for (Image, from guest/linux/config-arm64), built from the
+# same source with the same choices.
+architecture=${2:-x86-64}
+case "$architecture" in
+# Each is configured and built in the container guest/linux/builder describes,
+# by its compiler and binutils, never by the builder's own: the kernel's version
+# string, its kept configuration and its build IDs carry the compiler's version,
+# so the same compiler gives the same image on any builder.
+x86-64)
+    fragment=$here/config defconfig=(x86_64_defconfig) image=bzImage made=arch/x86/boot/bzImage words=() targets=(all) default=linux
+    compiler=gcc
+    ;;
+arm64)
+    # The compiler by its full name, an arm64 builder's too, and no Rust
+    # compiler asked about (the guest kernel has no Rust).
+    # From arm64's defconfig narrowed to a virtual machine's (virt.config: no
+    # SoC platform, none of the subsystems a virt machine cannot use), then
+    # config-arm64, then no modules: the guest is given none but its own.
+    fragment=$here/config-arm64 defconfig=(defconfig virt.config) default=linux-arm64 image=Image made=arch/arm64/boot/Image
+    words=(ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- RUSTC=no-rustc) targets=(Image modules)
+    compiler=aarch64-linux-gnu-gcc
+    ;;
+*) echo "usage: guest/linux/build [DIRECTORY] [x86-64|arm64]" >&2; exit 2 ;;
 esac
-fragments=("$here/config" "$here/config.$(uname -m)")
-work=${1:-$repository/target/linux}
+# The builder runs its own architecture's image (guest/linux/builder): that
+# of an arm64 one has no x86-64 compiler.
+if [ "$architecture" = x86-64 ] && [ "$(uname -m)" != x86_64 ]; then
+    echo "linux: x86-64's bzImage is built on an x86-64 builder, and this one is $(uname -m)" >&2
+    exit 1
+fi
+# Each architecture's tree is its own: the default directory differs.
+work=${1:-$repository/target/$default}
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
 archive=$work/linux-$version.tar.xz
@@ -23,15 +49,34 @@ say() {
     printf 'linux: %s\n' "$*"
 }
 
-# What the guest image is built from, kept beside it: the kernel's version, this
-# script and the configuration's fragment. An image is current only when its
-# record says the same and its tree, which modules build against, is there;
-# one with no record (every cache made before it) is built again.
+# The image every builder must make, pinned by its sha256 in guest/linux/sums
+# (one line an architecture): a builder that makes other bytes stops here in
+# words, and a release with it. A change to the kernel, its configuration or
+# the builder changes the pin in the same commit.
+pinned() {
+    local pin made_sum
+    pin=$(awk -v architecture="$architecture" '$1 == architecture { print $2 }' "$here/sums")
+    made_sum=$(sha256sum <"$work/$image" | cut -d' ' -f1)
+    if [ "$made_sum" != "$pin" ]; then
+        say "the $architecture $image is $made_sum, and guest/linux/sums pins ${pin:-none}: this builder does not make the pinned kernel (or the kernel, its configuration or guest/linux/builder changed and the pin did not)" >&2
+        exit 1
+    fi
+    say "$image is the pinned $made_sum"
+}
+
+# What an image is built from, kept beside it: the kernel's version, this
+# script, the configuration's fragment and the builder's recipe. An image is
+# current only when its record says the same and its tree, which modules build
+# against, is there; one with no record (every cache made before it) is built
+# again.
 record=$work/$image.from
-from=$(printf 'version %s\nbuild %s\nconfig %s\n' "$version" \
-    "$(sha256sum <"$here/build" | cut -d' ' -f1)" "$(cat "${fragments[@]}" | sha256sum | cut -d' ' -f1)")
+builder=$here/builder/Dockerfile
+from=$(printf 'version %s\nbuild %s\nconfig %s\nbuilder %s\n' "$version" \
+    "$(sha256sum <"$here/build" | cut -d' ' -f1)" "$(sha256sum <"$fragment" | cut -d' ' -f1)" \
+    "$(sha256sum <"$builder" | cut -d' ' -f1)")
 if [ -f "$work/$image" ] && [ -f "$source/Makefile" ] && [ "$(cat "$record" 2>/dev/null)" = "$from" ]; then
     say "$image is current for this configuration"
+    pinned
     exit 0
 fi
 if [ -f "$record" ]; then
@@ -58,10 +103,27 @@ cd "$source"
 export KBUILD_BUILD_USER=virtax KBUILD_BUILD_HOST=virtax KBUILD_BUILD_VERSION=1
 KBUILD_BUILD_TIMESTAMP=$(date -u -d "@$(stat -c %Y Makefile)")
 export KBUILD_BUILD_TIMESTAMP
+# A command run in the builder's container, which sees the tree at the same
+# path, so that modules build against it here. The build's names and time go
+# in by value: a docker reached through sudo would not pass on this
+# environment, and the kernel's version string would name the container.
+tag=virtax-guest-linux-builder:$(sha256sum <"$builder" | cut -c1-16)
+if ! docker image inspect "$tag" >/dev/null 2>&1; then
+    say "building $tag from guest/linux/builder/Dockerfile"
+    docker build --quiet --tag "$tag" - <"$builder" >/dev/null
+fi
+inside() {
+    docker run --rm --user "$(id -u):$(id -g)" --network none \
+        --volume "$work:$work" --volume "$fragment:$fragment:ro" --workdir "$source" \
+        --env HOME=/tmp --env KBUILD_BUILD_USER="$KBUILD_BUILD_USER" --env KBUILD_BUILD_HOST="$KBUILD_BUILD_HOST" \
+        --env KBUILD_BUILD_VERSION="$KBUILD_BUILD_VERSION" --env KBUILD_BUILD_TIMESTAMP="$KBUILD_BUILD_TIMESTAMP" "$tag" "$@"
+}
+say "built by $(inside "$compiler" --version | head -n 1)"
 say "configuring"
-make -s "$target"
-scripts/kconfig/merge_config.sh -m -Q .config "${fragments[@]}" >/dev/null
-make -s olddefconfig
+inside make -s "${words[@]}" "${defconfig[@]}"
+inside scripts/kconfig/merge_config.sh -m -Q .config "$fragment" >/dev/null
+inside make -s "${words[@]}" olddefconfig
+[ "$architecture" != arm64 ] || inside make -s "${words[@]}" mod2noconfig
 
 wrong=0
 while IFS= read -r line; do
@@ -75,16 +137,16 @@ while IFS= read -r line; do
         say "asked for $line, got: $got" >&2
         wrong=1
     fi
-done < <(cat "${fragments[@]}")
+done <"$fragment"
 if [ "$wrong" -ne 0 ]; then
-    say "the configuration is not what the guest configuration asks for" >&2
+    say "the configuration is not what $fragment asks for" >&2
     exit 1
 fi
 
-jobs=${JOBS:-$(nproc)}
-say "building $image and Module.symvers with $jobs jobs"
-make -s -j"$jobs" "$image" modules
-cp "$output" "$work/$image"
+say "building $image and Module.symvers with $(nproc) jobs"
+inside make -s -j"$(nproc)" "${words[@]}" "${targets[@]}"
+cp "$made" "$work/$image"
 printf '%s\n' "$from" >"$record.part"
 mv "$record.part" "$record"
 say "built $(cat include/config/kernel.release) at $work/$image; modules build against $source"
+pinned

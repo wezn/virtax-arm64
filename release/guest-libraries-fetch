@@ -22,7 +22,7 @@ while read -r what sha256 path; do
     found=$((found + 1))
     file="$cache/$(basename "$path")"
     if ! { [ -f "$file" ] && echo "$sha256  $file" | sha256sum --check --quiet 2>/dev/null; }; then
-        curl -fsS --retry 3 -o "$file.part" "$snapshot/$path" ||
+        curl -fsSL --retry 3 -o "$file.part" "$snapshot/$path" ||
             { echo "release/guest-libraries-fetch: cannot fetch $snapshot/$path" >&2; exit 1; }
         echo "$sha256  $file.part" | sha256sum --check --quiet 2>/dev/null ||
             { echo "release/guest-libraries-fetch: $snapshot/$path is not the file pinned (sha256 $sha256)" >&2; exit 1; }

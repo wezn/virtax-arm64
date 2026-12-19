@@ -1,0 +1,122 @@
+#!/bin/bash
+# The proof of a cluster of mixed hosts: one control node, one x86-64 worker and one arm64 worker. A disk from an image
+# of each architecture and a machine of each, placed on its own worker; the refusals (a machine of arm64 named on the
+# x86-64 worker, no worker that covers it, an efi machine of arm64, a point of arm64 with an x86-64 boot disk); a move
+# refused across architectures; a drain that leaves the arm64 machine where it is, saying why; the totals by
+# architecture; with --stand-ins, the interrupt controller with two more arm64 stand-ins, one giving a GICv2 alone and
+# one giving both (a machine whose caller says none, one with a GICv2 named on a worker of a GICv3 alone, too many
+# processors for a GICv2, a move from GICv2 to a GICv3 alone refused and one between two GICv2 workers taken); and,
+# with --raise, rules 7 raised to 8 with a machine running. The steps and their checks are
+# control/bin/examples/mixed.rs, through the control API.
+#
+#   mixed --stand-ins [--raise [OLD_CONTROL]]   here, with stand-in workers: a control node of this tree on a loopback
+#                                               address, and two stand-ins that say what a worker of each architecture
+#                                               says. With --raise the cluster is made first by OLD_CONTROL, a build at
+#                                               rules 7 (main's, built here when not given), the machine of x86-64 started
+#                                               there, and the control node then given this tree's build, the stand-ins
+#                                               theirs, until the rules are raised to 8
+#   mixed API WORKER_X86 WORKER_ARM             against a real cluster whose control API is at API (an address of a
+#                                               control node), with VIRTAX_API_KEY set. Run it once while the cluster is at
+#                                               rules 7 and once more after it has been rolled and raised to 8
+#
+# Prints one "ok:" line for each step, then PASS or FAIL.
+set -uo pipefail
+tree=$(cd "$(dirname "$0")/../.." && pwd)
+build() { (cd "$1" && cargo build -q -p virtax-control --bin virtax-control --example mixed) || exit 1; }
+target() { (cd "$1" && cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])'); }
+
+if [ "${1:-}" != --stand-ins ]; then
+  [ $# -eq 3 ] || { sed -n 2,20p "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+  build "$tree"
+  exec "$(target "$tree")/debug/examples/mixed" drive "$1" "$2" "$3"
+fi
+shift
+raise=false old=""
+if [ "${1:-}" = --raise ]; then
+  raise=true
+  old=${2:-}
+fi
+
+here=$(mktemp -d)
+pids=()
+trap 'kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null; rm -rf "$here"' EXIT
+build "$tree"
+new="$(target "$tree")/debug/virtax-control"
+mixed="$(target "$tree")/debug/examples/mixed"
+if $raise && [ -z "$old" ]; then
+  echo "building main's control node, at rules 7, for the raise"
+  git -C "$tree" worktree add -q --detach "$here/main" origin/main || exit 1
+  (cd "$here/main" && CARGO_TARGET_DIR="$here/main-target" cargo build -q -p virtax-control --bin virtax-control) || exit 1
+  old="$here/main-target/debug/virtax-control"
+fi
+
+octets=$((RANDOM % 200 + 20))
+at="127.0.$octets.1"
+key=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+cat >"$here/ctl-0.toml" <<TOML
+[common]
+controls = [{ name = "ctl-0", at = "$at" }]
+kek = "kek"
+node_key = "$key"
+dead_after = 5
+raise_after = 3
+
+[own]
+name = "ctl-0"
+at = "$at"
+listen = "$at"
+keep = "$here/keep"
+TOML
+control() {
+  "$1" --config "$here/ctl-0.toml" >>"$here/control.log" 2>&1 &
+  pids+=($!)
+  control_pid=$!
+  for _ in $(seq 100); do
+    VIRTAX_API_KEY=$("$1" key --config "$here/ctl-0.toml" 2>/dev/null) && [ -n "$VIRTAX_API_KEY" ] && export VIRTAX_API_KEY && return 0
+    sleep 0.3
+  done
+  echo "FAIL: the control node never answered"; tail -5 "$here/control.log"; exit 1
+}
+stand_ins() {
+  for one in "w-x86 127.0.$octets.2 x86-64" "w-arm 127.0.$octets.3 arm64"; do
+    set -- $one
+    MAKER=w-x86 VIRTAX_NODE_KEY=$key "$mixed" stand-in "$at" "$1" "$2" "$3" "$rules" >>"$here/stand-ins.log" 2>&1 &
+    pids+=($!)
+    stand_in_pids+=($!)
+  done
+}
+
+stand_in_pids=()
+if $raise; then
+  rules=7
+  control "$old"
+else
+  rules=8
+  control "$new"
+fi
+stand_ins
+"$mixed" join "$at" w-x86 "127.0.$octets.2" || exit 1
+"$mixed" join "$at" w-arm "127.0.$octets.3" || exit 1
+if $raise; then
+  "$mixed" drive "$at" w-x86 w-arm >"$here/at-seven" ; status=$?
+  grep -v '^PASS$' "$here/at-seven"
+  [ $status -eq 0 ] || exit 1
+  echo "ok: the control node and the stand-ins are given builds of rules 8"
+  kill "$control_pid" "${stand_in_pids[@]}" 2>/dev/null
+  wait "$control_pid" 2>/dev/null
+  stand_in_pids=()
+  rules=8
+  control "$new"
+  stand_ins
+  first=$(sed -n 's/^ok: machine \(mch_[^ ]*\) runs on w-x86 at rules 7$/\1/p' "$here/at-seven")
+  "$mixed" raised "$at" "$first" w-x86 || exit 1
+fi
+"$mixed" drive "$at" w-x86 w-arm || exit 1
+echo "ok: two more arm64 stand-ins join, one giving a gic-v2 alone and one giving both"
+for one in "w-v2 127.0.$octets.4 v2" "w-both 127.0.$octets.5 both"; do
+  set -- $one
+  GIC=$3 VIRTAX_NODE_KEY=$key "$mixed" stand-in "$at" "$1" "$2" arm64 "$rules" >>"$here/stand-ins.log" 2>&1 &
+  pids+=($!)
+  "$mixed" join "$at" "$1" "$2" || exit 1
+done
+"$mixed" gic "$at" w-arm w-v2 w-both

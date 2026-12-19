@@ -1,13 +1,13 @@
 import type { Cancel, Bytes, Described, DiskId, Matching, Ref, SecretName } from "../common.js";
 import type { Disk, Disks } from "../disk.js";
-import type { Waiting } from "../machine.js";
+import type { Architecture, Waiting } from "../machine.js";
 import type { EfiImage, EfiResume, Images, OciImage, OciResume } from "../image.js";
 import type { Extern, ExternChange, ExternSeen, Network, Networks } from "../network.js";
 import type { EfiPoint, OciPoint } from "../point.js";
 import type { RegistryCredential } from "../registry.js";
 import type { Secret, SecretRef, SecretStore, Secrets } from "../secret.js";
 import { VirtaxError } from "../errors.js";
-import { bytes, describing, described, matching, present, ref, time } from "./convert.js";
+import { architectureOut, bytes, describing, described, enumValue, matching, present, ref, time } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import type { Points$ } from "./points.js";
 import { mac, secretRefIn, type Machines$ } from "./machines.js";
@@ -117,6 +117,7 @@ export function diskOut(wire: W): Disk {
     frozen: Boolean(wire["frozen"]),
     ...(present(wire, "waiting") && wire["waiting"] !== "" ? { waiting: wire["waiting"] } : {}),
     ...(present(wire, "doubtful") && wire["doubtful"] !== "" ? { doubtful: wire["doubtful"] } : {}),
+    ...(present(wire, "architecture") && architectureOut(wire["architecture"]) ? { architecture: architectureOut(wire["architecture"]) as Architecture } : {}),
   };
 }
 
@@ -137,7 +138,7 @@ export class Disks$ implements Disks {
     return this.#waited(await this.wire.unary("Disk", "Copy", { disk: inward("disk", ref(disk)), ...describing(options) }), waiting);
   }
 
-  async fromImage(image: string, options: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef } } & Described = {}, waiting?: Waiting): Promise<Disk> {
+  async fromImage(image: string, options: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef }; architecture?: Architecture } & Described = {}, waiting?: Waiting): Promise<Disk> {
     return this.#waited(await this.wire.unary("Disk", "FromImage", fromImageRequest(image, options)), waiting);
   }
 
@@ -179,8 +180,9 @@ export class Disks$ implements Disks {
   }
 }
 
-function fromImageRequest(image: string, options: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef } } & Described): W {
+function fromImageRequest(image: string, options: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef }; architecture?: Architecture } & Described): W {
   const request: W = { image, ...describing(options) };
+  if (options.architecture !== undefined) request["architecture"] = enumValue(options.architecture, "architecture");
   const credentials = options.credentials;
   if (typeof credentials === "string" || (credentials !== undefined && "id" in credentials)) {
     request["credential"] = inward("credential", ref(credentials));
@@ -213,9 +215,9 @@ export class Images$ implements Images {
     private readonly points: Points$,
   ) {}
 
-  oci(reference: string, options?: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef } } & Described & Cancel): Promise<OciImage>;
+  oci(reference: string, options?: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef }; architecture?: Architecture } & Described & Cancel): Promise<OciImage>;
   oci(disk: Ref<Disk>, options?: Cancel): Promise<OciImage>;
-  async oci(from: string | Ref<Disk>, options: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef } } & Described & Cancel = {}): Promise<OciImage> {
+  async oci(from: string | Ref<Disk>, options: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef }; architecture?: Architecture } & Described & Cancel = {}): Promise<OciImage> {
     const cancel: Cancel = options.signal !== undefined ? { signal: options.signal } : {};
     if (typeof from === "string" && !from.startsWith("dsk_")) {
       const made = await this.wire.unary("Disk", "FromImage", fromImageRequest(from, options), cancel);

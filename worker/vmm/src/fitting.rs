@@ -82,7 +82,11 @@ pub struct Fittings {
     pub state: Option<Saved>,
     pub seen: Option<SeenFile>,
     pub assets: Option<Assets>,
+    /// arm64: the machine's interrupt controller, gic-v3 unless said.
+    pub interrupt_controller: InterruptController,
 }
+
+pub use crate::proto::saved::InterruptController;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeenFile {
@@ -117,6 +121,7 @@ impl TryFrom<proto::Fittings> for Fittings {
     type Error = Unreadable;
 
     fn try_from(fittings: proto::Fittings) -> Result<Self, Unreadable> {
+        let interrupt_controller = fittings.interrupt_controller();
         let boot = match fittings.boot.ok_or(Unreadable::NoBoot)? {
             proto::fittings::Boot::Kernel(kernel) => Boot::Kernel {
                 kernel: kernel.kernel.into(),
@@ -170,6 +175,7 @@ impl TryFrom<proto::Fittings> for Fittings {
                     })
                 })
                 .transpose()?,
+            interrupt_controller,
         })
     }
 }

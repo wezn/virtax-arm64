@@ -241,6 +241,19 @@ pub struct Machine {
     /// workers: moved here, not yet run or paused on the worker it is on.
     #[serde(default)]
     pub arriving: Option<NodeName>,
+    /// An arm64 machine's interrupt controller, from what it needs of a
+    /// worker (the cluster's Needs): gic-v3 unless it needs a gic-v2, and
+    /// gic-v3 for an x86-64 machine, whose vmm takes no other.
+    #[serde(default)]
+    pub interrupt_controller: InterruptController,
+}
+
+/// An arm64 machine's interrupt controller, fixed for its life.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InterruptController {
+    #[default]
+    GicV3,
+    GicV2,
 }
 
 impl Machine {
@@ -318,6 +331,29 @@ pub struct Image {
     pub size: u64,
     #[serde(default)]
     pub credentials: Option<Credentials>,
+    /// The architecture whose variant of the image the disk holds; none is
+    /// x86-64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<Architecture>,
+}
+
+/// An architecture a disk's image is taken for, as the cluster names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Architecture {
+    #[serde(rename = "x86-64")]
+    X86_64,
+    #[serde(rename = "arm64")]
+    Arm64,
+}
+
+impl Image {
+    /// The architecture whose variant is taken: x86-64 when none is said.
+    pub fn architecture(&self) -> virtax_images::Architecture {
+        match self.architecture {
+            None | Some(Architecture::X86_64) => virtax_images::Architecture::X86_64,
+            Some(Architecture::Arm64) => virtax_images::Architecture::Arm64,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2076,6 +2112,7 @@ mod tests {
 
     fn machine(disks: Vec<Disk>) -> Machine {
         Machine {
+            interrupt_controller: crate::state::InterruptController::GicV3,
             most: None,
             shape: Shape {
                 cpus: 1,
@@ -2470,5 +2507,26 @@ mod tests {
             state.volumes[&VolumeName::from("m.root")].open,
             Some(node())
         );
+    }
+
+    #[test]
+    fn an_image_said_with_no_architecture_is_x86_64_and_one_said_arm64_is_kept() {
+        let before: Image =
+            serde_json::from_str(r#"{"image": "alpine", "size": 1}"#).expect("a record of before");
+        assert_eq!(before.architecture, None);
+        assert_eq!(before.architecture(), virtax_images::Architecture::X86_64);
+        assert!(
+            !serde_json::to_string(&before)
+                .unwrap()
+                .contains("architecture")
+        );
+
+        let arm = Image {
+            architecture: Some(Architecture::Arm64),
+            ..before
+        };
+        let kept: Image = serde_json::from_str(&serde_json::to_string(&arm).unwrap()).unwrap();
+        assert_eq!(kept, arm);
+        assert_eq!(kept.architecture(), virtax_images::Architecture::Arm64);
     }
 }

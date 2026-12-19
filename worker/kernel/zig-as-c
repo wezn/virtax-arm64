@@ -1,6 +1,10 @@
 # How the module's Zig is written out as C (host.c), one word a line after the input: the C a kernel's own build
 # compiles with the C that touches the kernel. The module's build (build.rs) and a release's package
 # (release/build-host-dkms) both read these words, so that both get the same bytes from the same Zig.
+# No -j1, as arm64/zig-as-c has, though Zig numbers the C's types in the order its threads reach them: only because
+# -j1 writes x86-64's C otherwise, and its source's identity is 0.1.14's, which every x86-64 host's module is swapped
+# by. release/build-host-dkms writes it twice and stops on a differing pair, so a write numbered otherwise makes no
+# package; do not add -j1 here without a new identity for x86-64.
 build-obj
 -ofmt=c
 -target

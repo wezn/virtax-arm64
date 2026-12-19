@@ -88,6 +88,8 @@ up=$(sed -n '/^worker_up() {/,/^}$/p' "$tool")
 down=$(sed -n '/^worker_down() {/,/^}$/p' "$tool")
 result "a roll starts the speaker before the worker" \
     '[ "$(grep -n "speaker_up " <<<"$up" | cut -d: -f1)" -lt "$(grep -n "unit_started \"virtax-worker-" <<<"$up" | cut -d: -f1)" ]'
+result "and clears a worker's unit that must be made anew before the speaker, whose unit names it" \
+    '[ "$(grep -n "unit_cleared \"virtax-worker-" <<<"$up" | cut -d: -f1)" -lt "$(grep -n "speaker_up " <<<"$up" | cut -d: -f1)" ]'
 result "and stops it after the worker and the storage server" \
     '[ "$(grep -n "speaker_down " <<<"$down" | cut -d: -f1)" -gt "$(grep -n "systemctl stop \"virtax-storage-" <<<"$down" | cut -d: -f1)" ]'
 

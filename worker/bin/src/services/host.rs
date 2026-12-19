@@ -106,6 +106,11 @@ pub type SecretOf = Arc<dyn Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync>;
 
 /// Keeps every host service of the configuration running on this worker.
 pub struct Hosts {
+    /// This worker's name, which each host service is told in its environment
+    /// (`VIRTAX_NODE`). It is no part of what a copy was started with: a
+    /// worker's name never changes, and a copy started by a build before it
+    /// is kept, without it, until it is started again.
+    pub node: String,
     pub root: PathBuf,
     pub pids: PathBuf,
     pub fetch: Arc<dyn Fetch>,
@@ -613,6 +618,7 @@ impl Hosts {
             .env_clear()
             .env("PATH", PATH)
             .envs(variables)
+            .env(virtax_cluster::configuration::NODE_VARIABLE, &self.node)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)

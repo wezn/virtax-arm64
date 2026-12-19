@@ -329,10 +329,12 @@ impl Log {
         });
         let from = match self.dice.chance() {
             true => model::start::From::Efi(model::FromEfi {
+                architecture: None,
                 disk: disk.clone(),
                 size,
             }),
             false => model::start::From::Oci(Box::new(model::FromOci {
+                interrupt_controller: None,
                 disk: disk.clone(),
                 size,
                 inside: Some(model::Inside {
@@ -823,6 +825,7 @@ impl Log {
                 from: 1,
                 to: self.newest(),
             }),
+            has: x86_64_has(self.rules),
         }));
         self.push(C::Health(proto::FoundHealth {
             node: String::from(name),
@@ -888,6 +891,20 @@ pub fn generated_raising(seed: u64, steps: usize) -> (Vec<Change>, usize) {
 /// first saying its build applies them, and going on with the fabric's
 /// steps: the raise in the middle of a log. Also where the change at the
 /// raise is.
+/// The log of `seed` at the seventh rules raised to the eighth by its middle
+/// step, with what a build of the eighth may put in it before they are
+/// agreed and the steps of the eighth after: what an x86-64 build and an
+/// arm64 build must apply to the same state. Also where the change at the
+/// raise is.
+#[allow(dead_code, reason = "only the replay of two architectures uses it")]
+pub fn generated_raising_to_eighth(seed: u64, steps: usize) -> (Vec<Change>, usize) {
+    let (changes, _, raised) = logged(seed, steps, 7, false, 1, Some(steps / 2));
+    (
+        changes,
+        raised.expect("the log raises the rules to the eighth"),
+    )
+}
+
 #[allow(
     dead_code,
     reason = "only the tests of the raise to the seventh use it"
@@ -2059,6 +2076,7 @@ impl Log {
                 made: self.time(),
                 start: Some(model::Start {
                     from: Some(model::start::From::Efi(model::FromEfi {
+                        architecture: None,
                         disk: format!("d{i}"),
                         size: Some(model::Size {
                             cpus: 1,
@@ -2160,6 +2178,7 @@ impl Log {
                 from: 1,
                 to: self.newest(),
             }),
+            has: x86_64_has(self.rules),
         }));
         self.push(C::Health(proto::FoundHealth {
             node: String::from(node),
@@ -2213,6 +2232,7 @@ impl Log {
                 made: self.time(),
                 start: Some(model::Start {
                     from: Some(model::start::From::Efi(model::FromEfi {
+                        architecture: None,
                         disk: format!("d{i}"),
                         size: Some(model::Size {
                             cpus: 1,
@@ -2327,6 +2347,7 @@ impl Log {
                         from: 1,
                         to: self.newest(),
                     }),
+                    has: x86_64_has(self.rules),
                 }));
                 self.push(C::Health(proto::FoundHealth {
                     node,
@@ -2350,6 +2371,7 @@ impl Log {
                 let described = self.described();
                 self.from_image.push((format!("d{i}"), image));
                 self.push(C::DiskFromImage(proto::DiskFromImage {
+                    architecture: None,
                     id: format!("d{i}"),
                     made: self.time(),
                     image: format!("registry.example/image{image}:1"),
@@ -2394,8 +2416,229 @@ impl Log {
     fn raised(&mut self) {
         match self.rules {
             6 => self.raised_to_seventh(),
+            7 => self.raised_to_eighth(),
             _ => self.raised_to_fifth(),
         }
+    }
+
+    /// What a build of the eighth rules may put in a log before they are
+    /// agreed, every node then saying its build applies them, the raise, and
+    /// the steps of the eighth rules: workers of two architectures, a disk
+    /// of arm64 made from an image, a machine of it placed, and the
+    /// refusals a machine of another architecture meets. Rolls no dice.
+    fn raised_to_eighth(&mut self) {
+        let arm = model::Architecture::Arm64 as i32;
+        let x86 = model::Architecture::X8664 as i32;
+        self.push(C::HasSaid(proto::HasSaid {
+            node: String::from(WORKERS[0]),
+            has: Some(model::Has {
+                architecture: arm,
+                interrupt_controllers: Vec::new(),
+            }),
+        }));
+        self.arm64_disk("d-arm-early");
+        let mut named: Vec<String> = Vec::new();
+        for change in &self.changes {
+            let node = match &change.change {
+                Some(C::Join(join)) => &join.name,
+                Some(C::Built(built)) => &built.node,
+                _ => continue,
+            };
+            if !named.contains(node) {
+                named.push(node.clone());
+            }
+        }
+        for node in named {
+            self.push(C::Health(proto::FoundHealth {
+                node: node.clone(),
+                found: proto::Found::Alive as i32,
+            }));
+            self.push(C::Built(proto::Built {
+                node,
+                build: String::from("build8"),
+                applies: Some(proto::Applies { from: 5, to: 8 }),
+                size: None,
+            }));
+        }
+        self.raised = Some(self.changes.len());
+        self.push(C::RaiseRules(proto::RaiseRules { to: 8 }));
+        self.rules = 8;
+        self.push(C::HasSaid(proto::HasSaid {
+            node: String::from(WORKERS[0]),
+            has: Some(model::Has {
+                architecture: arm,
+                interrupt_controllers: Vec::new(),
+            }),
+        }));
+        for worker in &WORKERS[1..] {
+            self.push(C::HasSaid(proto::HasSaid {
+                node: String::from(*worker),
+                has: Some(model::Has {
+                    architecture: x86,
+                    interrupt_controllers: Vec::new(),
+                }),
+            }));
+        }
+        for disk in ["d-arm", "d-arm-named", "d-arm-efi"] {
+            self.arm64_disk(disk);
+        }
+        let oci = |disk: &str| {
+            model::start::From::Oci(Box::new(model::FromOci {
+                interrupt_controller: None,
+                disk: String::from(disk),
+                size: Some(model::Size {
+                    cpus: 1,
+                    memory: 1 << 28,
+                    most: None,
+                }),
+                inside: None,
+            }))
+        };
+        for (id, disk, on) in [
+            ("m-arm", "d-arm", ""),
+            ("m-arm-named", "d-arm-named", WORKERS[1]),
+            ("m-arm-early", "d-arm-early", ""),
+        ] {
+            self.push(C::CreateMachine(proto::CreateMachine {
+                id: String::from(id),
+                made: None,
+                start: Some(model::Start {
+                    from: Some(oci(disk)),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: String::from(on),
+            }));
+        }
+        self.push(C::CreateMachine(proto::CreateMachine {
+            id: String::from("m-efi-arm"),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Efi(model::FromEfi {
+                    disk: String::from("d-arm-efi"),
+                    size: Some(model::Size {
+                        cpus: 1,
+                        memory: 1 << 28,
+                        most: None,
+                    }),
+                    architecture: Some(arm),
+                })),
+            }),
+            described: None,
+            devices: Vec::new(),
+            on: String::new(),
+        }));
+        self.transition("m-arm", model::Phase::Running, WORKERS[0]);
+        self.push(C::MoveMachine(proto::MoveMachine {
+            machine: String::from("m-arm"),
+            to: String::from(WORKERS[1]),
+            ..Default::default()
+        }));
+        self.interrupt_controllers();
+    }
+
+    /// The interrupt controller at the eighth rules: an arm64 worker that
+    /// gives both, a machine said to have a GICv2, one of too many
+    /// processors for it, the resize past 8, a device plugged into the running
+    /// arm64 machine and its boot block asked away (BootBlockStays), the worker then giving
+    /// a GICv2 alone, and a machine whose caller says none, which gets a GICv2.
+    fn interrupt_controllers(&mut self) {
+        let arm = model::Architecture::Arm64 as i32;
+        let v3 = model::InterruptController::GicV3 as i32;
+        let v2 = model::InterruptController::GicV2 as i32;
+        let says = |controllers: Vec<i32>| proto::HasSaid {
+            node: String::from(WORKERS[0]),
+            has: Some(model::Has {
+                architecture: arm,
+                interrupt_controllers: controllers,
+            }),
+        };
+        self.push(C::HasSaid(says(vec![v3, v2])));
+        let oci = |disk: &str, cpus: u32, controller: Option<i32>| {
+            model::start::From::Oci(Box::new(model::FromOci {
+                interrupt_controller: controller,
+                disk: String::from(disk),
+                size: Some(model::Size {
+                    cpus,
+                    memory: 1 << 28,
+                    most: None,
+                }),
+                inside: None,
+            }))
+        };
+        for (id, disk, cpus, controller) in [
+            ("m-arm-v2", "d-arm-v2", 2, Some(v2)),
+            ("m-arm-v2-big", "d-arm-v2-big", 9, Some(v2)),
+        ] {
+            self.arm64_disk(disk);
+            self.push(C::CreateMachine(proto::CreateMachine {
+                id: String::from(id),
+                made: None,
+                start: Some(model::Start {
+                    from: Some(oci(disk, cpus, controller)),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: String::new(),
+            }));
+        }
+        self.transition("m-arm-v2", model::Phase::Running, WORKERS[0]);
+        self.push(C::ResizeMachine(proto::ResizeMachine {
+            machine: String::from("m-arm-v2"),
+            cpus: Some(9),
+            memory: None,
+        }));
+        self.arm64_disk("d-plug");
+        self.push(C::PlugDevice(proto::PlugDevice {
+            machine: String::from("m-arm-v2"),
+            device: Some(proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
+                    name: String::from("data"),
+                    disk: String::from("d-plug"),
+                    mount_at: None,
+                })),
+            }),
+        }));
+        self.push(C::UnplugDevice(proto::UnplugDevice {
+            machine: String::from("m-arm-v2"),
+            name: String::from("boot"),
+        }));
+        self.push(C::HasSaid(says(vec![v2])));
+        self.arm64_disk("d-arm-default");
+        self.push(C::CreateMachine(proto::CreateMachine {
+            id: String::from("m-arm-default"),
+            made: None,
+            start: Some(model::Start {
+                from: Some(oci("d-arm-default", 1, None)),
+            }),
+            described: None,
+            devices: Vec::new(),
+            on: String::new(),
+        }));
+    }
+
+    /// A disk of arm64 made from an image, and told ready with what the
+    /// image says to run.
+    fn arm64_disk(&mut self, id: &str) {
+        self.push(C::DiskFromImage(proto::DiskFromImage {
+            id: String::from(id),
+            made: None,
+            image: String::from("registry.example/arm64:1"),
+            credentials: None,
+            described: None,
+            live: format!("{id}-live"),
+            credential: String::new(),
+            architecture: Some(model::Architecture::Arm64 as i32),
+        }));
+        self.report(Reported::Ready(proto::ReadyDisk {
+            disk: String::from(id),
+            size: 1 << 30,
+            says: Some(model::ImageSays {
+                image: String::from("registry.example/arm64:1"),
+                command: vec![String::from("/bin/sh")],
+                ..Default::default()
+            }),
+        }));
     }
 
     /// At the seventh rules: one address held by a net of a network of the
@@ -2707,6 +2950,7 @@ fn stuck_images(beside: &mut Beside, names: &[&str]) {
             ..Default::default()
         });
         beside.making.push(proto::Making {
+            architecture: None,
             disk,
             from: Some(proto::making::From::Image(format!(
                 "registry.example/image{name}:1"
@@ -2801,6 +3045,10 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
     reason = "read by same_state alone of the generator's users"
 )]
 pub const NOT_MADE: &[(&str, &str)] = &[
+    (
+        "HasSaid",
+        "of the eighth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change, as by every build before; eighth_rules.rs and apply's architecture tests apply it at 8",
+    ),
     (
         "EndpointSaid",
         "of the seventh rules, and the fixtures are logs at rules 5: below them it is refused as an empty change; seventh_rules.rs mixes it into logs at 6 and apply's fabric_tests apply it at 7",
@@ -3169,6 +3417,7 @@ impl Log {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                    interrupt_controller: None,
                     disk: String::from(disk),
                     size: Some(growable_size()),
                     inside: Some(model::Inside {
@@ -3301,12 +3550,14 @@ impl Log {
             at: String::from("10.0.9.1"),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: x86_64_has(self.rules),
         }));
         self.push(C::Join(proto::JoinNode {
             name: node("w9"),
             at: String::from("10.0.9.9"),
             kind: proto::NodeKind::Worker as i32,
             applies: Some(proto::Applies { from: 9, to: 9 }),
+            has: x86_64_has(self.rules),
         }));
         self.push(C::Join(proto::JoinNode {
             name: node("i9"),
@@ -3316,6 +3567,7 @@ impl Log {
                 from: 1,
                 to: self.newest(),
             }),
+            has: x86_64_has(self.rules),
         }));
         if virtax_cluster::rules::fifth_number(self.rules) {
             self.push(C::Join(proto::JoinNode {
@@ -3323,6 +3575,7 @@ impl Log {
                 at: String::from("10.0.9.7"),
                 kind: proto::NodeKind::Worker as i32,
                 applies: Some(proto::Applies { from: 1, to: 4 }),
+                has: x86_64_has(self.rules),
             }));
         }
         if virtax_cluster::rules::sixth_number(self.rules) {
@@ -3387,6 +3640,7 @@ impl Log {
                 from: 1,
                 to: self.newest(),
             }),
+            has: x86_64_has(self.rules),
         }));
         self.push(C::Capacity(proto::Capacity {
             node: node("w8"),
@@ -3492,6 +3746,7 @@ impl Log {
         self.disks += 1;
         let disk = format!("d{from_image}");
         self.push(C::DiskFromImage(proto::DiskFromImage {
+            architecture: None,
             id: disk.clone(),
             made: self.time(),
             image: format!("registry.example/covered{round}:1"),
@@ -3562,6 +3817,7 @@ impl Log {
             base: format!("{disk}-base{round}"),
         }));
         self.push(C::DiskFromImage(proto::DiskFromImage {
+            architecture: None,
             id: disk.clone(),
             made: self.time(),
             image: String::from("registry.example/image0:1"),
@@ -3624,6 +3880,7 @@ impl Log {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                    interrupt_controller: None,
                     disk: disk.clone(),
                     size: Some(growable_size()),
                     inside: Some(model::Inside {
@@ -4251,6 +4508,7 @@ impl Log {
             let at = self.disks;
             self.disks += 1;
             self.push(C::DiskFromImage(proto::DiskFromImage {
+                architecture: None,
                 id: format!("d{at}"),
                 made: self.time(),
                 image: format!("registry0.example/private{round}:1"),
@@ -4266,6 +4524,7 @@ impl Log {
         let at = self.disks;
         self.disks += 1;
         self.push(C::DiskFromImage(proto::DiskFromImage {
+            architecture: None,
             id: format!("d{at}"),
             made: self.time(),
             image: format!("registry0.example/private{round}:1"),
@@ -4469,6 +4728,7 @@ impl Log {
     fn covered_images(&mut self, round: u64) {
         let made_from = |log: &mut Log, disk: &str, image: &str| {
             log.push(C::DiskFromImage(proto::DiskFromImage {
+                architecture: None,
                 id: String::from(disk),
                 made: log.time(),
                 image: String::from(image),
@@ -4768,4 +5028,14 @@ impl Log {
             reports: vec![proto::Reported::default()],
         }));
     }
+}
+
+/// What a worker of x86-64 says its host has as it joins at `rules`: from
+/// the eighth rules, which keep it; nothing below them, so that their logs
+/// are the very bytes they were.
+fn x86_64_has(rules: u32) -> Option<model::Has> {
+    (rules >= 8).then(|| model::Has {
+        architecture: model::Architecture::X8664 as i32,
+        interrupt_controllers: Vec::new(),
+    })
 }

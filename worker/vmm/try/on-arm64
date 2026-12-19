@@ -1,0 +1,135 @@
+#!/bin/bash
+# The vmm's machine tests on an arm64 host, run on that host itself: boot (block, net), carry (a saved state carried
+# on in a second vmm), assets (on pmem), resize (processors and memory) and, given the kernel's tree, comeback (the
+# guest module). It builds the vmm and the tests natively, and keeps what it makes under the work directory.
+#   worker/vmm/try/on-arm64 IMAGE [KERNEL-TREE]
+# IMAGE is an arm64 kernel Image with virtio, pmem, DAX and EROFS built in (guest/linux/build's); KERNEL-TREE is
+# the tree it was built in, to build the guest module against. With VIRTAX_TRY_INIT_ASSETS naming an arm64 build of
+# init's assets (guest/init/try/assets's), inside runs too: a machine started by virtax's init, reached over vsock; and,
+# when those assets carry the guest module, resized_inside: that machine resized and carried on. Needs sudo, /dev/kvm, mkfs.ext4 and
+# qemu-storage-daemon (qemu-utils).
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/aarch64/alpine-minirootfs-3.24.4-aarch64.tar.gz
+root_sha256=4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
+busybox_url=http://ports.ubuntu.com/ubuntu-ports/pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3.1_arm64.deb
+busybox_sha256=d96535e0402c011e0ee43449799df2f4504d44b842e4f2b3a6cbc845508eaafc
+
+image=$(realpath "${1:?usage: on-arm64 IMAGE [KERNEL-TREE]}")
+tree=${2:+$(realpath "$2")}
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+work=${VIRTAX_TRY_WORK:-/var/tmp/virtax-arm/vmm}
+bridge=virtax-br0
+tap=virtax-tap0
+network=192.168.77
+
+say() {
+    printf 'on-arm64: %s\n' "$*"
+}
+
+[ "$(uname -m)" = aarch64 ] || { say "this host is $(uname -m), not aarch64" >&2; exit 1; }
+mkdir -p "$work"
+fetch() {
+    if ! echo "$2  $3" | sha256sum --check --status 2>/dev/null; then
+        curl -fsSL --retry 3 -o "$3" "$1"
+        echo "$2  $3" | sha256sum --check --quiet
+    fi
+}
+fetch "$root_url" "$root_sha256" "$work/alpine.tar.gz"
+fetch "$busybox_url" "$busybox_sha256" "$work/busybox-static.deb"
+rm -rf "$work/busybox" && dpkg-deb -x "$work/busybox-static.deb" "$work/busybox"
+
+made=$(mktemp -d)
+trap 'rm -rf "$made"; sudo ip link del $tap 2>/dev/null || true; sudo ip link del $bridge 2>/dev/null || true' EXIT
+sed -n '/^cat >"\$tree\/init" <<.INIT.$/,/^INIT$/p' "$here/guest" | sed '1d;$d' >"$made/init"
+mkdir "$made/root" && tar -xzf "$work/alpine.tar.gz" -C "$made/root" && install -m 755 "$made/init" "$made/root/init"
+mkfs.ext4 -q -F -L virtax-root -d "$made/root" "$work/root.ext4" 256M
+
+cd "$repository"
+cargo build --release --package virtax-vmm
+target=$(cargo metadata --format-version 1 --no-deps | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)
+executable() {
+    cargo test --release --package virtax-vmm --test "$1" --no-run --message-format=json |
+        grep -o "\"executable\":\"[^\"]*/$1-[^\"]*\"" | cut -d'"' -f4
+}
+run() {
+    local test=$1
+    shift
+    say "$test"
+    sudo env TMPDIR="$work" VIRTAX_LOG="${VIRTAX_LOG:-info}" VIRTAX_TRY_VMM="$target/release/virtax-vmm" \
+        VIRTAX_TRY_KERNEL="$image" VIRTAX_TRY_ROOT="$work/root.ext4" "$@" \
+        "$(executable "$test")" --ignored --nocapture --test-threads 1
+}
+
+if ip -4 addr | grep -q " $network\."; then
+    say "$network.0/24 is in use on this host" >&2
+    exit 1
+fi
+sudo ip link add $bridge type bridge
+sudo ip addr add $network.1/24 dev $bridge
+sudo ip link set $bridge up
+sudo ip tuntap add dev $tap mode tap multi_queue vnet_hdr
+sudo ip link set $tap master $bridge
+sudo ip link set $tap up
+run boot VIRTAX_TRY_CPUS=4 VIRTAX_TRY_TAP=$tap VIRTAX_TRY_ADDRESS=$network.2 VIRTAX_TRY_HOST=$network.1
+run carry
+run assets VIRTAX_TRY_BUSYBOX="$work/busybox/usr/bin/busybox"
+run resize
+
+if [ -n "${VIRTAX_TRY_INIT_ASSETS:-}" ]; then
+    inside=$work/inside
+    rm -rf "$inside" && mkdir -p "$inside"
+    rm -rf "$made/root" && mkdir "$made/root" && tar -xzf "$work/alpine.tar.gz" -C "$made/root"
+    mkfs.ext4 -q -F -L virtax-boot -d "$made/root" "$inside/boot.ext4" 512M
+    mkfs.ext4 -q -F -L virtax-data "$inside/data.ext4" 64M
+    cp -a "$VIRTAX_TRY_INIT_ASSETS" "$inside/assets"
+    library=$(find "$inside/assets/init" -maxdepth 1 -type f -regextype posix-extended -regex '.*/[0-9a-f]{64}' -printf '%f\n' | head -1)
+    test -n "$library" || { say "no library of init in $VIRTAX_TRY_INIT_ASSETS/init" >&2; exit 1; }
+    mkdir -p "$inside/assets/services/mute"
+    echo '{"command":["/bin/missing"]}' >"$inside/assets/services/mute.json"
+    echo "a second build of init's library" >"$made/stamp"
+    objcopy --add-section .virtax.build="$made/stamp" "$inside/assets/init/$library" "$made/second.so"
+    next=$(sha256sum "$made/second.so" | cut -d' ' -f1)
+    cp "$made/second.so" "$inside/assets/init/$next"
+    echo "a third build of init's library, gained" >"$made/stamp"
+    objcopy --add-section .virtax.build="$made/stamp" "$inside/assets/init/$library" "$inside/gained.so"
+    gained=$(sha256sum "$inside/gained.so" | cut -d' ' -f1)
+    run inside VIRTAX_TRY_BOOT="$inside/boot.ext4" VIRTAX_TRY_DATA="$inside/data.ext4" \
+        VIRTAX_TRY_ASSETS="$inside/assets" VIRTAX_TRY_ASSETS_CACHE="$inside/assets-cache" \
+        VIRTAX_TRY_LIBRARY="$library" VIRTAX_TRY_NEXT_LIBRARY="$next" VIRTAX_TRY_GAINED="$inside/gained.so" \
+        VIRTAX_TRY_GAINED_LIBRARY="$gained" VIRTAX_TRY_WORK="$inside"
+    # Resized through init, when init's assets carry the guest module (guest/init/try/assets given the tree).
+    if [ -f "$inside/assets/kernel/virtax_guest.ko" ]; then
+        run resized_inside VIRTAX_TRY_ASSETS="$inside/assets" VIRTAX_TRY_LIBRARY="$library"
+    else
+        say "resized_inside: not run, $VIRTAX_TRY_INIT_ASSETS has no guest module (kernel/virtax_guest.ko)"
+    fi
+fi
+
+if [ -n "$tree" ]; then
+    VIRTAX_KERNEL_HEADERS=$tree cargo build --package virtax-guest-module
+    # The newest module built for this very kernel (its vermagic), never one of another tree's.
+    release=$(cat "$tree/include/config/kernel.release")
+    module=""
+    for built in $(find "$target/debug/build" -path '*virtax-guest-module*' -name virtax_guest.ko -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2); do
+        if [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ]; then
+            module=$built
+            break
+        fi
+    done
+    test -n "$module" || { say "no guest module was built for $tree ($release)" >&2; exit 1; }
+    awk '/^cat >"\$root\/init" <</{f=1;next} /^INIT$/{f=0} f' "$here/comeback-on-worker" >"$made/comeback-init"
+    rm -rf "$made/root" && mkdir "$made/root" && tar -xzf "$work/alpine.tar.gz" -C "$made/root"
+    cp "$module" "$made/root/virtax_guest.ko" && install -m 755 "$made/comeback-init" "$made/root/init"
+    mkfs.ext4 -q -F -L virtax-root -d "$made/root" "$work/root.ext4" 256M
+    comeback=$(executable comeback)
+    for test in $("$comeback" --ignored --list --format terse | sed -n 's/: test$//p'); do
+        say "comeback: $test"
+        sudo env TMPDIR="$work" VIRTAX_LOG="${VIRTAX_LOG:-info}" VIRTAX_TRY_KERNEL="$image" \
+            VIRTAX_TRY_ROOT="$work/root.ext4" VIRTAX_TRY_ASLEEP="${VIRTAX_TRY_ASLEEP:-10}" \
+            "$comeback" --ignored --nocapture --exact "$test"
+    done
+fi
+say "every test ran"

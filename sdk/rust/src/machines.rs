@@ -70,6 +70,7 @@ impl Machines {
             boot: boot.into(),
             size,
             inside: Inside::default(),
+            interrupt_controller: None,
         }
     }
 
@@ -80,6 +81,7 @@ impl Machines {
             common: Common::new(self.client.clone()),
             boot: boot.into(),
             size,
+            architecture: None,
         }
     }
 
@@ -866,10 +868,24 @@ pub struct CreateOci {
     boot: DiskId,
     size: Size,
     inside: Inside,
+    interrupt_controller: Option<crate::InterruptController>,
 }
 
 impl CreateOci {
     creating!();
+
+    /// For an arm64 machine, the interrupt controller it has for life: gic-v3, or gic-v2 for a machine of at most 8
+    /// processors, which runs only on workers that give one; unless said, what the cluster chooses.
+    ///
+    /// # Errors
+    ///
+    /// When awaited, [`Invalid::NoInterruptControllerThere`](crate::Invalid::NoInterruptControllerThere) for a boot
+    /// disk of another architecture than arm64, and [`Invalid::GicV2Processors`](crate::Invalid::GicV2Processors)
+    /// for a gic-v2 with more than 8 processors.
+    pub fn interrupt_controller(mut self, controller: crate::InterruptController) -> Self {
+        self.interrupt_controller = Some(controller);
+        self
+    }
 
     /// Never grown past this while it runs.
     pub fn most(mut self, most: Most) -> Self {
@@ -946,6 +962,9 @@ impl CreateOci {
             .common
             .request(virtax_machine::proto::start::From::Oci(Box::new(
                 virtax_machine::proto::FromOci {
+                    interrupt_controller: self
+                        .interrupt_controller
+                        .map(|controller| controller.wire() as i32),
                     disk: self.boot.into(),
                     size: Some(size),
                     inside: Some(self.inside.wire()),
@@ -962,6 +981,7 @@ pub struct CreateEfi {
     common: Common,
     boot: DiskId,
     size: Size,
+    architecture: Option<crate::Architecture>,
 }
 
 impl CreateEfi {
@@ -973,10 +993,27 @@ impl CreateEfi {
         self
     }
 
+    /// The architecture of the system on its boot disk, which a disk that brings its own system does not say; unless
+    /// said, what the cluster chooses.
+    ///
+    /// # Errors
+    ///
+    /// When awaited, [`Conflict::OtherArchitecture`](crate::Conflict::OtherArchitecture) for a boot disk of another
+    /// architecture, [`Unavailable::NoFirmwareThere`](crate::Unavailable::NoFirmwareThere) for arm64 while virtax
+    /// carries no firmware for it, and [`Unavailable::RulesNotAgreed`](crate::Unavailable::RulesNotAgreed) for any but
+    /// x86-64 while the cluster's rules do not know architectures.
+    pub fn architecture(mut self, architecture: crate::Architecture) -> Self {
+        self.architecture = Some(architecture);
+        self
+    }
+
     fn into_request(self) -> Result<(Client, api::CreateRequest), Error> {
         let size = self.size.wire("start.efi.size")?;
         Ok(self.common.request(virtax_machine::proto::start::From::Efi(
             virtax_machine::proto::FromEfi {
+                architecture: self
+                    .architecture
+                    .map(|architecture| architecture.wire() as i32),
                 disk: self.boot.into(),
                 size: Some(size),
             },

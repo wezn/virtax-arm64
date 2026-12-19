@@ -1,0 +1,57 @@
+#!/bin/bash
+# One log applied by an x86-64 build here and by an arm64 build on HOST, compared: the log of each seed at the
+# seventh rules raised to the eighth (cluster/examples/eighth_log.rs), with workers of both architectures, a disk
+# and machines of arm64 and the refusals a machine of another architecture meets. Each build writes, per change, what
+# the change came to, the chain of digests over those and the parts of the state that hold no map, and the state at
+# the end (cluster/examples/apply_log.rs). The outcomes and the chains must be the same byte for byte, and the two
+# last states the same decoded (cluster/examples/same.rs).
+#
+# HOST is reached with ssh and must build this tree natively: the tree is copied there without .git, built there,
+# and nothing else is put on it. REMOTE_DIR (virtax-replay unless given) is where, under HOST's home directory;
+# REMOTE_ENV, words put before every command there, such as where its toolchain is.
+#
+# usage: arm64-replay HOST [SEED...]      prints one line per seed, then PASS or FAIL
+set -uo pipefail
+host=${1:?"usage: arm64-replay HOST [SEED...]"}
+shift
+seeds=("$@")
+[ ${#seeds[@]} -eq 0 ] && seeds=(1 2 3 4 5 6 7 8)
+remote=${REMOTE_DIR:-virtax-replay}
+env=${REMOTE_ENV:-}
+steps=400
+tree=$(cd "$(dirname "$0")/../.." && pwd)
+here=$(mktemp -d)
+trap 'rm -rf "$here"' EXIT
+examples="--example eighth_log --example apply_log --example same"
+
+(cd "$tree" && cargo build --release -q -p virtax-cluster $examples) || { echo "FAIL: the x86-64 build"; exit 1; }
+bin=$(cd "$tree" && cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release/examples
+[ "$(uname -m)" = x86_64 ] || { echo "FAIL: run this on an x86-64 host"; exit 1; }
+[ "$(ssh "$host" uname -m)" = aarch64 ] || { echo "FAIL: $host is not arm64"; exit 1; }
+
+ssh "$host" "mkdir -p $remote/tree" && rsync -az --delete --exclude target --exclude .git "$tree"/ "$host:$remote/tree/" || { echo "FAIL: copying the tree"; exit 1; }
+ssh "$host" "cd $remote/tree && $env CARGO_TARGET_DIR=\$HOME/$remote/target cargo build --release -q -p virtax-cluster $examples" ||
+  { echo "FAIL: the arm64 build on $host"; exit 1; }
+
+failed=0
+for seed in "${seeds[@]}"; do
+  "$bin/eighth_log" "$seed" "$steps" "$here/log-$seed" >/dev/null
+  "$bin/apply_log" "$here/log-$seed" 7 "$here/x86-state-$seed" "$here/x86-outcomes-$seed" "$here/x86-chain-$seed"
+  scp -q "$here/log-$seed" "$host:$remote/log-$seed"
+  ssh "$host" "\$HOME/$remote/target/release/examples/apply_log \$HOME/$remote/log-$seed 7 \$HOME/$remote/state-$seed \$HOME/$remote/outcomes-$seed \$HOME/$remote/chain-$seed"
+  for part in state outcomes chain; do
+    scp -q "$host:$remote/$part-$seed" "$here/arm-$part-$seed"
+  done
+  if cmp -s "$here/x86-outcomes-$seed" "$here/arm-outcomes-$seed" &&
+    cmp -s "$here/x86-chain-$seed" "$here/arm-chain-$seed" &&
+    "$bin/same" "$here/x86-state-$seed" "$here/arm-state-$seed" >/dev/null; then
+    echo "seed $seed: $(wc -l <"$here/x86-outcomes-$seed") changes, the same on both"
+  else
+    echo "seed $seed: DIFFERS"
+    diff "$here/x86-outcomes-$seed" "$here/arm-outcomes-$seed" | head -5
+    "$bin/same" "$here/x86-state-$seed" "$here/arm-state-$seed" | head -5
+    failed=1
+  fi
+done
+[ $failed -eq 0 ] && echo PASS || echo FAIL
+exit $failed

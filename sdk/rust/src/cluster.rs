@@ -154,6 +154,27 @@ pub struct Totals {
     pub pool: Bytes,
     /// How much of the pool layers hold.
     pub pool_used: Bytes,
+    /// The same for the workers of each architecture the cluster has, x86-64 first: what a machine of that
+    /// architecture can be placed on.
+    pub by_architecture: Vec<ArchitectureTotals>,
+}
+
+/// What the workers of one architecture have and use: [`Totals::by_architecture`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ArchitectureTotals {
+    /// The architecture.
+    pub architecture: crate::Architecture,
+    /// Its workers that are members.
+    pub workers: u32,
+    /// The machines of that architecture, in any phase.
+    pub machines: u32,
+    /// The processors of its workers.
+    pub cpus: u64,
+    /// The memory of its workers.
+    pub memory: Bytes,
+    /// The memory in use on its workers, as they last said.
+    pub memory_used: Bytes,
 }
 
 impl Client {
@@ -216,6 +237,20 @@ impl Client {
             memory_used: Bytes::new(totals.memory_used),
             pool: Bytes::new(totals.pool),
             pool_used: Bytes::new(totals.pool_used),
+            by_architecture: totals
+                .by_architecture
+                .iter()
+                .filter_map(|one| {
+                    Some(ArchitectureTotals {
+                        architecture: crate::Architecture::of_wire(one.architecture)?,
+                        workers: one.workers,
+                        machines: one.machines,
+                        cpus: one.cpus,
+                        memory: Bytes::new(one.memory),
+                        memory_used: Bytes::new(one.memory_used),
+                    })
+                })
+                .collect(),
         })
     }
 

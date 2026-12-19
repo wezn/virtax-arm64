@@ -15,8 +15,13 @@ mod endpoint_host_tests;
 #[cfg(test)]
 mod endpoint_tests;
 mod failure;
+mod firewall;
+#[cfg(test)]
+mod firewall_tests;
 #[cfg(test)]
 mod follows_tests;
+#[cfg(test)]
+mod forward_tests;
 #[cfg(test)]
 mod join_tests;
 #[cfg(test)]
@@ -32,6 +37,8 @@ mod nowhere_tests;
 mod one_host;
 #[cfg(test)]
 mod one_host_tests;
+#[cfg(test)]
+mod pi_shape_tests;
 #[cfg(test)]
 mod reconcile_tests;
 #[cfg(test)]

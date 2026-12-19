@@ -34,12 +34,28 @@ pub struct Hotplug {
     root: Arc<Mutex<Root>>,
     vm: Arc<VmFd>,
     line: u32,
+    /// The line a change of the slots is raised on: `line`, unless the
+    /// architecture tells its slots elsewhere (arm64: the guest module's).
+    slots_line: u32,
+    /// Whether a device the machine does not give up in time is taken away
+    /// all the same (x86-64), or kept and the unplug refused (arm64).
+    takes_away: bool,
+    /// Told of every device the machine lets go of: its kind and name. It
+    /// may be one whose unplug this vmm answered Kept, or one asked for in the
+    /// vmm the machine was carried on from: either way the machine no longer
+    /// has it.
+    late: std::sync::OnceLock<LetGoLate>,
 }
+
+/// What is told of a device the machine let go of late.
+pub type LetGoLate = Arc<dyn Fn(crate::proto::saved::Kind, String) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ejected {
     ByTheMachine,
     TakenAway,
+    /// Not given up in time, and kept: never pulled from under its guest.
+    Kept,
 }
 
 impl Hotplug {
@@ -50,13 +66,35 @@ impl Hotplug {
             root,
             vm,
             line,
+            slots_line: line,
+            takes_away: true,
+            late: std::sync::OnceLock::new(),
         }
     }
 
+    /// Has `late` told of each device the machine lets go of.
+    pub fn on_let_go_late(&self, late: LetGoLate) {
+        let _ = self.late.set(late);
+    }
+
+    /// Tells a change of the slots on `line`, and takes a device the machine
+    /// does not give up in time away only when `takes_away`.
+    #[must_use]
+    pub fn slots_on(mut self, line: u32, takes_away: bool) -> Self {
+        self.slots_line = line;
+        self.takes_away = takes_away;
+        self
+    }
+
+    /// Notes `event` and raises its line, a new edge for each change.
     pub fn raise(&self, event: Event) -> std::io::Result<()> {
         lock(&self.pending).events |= event as u32;
-        self.vm.set_irq_line(self.line, true)?;
-        self.vm.set_irq_line(self.line, false)?;
+        let line = match event {
+            Event::Slots => self.slots_line,
+            Event::Generation | Event::Processors | Event::Power => self.line,
+        };
+        self.vm.set_irq_line(line, true)?;
+        self.vm.set_irq_line(line, false)?;
         Ok(())
     }
 
@@ -79,6 +117,9 @@ impl Hotplug {
             if left.is_zero() {
                 pending.down &= !bit(slot);
                 drop(pending);
+                if !self.takes_away {
+                    return Ok(Ejected::Kept);
+                }
                 lock(&self.root).take_away(slot);
                 return Ok(Ejected::TakenAway);
             }
@@ -98,16 +139,68 @@ impl Hotplug {
 
     fn ejected(&self, slots: u32) {
         let removed: Vec<usize> = (0..32).filter(|slot| slots & bit(*slot) != 0).collect();
+        let mut late = Vec::new();
         {
             let mut root = lock(&self.root);
             for slot in &removed {
-                if root.ejected(*slot).is_some() {
+                if let Some(function) = root.ejected(*slot) {
                     tracing::info!(slot, "the machine ejected a device");
+                    let label = function.label();
+                    late.push((label.kind, label.name.clone()));
                 }
             }
         }
         lock(&self.pending).ejected |= slots;
         self.ejecting.notify_all();
+        if late.is_empty() {
+            return;
+        }
+        if let Some(told) = self.late.get().cloned() {
+            // Off the processor's thread, which wrote EJECTED: what is told
+            // may wait on the vmm's orders.
+            std::thread::spawn(move || {
+                for (kind, name) in late {
+                    tracing::info!(device = %name, "the machine let go of a device: it no longer has it");
+                    told(kind, name);
+                }
+            });
+        }
+    }
+}
+
+/// How long an unplug waits for the machine to let the device go: `usual`,
+/// unless a test of the vmm's own said otherwise.
+pub fn patience(usual: Duration) -> Duration {
+    #[cfg(feature = "testing")]
+    if let Some(patience) = testing::patience() {
+        return patience;
+    }
+    usual
+}
+
+/// For the vmm's own tests: how long an unplug waits for the machine.
+#[cfg(feature = "testing")]
+pub mod testing {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static PATIENCE_US: AtomicU64 = AtomicU64::new(0);
+
+    /// An unplug waits `patience` from now on (none: the usual wait).
+    pub fn eject_patience(patience: Option<Duration>) {
+        let us = patience.map_or(0, |patience| {
+            u64::try_from(patience.as_micros())
+                .unwrap_or(u64::MAX)
+                .max(1)
+        });
+        PATIENCE_US.store(us, Ordering::SeqCst);
+    }
+
+    pub(super) fn patience() -> Option<Duration> {
+        match PATIENCE_US.load(Ordering::SeqCst) {
+            0 => None,
+            us => Some(Duration::from_micros(us)),
+        }
     }
 }
 
@@ -118,6 +211,9 @@ impl Device for Registers {
         let value = match offset {
             UP => self.0.take(|pending| &mut pending.up),
             DOWN => self.0.take(|pending| &mut pending.down),
+            // A read of EVENTS clears every event's bit, Power and Processors
+            // too: on arm64 the guest module alone reads it, and nothing
+            // else waits on those bits there.
             EVENTS => self.0.take(|pending| &mut pending.events),
             _ => 0,
         };
@@ -191,11 +287,11 @@ mod tests {
     #[ignore = "needs /dev/kvm"]
     fn a_disk_plugged_again_by_the_same_name_is_neither_put_where_the_old_one_was_let_go_late_nor_ejected_with_it()
      {
-        let vm = crate::vm::vm_with_irqchip();
+        let vm = crate::vm::arch::machine_for_tests();
         let root = Arc::new(Mutex::new(Root::new()));
         let hotplug = Arc::new(Hotplug::new(
             root.clone(),
-            vm,
+            Arc::new(vm),
             crate::vm::arch::EVENT_INTERRUPT,
         ));
         let mut registers = Registers(hotplug.clone());
@@ -244,5 +340,71 @@ mod tests {
         assert_eq!(bit(5), 32);
         assert_eq!(bit(31), 1 << 31);
         assert_eq!(bit(32), 0);
+    }
+
+    /// A hotplug that keeps a device the machine does not give up in time
+    /// (arm64's): the unplug says Kept, the device stays in its slot, and the
+    /// slot is no longer asked to go.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_device_not_given_up_in_time_is_kept_where_the_hotplug_never_takes_away() {
+        let vm = crate::vm::arch::machine_for_tests();
+        let root = Arc::new(Mutex::new(Root::new()));
+        let hotplug = Arc::new(
+            Hotplug::new(root.clone(), Arc::new(vm), crate::vm::arch::EVENT_INTERRUPT)
+                .slots_on(crate::vm::arch::EVENT_INTERRUPT, false),
+        );
+        let slot = lock(&root).free().expect("a free slot");
+        assert!(lock(&root).place(slot, disk("data")));
+        hotplug.plugged(slot).expect("raised");
+        assert_eq!(
+            hotplug
+                .eject(slot, Duration::from_millis(100))
+                .expect("asked"),
+            Ejected::Kept
+        );
+        assert_eq!(
+            lock(&root).slot_of(saved::Kind::Block, "data"),
+            Some(slot),
+            "the device stays where the machine's driver has it"
+        );
+        let mut read = [0u8; 4];
+        Registers(hotplug.clone()).read(DOWN, &mut read);
+        assert_eq!(
+            u32::from_le_bytes(read) & bit(slot),
+            0,
+            "the slot is no longer asked to go"
+        );
+    }
+
+    /// A machine carried on lets go of a device whose unplug was asked in the
+    /// vmm before: in this vmm an eject never asked. What is told hears of it
+    /// all the same, so that the vmm's record lets the device go.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn an_eject_this_vmm_never_asked_for_is_told() {
+        let vm = crate::vm::arch::machine_for_tests();
+        let root = Arc::new(Mutex::new(Root::new()));
+        let hotplug = Arc::new(Hotplug::new(
+            root.clone(),
+            Arc::new(vm),
+            crate::vm::arch::EVENT_INTERRUPT,
+        ));
+        let (telling, told) = std::sync::mpsc::channel();
+        hotplug.on_let_go_late(Arc::new(move |kind, name| {
+            let _ = telling.send((kind, name));
+        }));
+        let slot = lock(&root).free().expect("a free slot");
+        assert!(lock(&root).place(slot, disk("data")));
+        Registers(hotplug.clone()).write(EJECTED, &bit(slot).to_le_bytes());
+        assert_eq!(
+            told.recv_timeout(Duration::from_secs(5)).expect("told"),
+            (saved::Kind::Block, "data".to_owned())
+        );
+        assert_eq!(
+            lock(&root).slot_of(saved::Kind::Block, "data"),
+            None,
+            "off the bus"
+        );
     }
 }

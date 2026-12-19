@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package virtax.cluster;
 
+import "virtax/machine/model.proto";
 import "virtax/cluster/changes.proto";
 import "virtax/cluster/cluster.proto";
 import "virtax/cluster/ingress.proto";
@@ -129,6 +130,9 @@ message Usage {
   // For each connected network, what this worker's host has learned and
   // announced for it, as its speaker says now.
   repeated NetworkSeen networks = 19;
+  // What the worker's host has, as its program knows it: its architecture
+  // first. A leader of rules 8 keeps it.
+  optional virtax.machine.Has has = 20;
 }
 
 message NetworkSeen {
@@ -155,6 +159,8 @@ message HereRequest {
   Applies applies = 5;
   // How large the ingress node's host is; a leader of rules 6 keeps it.
   optional Sized size = 6;
+  // What the ingress node's host has; a leader of rules 8 keeps it.
+  optional virtax.machine.Has has = 7;
 }
 
 message HereAnswer {}

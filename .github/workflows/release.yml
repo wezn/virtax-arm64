@@ -243,6 +243,15 @@ jobs:
           path: dist/${{ needs.version.outputs.version }}
           retention-days: 1
 
+      # Not published: what x86-64's files are, which the sums job adds to
+      # manifest.json beside arm64's (release/assemble).
+      - name: Upload x86-64's part of the manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-part-x86_64
+          path: dist/parts-${{ needs.version.outputs.version }}
+          retention-days: 1
+
       # Not published: what the check of every file in the sums job reads
       # where it cannot build the SDK or need not reach the snapshot (the
       # binary packages are checked against their pinned sha256 there).
@@ -251,6 +260,131 @@ jobs:
         with:
           name: release-check
           path: dist/check-${{ needs.version.outputs.version }}
+          retention-days: 1
+
+  build-linux-arm64:
+    needs: version
+    # arm64's own files, built natively on an arm64 runner rather than
+    # cross-built: release/build runs what it builds (the control program
+    # says the rules it applies, and the programs are proven to take no
+    # development license), the guest's init is shipped with the C library
+    # of the builder's own system, and the guest's files are compared byte
+    # for byte with the release before. A cross-build would run none of it.
+    # The same size as x86-64's, for the same reason.
+    # A failure here holds the release whole, x86-64's files included: sums
+    # and publish need this job, and no release goes out without arm64. Mend
+    # it and run the workflow again for the same commit; nothing is published
+    # in between.
+    runs-on: blacksmith-32vcpu-ubuntu-2404-arm
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    # The read token of boxd-sh's Go modules may be a repository secret or a
+    # secret of the environment release-build: a job in an environment reads
+    # that environment's secrets first and the repository's otherwise.
+    environment: release-build
+    steps:
+      # release/build fetches the commit of the release before from origin,
+      # which needs no token now that the repository is public.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Say what the runner holds before the build
+        env:
+          ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
+          PREVIEW: ${{ inputs.preview }}
+        run: |
+          set -euo pipefail
+          if [ "$ON_MAIN" = true ] || [ "$PREVIEW" = true ]; then
+            release/fresh-runner --refuse-leftovers
+          else
+            release/fresh-runner
+          fi
+
+      # Everything but the Go modules: their read token is not here while
+      # rustup's, bun's and apt's scripts run.
+      # What a release's build needs alone: none of the check's emulators
+      # and test tools, nothing of another architecture.
+      - name: Install build toolchain
+        run: ./setup --release --without-go-modules
+
+      - name: Keep the read token for boxd-sh's Go modules
+        env:
+          MODULES_TOKEN: ${{ secrets.BOXD_SH_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MODULES_TOKEN" ]; then
+            echo "::error::the secret BOXD_SH_READ_TOKEN is not set: the build fetches boxd-sh's private Go modules with it" >&2
+            exit 1
+          fi
+          umask 077
+          mkdir -p "$RUNNER_TEMP/read"
+          printf '%s' "$MODULES_TOKEN" >"$RUNNER_TEMP/read/modules"
+          echo "VIRTAX_MODULES_TOKEN_FILE=$RUNNER_TEMP/read/modules" >> "$GITHUB_ENV"
+
+      - name: Fetch the Go modules
+        run: |
+          ./setup --go-modules
+          [ ! -e "$VIRTAX_MODULES_TOKEN_FILE" ] || { rm -f "$VIRTAX_MODULES_TOKEN_FILE"; echo "::error::./setup --go-modules left the read token's file behind" >&2; exit 1; }
+
+      # Sticky disks keep the whole target directory between runs (the
+      # workspace's crates, and release/build's guest kernel and firmware), and
+      # the cargo registry. Any run on a branch can write them, so only a dry
+      # run off main mounts them: a run on main, and a run asked to be fresh,
+      # builds from nothing.
+      - name: Sticky disk — cargo target
+        if: github.ref != 'refs/heads/main' && !inputs.fresh && !inputs.preview
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        with:
+          key: virtax-release-only-cargo-target-arm64
+          path: /home/runner/cargo-target
+
+      - name: Sticky disk — cargo registry
+        if: github.ref != 'refs/heads/main' && !inputs.fresh && !inputs.preview
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        with:
+          key: virtax-release-only-cargo-registry-arm64
+          path: /home/runner/.cargo/registry
+
+      - name: Point cargo at the sticky disk
+        if: github.ref != 'refs/heads/main' && !inputs.fresh && !inputs.preview
+        run: |
+          set -euo pipefail
+          sudo chown -R "$USER" /home/runner/cargo-target /home/runner/.cargo/registry
+          echo "CARGO_TARGET_DIR=/home/runner/cargo-target" >> "$GITHUB_ENV"
+          du -sh /home/runner/cargo-target 2>/dev/null || echo "(empty on first run)"
+
+      # Whether the arm64 check's machine steps could run on this runner
+      # too: looked at, never assumed.
+      - name: Say whether the runner has KVM
+        run: |
+          if [ -c /dev/kvm ]; then
+            echo "this arm64 runner has /dev/kvm ($(stat -c '%A %U:%G' /dev/kvm))"
+          else
+            echo "this arm64 runner has no /dev/kvm"
+          fi
+
+      - name: Build arm64's server, guest, and CLI
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          VIRTAX_SOURCE_REF: ${{ github.ref_name }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          ./release/build "$VERSION"
+
+      - name: Upload arm64's release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-linux-aarch64
+          path: dist/${{ needs.version.outputs.version }}
+          retention-days: 1
+
+      - name: Upload arm64's part of the manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-part-aarch64
+          path: dist/parts-${{ needs.version.outputs.version }}
           retention-days: 1
 
   build-macos:
@@ -304,6 +438,7 @@ jobs:
     needs:
       - version
       - build-linux
+      - build-linux-arm64
       - build-macos
     runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
@@ -324,6 +459,31 @@ jobs:
         with:
           name: release-macos
           path: dist/release
+
+      - name: Download arm64's artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-linux-aarch64
+          path: dist/release
+
+      - name: Download each architecture's part of the manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-part-*
+          merge-multiple: true
+          path: parts
+
+      # Before anything is checked or attested: manifest.json says what each
+      # architecture carries, from one commit, cluster build and rules.
+      - name: Add each architecture to manifest.json
+        run: release/assemble dist/release parts/*.json
+
+      - name: Upload the manifest of every architecture
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-manifest
+          path: dist/release/manifest.json
+          retention-days: 1
 
       - name: Download what the release's check reads
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -372,6 +532,7 @@ jobs:
     needs:
       - version
       - build-linux
+      - build-linux-arm64
       - build-macos
       - sums
     if: github.ref == 'refs/heads/main' && needs.version.outputs.preview != 'true'
@@ -405,6 +566,19 @@ jobs:
           name: release-macos
           path: dist/${{ needs.version.outputs.version }}
 
+      - name: Download arm64's artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-linux-aarch64
+          path: dist/${{ needs.version.outputs.version }}
+
+      # Over x86-64's: the manifest that says every architecture, as attested.
+      - name: Download the manifest of every architecture
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-manifest
+          path: dist/${{ needs.version.outputs.version }}
+
       - name: Download the sums of the files that are attested
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -432,8 +606,7 @@ jobs:
       - name: Regenerate combined SHA256SUMS
         run: |
           set -euo pipefail
-          arch=$(release/linux-arch "dist/$VERSION")
-          chmod +x "dist/$VERSION/virtax-install-linux-$arch" "dist/$VERSION/virtax-install-darwin-arm64"
+          chmod +x "dist/$VERSION/virtax-install-linux-x86_64" "dist/$VERSION/virtax-install-linux-aarch64" "dist/$VERSION/virtax-install-darwin-arm64"
           (
             cd "dist/$VERSION"
             rm -f SHA256SUMS
@@ -558,6 +731,7 @@ jobs:
     needs:
       - version
       - build-linux
+      - build-linux-arm64
       - build-macos
       - sums
       - preview-ready
@@ -613,6 +787,19 @@ jobs:
           name: release-macos
           path: dist/${{ needs.version.outputs.version }}
 
+      - name: Download arm64's artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-linux-aarch64
+          path: dist/${{ needs.version.outputs.version }}
+
+      # Over x86-64's: the manifest that says every architecture, as attested.
+      - name: Download the manifest of every architecture
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-manifest
+          path: dist/${{ needs.version.outputs.version }}
+
       - name: Download the sums of the files that are attested
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -622,8 +809,7 @@ jobs:
       - name: Regenerate combined SHA256SUMS
         run: |
           set -euo pipefail
-          arch=$(release/linux-arch "dist/$VERSION")
-          chmod +x "dist/$VERSION/virtax-install-linux-$arch" "dist/$VERSION/virtax-install-darwin-arm64"
+          chmod +x "dist/$VERSION/virtax-install-linux-x86_64" "dist/$VERSION/virtax-install-linux-aarch64" "dist/$VERSION/virtax-install-darwin-arm64"
           (
             cd "dist/$VERSION"
             rm -f SHA256SUMS

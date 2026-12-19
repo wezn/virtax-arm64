@@ -1,0 +1,15 @@
+# How the module's Zig is written out as C for arm64 (arm64/'s host.c), as ../zig-as-c does for x86-64: one word a line
+# after the input. ARMv8.0 (generic) with neither floating point nor SIMD, so that the C one arm64 host builds runs on
+# any and uses no register a kernel keeps from modules; the register rules themselves (general registers only, x18 for
+# the shadow call stack) are the kernel's compiler's, which compiles this C with the kernel's own flags. One job (-j1):
+# with more, Zig numbers the C's types in the order its threads reach them, and one write in four under load came out
+# numbered otherwise. ../zig-as-c has none, only because it would change x86-64's identity (0.1.14's); see there.
+build-obj
+-ofmt=c
+-target
+aarch64-linux-none
+-mcpu=generic-neon-fp_armv8
+-fno-stack-check
+-O
+ReleaseSmall
+-j1

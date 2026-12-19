@@ -220,6 +220,7 @@ impl Host {
                     name: "root".into(),
                     volume: "m.root".into(),
                 }],
+                begin: None,
             },
         )
         .await;

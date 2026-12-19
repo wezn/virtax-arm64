@@ -20,6 +20,8 @@ message Control {
   // How many processors and how much memory its host has, once it has said.
   optional uint32 cpus = 6;
   optional uint64 memory_total = 7;
+  // From rules 8: what its host has, once it has said.
+  optional virtax.machine.Has has = 8;
 }
 
 message Ingress {
@@ -89,6 +91,9 @@ message Member {
   // From rules 7: the endpoint the worker's host has in a fabric, as the
   // worker last said; none on a worker whose host has none.
   optional EndpointSeen endpoint = 22;
+  // From rules 8: what the member's host has, as it last said; a worker
+  // that has not said is x86-64.
+  optional virtax.machine.Has has = 23;
 }
 
 message WorkerPool {
@@ -208,6 +213,7 @@ message Change {
     Identify identify = 118;
     SetLicense set_license = 119;
     EndpointSaid endpoint_said = 120;
+    HasSaid has_said = 121;
   }
 }
 
@@ -256,6 +262,9 @@ message Placed {
   // until that worker says it runs, or is paused, there: the worker it came
   // from still holds it still, whole. Under the second rules.
   optional Arriving arriving = 20;
+  // From rules 8: what the machine needs of a worker, fixed when it was
+  // made; x86-64 when absent, as for every machine made before rules 8.
+  optional virtax.machine.Needs needs = 21;
 }
 
 // The last move or hibernation of a machine that was called off, why and
@@ -450,6 +459,9 @@ message Making {
   }
   ImageCredentials credentials = 4;
   string digest = 6;
+  // From rules 8, for an image: which of its variants the worker makes the
+  // disk of. Absent: x86-64.
+  optional virtax.machine.Architecture architecture = 7;
 }
 
 message ReadyDisk {

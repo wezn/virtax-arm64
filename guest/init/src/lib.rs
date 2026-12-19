@@ -18,10 +18,10 @@ mod machine;
 #[allow(dead_code)]
 mod mount;
 mod nets;
-// ACPI adds a sysfs directory when a CPU arrives. Arm64 lists every
-// possible CPU from boot. Only the Virtax driver knows when PSCI can
-// start one, so probing all offline CPUs would start absent processors.
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_arch = "aarch64"))]
+mod processors;
+#[cfg(target_arch = "aarch64")]
+#[path = "processors_arm64.rs"]
 mod processors;
 mod services;
 mod signals;

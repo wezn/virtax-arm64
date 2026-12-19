@@ -66,6 +66,10 @@ export const byReason: Record<string, string> = {
   "the routed network or one of the route targets is reserved in the cluster's configuration, and no network may name it": "reserved-in-the-fabric",
   "the configuration names no provider to sign in with": "no-provider",
   "no worker has room for the machine": "no-room",
+  "the boot disk is of another architecture than the machine": "other-architecture",
+  "efi machines of arm64 are not there yet: the firmware for them is not part of virtax": "no-firmware-there",
+  "a machine with a gic-v2 has at most 8 processors": "gic-v2-processors",
+  "only an arm64 machine has an interrupt controller to choose": "no-interrupt-controller-there",
   "the file system is full": "no-space",
   "no such sign-in is under way; it may have taken too long": "no-such-attempt",
   "no machine on this worker has this address": "no-such-caller",
@@ -263,6 +267,10 @@ export const known = new Set([
   "over-most",
   "other-registry",
   "no-room",
+  "other-architecture",
+  "no-firmware-there",
+  "gic-v2-processors",
+  "no-interrupt-controller-there",
   "no-free-port",
   "no-address-free",
   "unproven",
@@ -302,6 +310,14 @@ function fieldsOf(raw: Record<string, unknown>): Record<string, unknown> {
       const ref = value as { store?: string; name?: string };
       if (ref.store) fields["store"] = ref.store;
       if (ref.name !== undefined) fields["name"] = ref.name;
+    } else if (name === "lacks" && Array.isArray(value)) {
+      // Each key a worker lacks, as the spec shapes it (machine/model.ts Lacking): the key, then what the worker has and what the machine needs of it.
+      const lacks = value.flatMap((one: Record<string, unknown>) =>
+        Object.entries(one).flatMap(([key, inner]) =>
+          inner && typeof inner === "object" ? [{ key: key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()), ...(inner as Record<string, unknown>) }] : [],
+        ),
+      );
+      if (lacks.length > 0) fields["lacks"] = lacks;
     } else if (name === "path" && value instanceof Uint8Array) {
       fields[name] = new TextDecoder().decode(value);
     } else if (value !== "" && value !== null && value !== undefined) {

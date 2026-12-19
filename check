@@ -24,11 +24,47 @@ if [ -z "${VIRTAX_CHECK_STEPS:-}" ]; then
     tests=$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' "$log" | awk '{ n += $1 } END { print n + 0 }')
     skipped=$(grep -c '^SKIPPED ' "$VIRTAX_CHECK_SKIPPED" || true)
     kinds=$(sed -n 's/.*makes no link of the kinds \([^;]*\);.*/\1/p' "$VIRTAX_CHECK_SKIPPED" | tr ',' '\n' | tr -d ' ' | sort -u | paste -sd, -)
-    echo "check: PASSED: the whole ./check ran to its end: every step, $suites Rust test suites ($tests tests) among them$([ "$skipped" = 0 ] || echo "; $skipped installer root tests SKIPPED for want of a link kind ($kinds): worker/kernel/try/in-stock-vm runs them")"
+    unbuilt=$(sed -n 's/^NOT FOR ARM64 //p' "$VIRTAX_CHECK_SKIPPED" | sort -u | paste -sd' ' -)
+    emulated=$(grep -c '^UNDER EMULATION ' "$VIRTAX_CHECK_SKIPPED" || true)
+    native_only=$(sed -n 's/^NATIVE ARM64 ONLY //p' "$VIRTAX_CHECK_SKIPPED" | sort -u | paste -sd' ' -)
+    echo "check: PASSED: the whole ./check ran to its end on $(uname -m): every step, $suites Rust test suites ($tests tests) among them$([ "$skipped" = 0 ] || echo "; $skipped installer root tests SKIPPED for want of a link kind ($kinds): worker/kernel/try/in-stock-vm runs them")$([ -z "$unbuilt" ] || echo "; NOT linted or tested for arm64: $unbuilt")$([ "$emulated" = 0 ] || echo "; under emulation only some of arm64's tests ran, every one built: the rest is a native arm64 run's")$([ -z "$native_only" ] || echo ", $native_only's among them (its tests run Go, which qemu-user does not carry)")"
     exit 0
 fi
 
 export CARGO_BUILD_WARNINGS=deny
+
+# The ingress's DNS test listens on port 53 as an ordinary user, which a host allows only when its unprivileged ports
+# begin at 53 or below: said here, before anything is built, and not ten seconds into the test.
+lowest=$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start 2>/dev/null || echo 1024)
+if [ "$lowest" -gt 53 ]; then
+    echo "check: the check's DNS test listens on port 53 as an ordinary user: this host does not let it (net.ipv4.ip_unprivileged_port_start is $lowest): sudo sysctl -w net.ipv4.ip_unprivileged_port_start=0, or run the check where it is" >&2
+    exit 1
+fi
+
+# Every package is built for arm64. The packages whose tests are not yet built for it (their test files hold what
+# only their x86-64 tests use, which the denied warnings refuse there) are linted and tested for x86-64 alone; the
+# programs and libraries themselves are built and linted for arm64 all the same. A package leaves this list in the
+# change that makes its tests build on arm64.
+tests_not_on_arm64=""
+excluded=""
+for package in $tests_not_on_arm64; do
+    echo "NOT FOR ARM64 $package's tests" >>"${VIRTAX_CHECK_SKIPPED:-/dev/null}"
+    excluded="$excluded --exclude $package"
+done
+case "$(uname -m)" in
+x86_64)
+    native=x86-64
+    on_this=""
+    ;;
+aarch64)
+    native=arm64
+    on_this=$excluded
+    ;;
+*)
+    echo "check: this machine is $(uname -m); the check runs on x86_64 and aarch64" >&2
+    exit 1
+    ;;
+esac
 
 # These settings are for the check's own builds; a release or a rollout never
 # runs it. It must fit a machine of 100 GB: with incremental compilation and
@@ -36,9 +72,9 @@ export CARGO_BUILD_WARNINGS=deny
 # incremental compilation it peaked at 32 GB with line tables, 14 GB with no
 # debug information, in 40 minutes either way on 8 processors. Line tables are
 # kept: a panic names its line without them, but a backtrace's frames only
-# with them.
+# with them. A machine with less room gives CARGO_PROFILE_DEV_DEBUG=0.
 export CARGO_INCREMENTAL=0
-export CARGO_PROFILE_DEV_DEBUG=line-tables-only
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}"
 
 # Every target's crates, which a test resolves offline for all targets
 # (cargo tree --target all) and a build for this one would not fetch.
@@ -70,6 +106,7 @@ worker/try/nightly/architecture-test
 release/carries-licenses-test
 release/preview-test
 release/glibc-needed-test
+release/assemble-test
 (cd worker/ebpf && cargo fmt --check && cargo clippy --release)
 (cd ingress/ebpf && cargo fmt --check && cargo clippy --release)
 (cd ingress/ebpf/single-node && cargo fmt --check && cargo clippy --release)
@@ -83,12 +120,19 @@ release/published-files
 # builds the programs without virtax-cluster's from-rest feature, which only
 # dev-dependencies turn on, and so proves no program makes a state from a rest.
 cargo build --workspace
-cargo clippy --workspace --all-targets
+# shellcheck disable=SC2086
+cargo clippy --workspace --all-targets $on_this
+if [ "$native" = arm64 ]; then
+    for package in $tests_not_on_arm64; do
+        cargo clippy --package "$package"
+    done
+fi
 cargo clippy --package virtax-cluster --features counted --all-targets
 cargo clippy --package virtax-install --features try --all-targets
 CC_aarch64_apple_darwin="$PWD/release/zig-macos-cc" AR_aarch64_apple_darwin="$PWD/release/zig-macos-ar" \
     cargo clippy --target aarch64-apple-darwin --package virtax-cli --package virtax-install
-cargo test --workspace
+# shellcheck disable=SC2086
+cargo test --workspace $on_this
 built=$(cargo test --package virtax-network --no-run --message-format=json)
 for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); do
     sudo -n "$tests" --ignored
@@ -129,3 +173,63 @@ cargo test --release --package virtax-console
 for mib in 128 512 2048; do
     VIRTAX_BOUND_MIB=$mib cargo test --release --package virtax-storage --test engine -- --exact bound::a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at_every_instant
 done
+# arm64 beside x86-64, last, so that no fault of x86-64's is hidden behind one of emulation's: on an x86-64 machine
+# everything is built for aarch64 too, with Ubuntu's cross compiler for the C parts (ring, sqlite and their like) and
+# the Go helper of worker/images, linted, and every test built; some run under qemu-user (below). Root, KVM, a kernel
+# of its own and the rest only a native run on arm64 tries: on an arm64 machine the steps above are that native run.
+if [ "$native" = x86-64 ]; then
+    # The room the block needs on the build tree's file system: an aarch64 build of the workspace (19 GB measured),
+    # its tests and its lints, with a margin. Where less is free, x86-64's tree goes first: every step of x86-64's has
+    # run, nothing after this reads it, and the block rebuilds the little it takes of it (build scripts and
+    # proc-macros). With room, nothing is dropped, and a check run again does not build x86-64 anew.
+    arm64_block_needs_gb=45
+    build_tree=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+    mkdir -p "$build_tree"
+    free_gb=$(df --output=avail -BG "$build_tree" | tail -n 1 | tr -dc 0-9)
+    if [ "$free_gb" -lt "$arm64_block_needs_gb" ]; then
+        echo "check: $free_gb GB free: x86-64's build tree is dropped before the arm64 block, which needs $arm64_block_needs_gb"
+        rm -rf "$build_tree/debug" "$build_tree/release"
+    fi
+    (
+        export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+        export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+        export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+        # qemu-user's binfmt runs an aarch64 program wherever one is started, a test's own children too, over the
+        # cross toolchain's C library.
+        export QEMU_LD_PREFIX=/usr/aarch64-linux-gnu
+        cargo build --workspace --target aarch64-unknown-linux-gnu
+        # shellcheck disable=SC2086
+        cargo clippy --workspace --all-targets --target aarch64-unknown-linux-gnu $excluded
+        for package in $tests_not_on_arm64; do
+            cargo clippy --package "$package" --target aarch64-unknown-linux-gnu
+        done
+        # Every test is built for aarch64. Under emulation, ten times slower and with no network stack of a host's
+        # own, only these packages' tests run, those that a wall clock bounds left out: the rest is a native arm64
+        # run's (the cluster's generated states alone take hours here, and a link's tests need netlink).
+        emulated="virtax virtax-client virtax-control-api virtax-fabric-maps virtax-fabric-names virtax-guest-program
+            virtax-host-module virtax-install virtax-license virtax-machine virtax-network-maps virtax-poolread
+            virtax-program"
+        # A package whose tests run Go (worker/images's helper, through cgo) is a native run's: qemu-user falls over
+        # under Go's runtime (QEMU internal SIGSEGV), so its tests are built here and run on arm64 itself.
+        native_only="virtax-images"
+        for package in $native_only; do
+            echo "NATIVE ARM64 ONLY $package" >>"${VIRTAX_CHECK_SKIPPED:-/dev/null}"
+        done
+        echo "UNDER EMULATION only some packages' tests run on arm64; the rest is a native arm64 run's" \
+            >>"${VIRTAX_CHECK_SKIPPED:-/dev/null}"
+        # shellcheck disable=SC2086
+        cargo test --workspace --target aarch64-unknown-linux-gnu $excluded --no-run
+        packages=""
+        for package in $emulated; do
+            packages="$packages --package $package"
+        done
+        # shellcheck disable=SC2086
+        cargo test $packages --target aarch64-unknown-linux-gnu -- \
+            --skip a_drain_waited_on_ends_when_the_worker_is_drained \
+            --skip a_join_refused_for_ever_fails_in_the_same_words_and_says_what_to_do \
+            --skip a_join_refused_until_the_worker_says_its_rules_is_let_in
+        # The cluster's log raised to the eighth rules must leave the chain the x86-64 run leaves, byte for byte: its
+        # one test of the cluster runs here too, small enough for emulation.
+        cargo test --package virtax-cluster --test two_architectures --target aarch64-unknown-linux-gnu
+    )
+fi

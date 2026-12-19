@@ -230,6 +230,11 @@ message Disk {
   optional string waiting = 11;
   // Why what the disk holds cannot be vouched for, from rules 5.
   optional string doubtful = 12;
+  // From rules 8, for a disk made from an image: the architecture of the
+  // image's variant it holds, kept with every copy. Absent for a disk made
+  // empty or from a URL, and for one made from an image before rules 8,
+  // which is x86-64.
+  optional Architecture architecture = 13;
 }
 
 enum Kind {
@@ -376,11 +381,40 @@ message FromOci {
   string disk = 1;
   Size size = 2;
   Inside inside = 3;
+  // From rules 8, for an arm64 machine: its interrupt controller, said
+  // outright; when not said, gic-v3 where an arm64 worker of the cluster
+  // gives one, gic-v2 where none does.
+  optional InterruptController interrupt_controller = 4;
 }
 
 message FromEfi {
   string disk = 1;
   Size size = 2;
+  // From rules 8: the architecture of the system on the disk, said
+  // outright; when not said, the cluster's default.
+  optional Architecture architecture = 3;
+}
+
+// From rules 8: what a machine needs of the worker it runs on, key by key:
+// the architecture first, and for now alone. A machine or a point without
+// it, as every one made before rules 8, needs x86-64.
+message Needs {
+  Architecture architecture = 1;
+  // For an arm64 machine with a gic-v2; absent for one with a gic-v3, as for
+  // every arm64 machine made before the key, and for an x86-64 machine,
+  // which needs none.
+  optional InterruptController interrupt_controller = 2;
+}
+
+// From rules 8: what a node's host has of what a machine can need, key by
+// key, in the shape of Needs.
+message Has {
+  Architecture architecture = 1;
+  // For an arm64 worker that gives a GICv2: every interrupt controller its
+  // host's KVM gives a machine. Empty for one that gives a GICv3 alone, as
+  // for every arm64 worker of a build before the key, and for an x86-64
+  // worker.
+  repeated InterruptController interrupt_controllers = 2;
 }
 
 message FromPoint {
@@ -416,6 +450,9 @@ message Point {
   optional string failed = 11;
   // Why what the point holds cannot be vouched for, from rules 5.
   optional string doubtful = 12;
+  // From rules 8: what its machine needed of a worker, and a machine made
+  // from it needs; x86-64 when absent.
+  optional Needs needs = 13;
 }
 
 message PointFailed {
@@ -516,6 +553,59 @@ message NoInit {
 message NoRoom {
   // In words, when it says more than the reason does.
   optional string why = 1;
+  // From rules 8, for a worker named outright: what it lacks of what the
+  // machine needs.
+  repeated Lacking lacks = 2;
+}
+
+// From rules 8: one key of a machine's needs a worker does not cover.
+message Lacking {
+  oneof key {
+    ArchitectureLacking architecture = 1;
+    InterruptControllerLacking interrupt_controller = 2;
+  }
+}
+
+message InterruptControllerLacking {
+  repeated InterruptController has = 1;
+  InterruptController needs = 2;
+}
+
+// From rules 8: an arm64 machine with a gic-v2 asked for more than 8
+// processors, to start with or as the most it may be grown to.
+message GicV2Processors {
+  uint32 cpus = 1;
+}
+
+// From rules 8: an interrupt controller said for a machine that is not of
+// arm64.
+message NoInterruptControllerThere {
+  Architecture architecture = 1;
+}
+
+message ArchitectureLacking {
+  Architecture has = 1;
+  Architecture needs = 2;
+}
+
+// From rules 8: an efi machine of an architecture whose firmware virtax does
+// not carry yet.
+message NoFirmwareThere {
+  Architecture architecture = 1;
+}
+
+// The answer to a plug or an unplug for an arm64 machine that is not
+// stopped: its guest would not learn that the device came or went, so
+// nothing is changed.
+message NoPlugThere {
+  Architecture architecture = 1;
+}
+
+// From rules 8: a machine made with a boot disk of another architecture.
+message OtherArchitecture {
+  string disk = 1;
+  Architecture disk_architecture = 2;
+  Architecture machine = 3;
 }
 
 message SecretStore {

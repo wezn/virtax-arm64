@@ -84,10 +84,15 @@ pub struct Disk {
     /// another layer holds. Such a disk is not copied and no machine is started from it
     /// ([`Conflict::DiskInDoubt`](crate::Conflict::DiskInDoubt)).
     pub doubtful: Option<String>,
+    /// For a disk made from an image, the architecture of the image's variant it was made of, kept with every copy;
+    /// none for a disk made empty or from an address, which says nothing of what it holds, and for one the cluster made
+    /// before it knew architectures.
+    pub architecture: Option<crate::Architecture>,
 }
 
 impl Disk {
     pub(crate) fn from_wire(disk: model::Disk) -> Self {
+        let architecture = disk.architecture.and_then(crate::Architecture::of_wire);
         let state = match (disk.ready, disk.failed.and_then(wire::some)) {
             (_, Some(why)) => DiskState::Failed { why },
             (true, None) => DiskState::Ready,
@@ -117,6 +122,7 @@ impl Disk {
                     stop_signal: says.stop_signal,
                 }),
             doubtful: disk.doubtful.and_then(wire::some),
+            architecture,
         }
     }
 }
@@ -174,6 +180,7 @@ impl Disks {
             client: self.client.clone(),
             image: image.into(),
             signed_in: None,
+            architecture: None,
             described: Describing::default(),
         }
     }
@@ -415,6 +422,7 @@ pub struct FromImage {
     client: Client,
     image: String,
     signed_in: Option<SignedIn>,
+    architecture: Option<crate::Architecture>,
     described: Describing,
 }
 
@@ -436,6 +444,18 @@ impl FromImage {
             username: username.into(),
             password: password.into(),
         });
+        self
+    }
+
+    /// Makes the disk of the image's variant of this architecture; unless said, of what the cluster chooses. The disk
+    /// fails, and never becomes ready, when the image has no variant of it.
+    ///
+    /// # Errors
+    ///
+    /// When awaited, [`Unavailable::RulesNotAgreed`](crate::Unavailable::RulesNotAgreed) for any architecture but
+    /// x86-64 while the cluster's rules do not know architectures.
+    pub fn architecture(mut self, architecture: crate::Architecture) -> Self {
+        self.architecture = Some(architecture);
         self
     }
 
@@ -462,6 +482,7 @@ sends!(FromImage => Disk, |this| {
         credentials,
         credential,
         described: this.described.wire(),
+        architecture: this.architecture.map(|architecture| architecture.wire() as i32),
     };
     let disk = this.client.services.disk.clone().from_image(request).await?;
     Ok(Disk::from_wire(disk.into_inner()))

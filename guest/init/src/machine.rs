@@ -55,6 +55,8 @@ struct State {
     known: crate::nets::Known,
     dropped: bool,
     mounted: Vec<Mount>,
+    /// What init knows of each disk it mounted, by the path it is at.
+    marks: BTreeMap<String, disks::Mark>,
     stopping: bool,
     runs: u32,
     command: Option<Running>,
@@ -65,6 +67,7 @@ struct Changed {
     known: crate::nets::Known,
     dropped: bool,
     mounted: Vec<Mount>,
+    marked: Vec<(String, disks::Mark)>,
     unmounted: Vec<Mount>,
 }
 
@@ -76,11 +79,72 @@ enum Unmade {
     Io(#[from] io::Error),
 }
 
+/// The disks a begin keeps mounted, mounts and lets go, and what init knows
+/// of those it mounted.
+struct Mounts {
+    kept: Vec<Mount>,
+    wanted: Vec<Mount>,
+    gone: Vec<Mount>,
+    marks: BTreeMap<String, disks::Mark>,
+}
+
+/// How deep a path is: a disk mounted under another is let go before it and
+/// mounted after it.
+fn depth(mount: &Mount) -> usize {
+    Path::new(&mount.at).components().count()
+}
+
+/// What became of a disk init mounted, by its mark: decided by the mount's id
+/// and the disk's device number, never by what else is mounted at its path.
+enum Now {
+    /// Its mount is no longer there (unmounted inside the machine, or taken
+    /// with a mount it was under): it is let go already.
+    Gone,
+    /// Its disk left the machine (none named so now, or another device), and
+    /// its mount is the one its path reaches: detached.
+    Left,
+    /// Its disk left, and another mount is over it: it goes with that mount.
+    LeftUnder,
+    /// Its disk is there, and another mount is over it.
+    Under,
+    /// Its disk is there and its mount is the one its path reaches.
+    There,
+}
+
+fn now(devices: &Devices, mount: &Mount, mark: &disks::Mark) -> io::Result<Now> {
+    if !disks::there(mark.id)? {
+        return Ok(Now::Gone);
+    }
+    let reached = disks::top(Path::new(&mount.at)) == Some(mark.id);
+    let left = devices.number(&mount.block) != Some(mark.disk);
+    Ok(match (left, reached) {
+        (true, true) => Now::Left,
+        (true, false) => Now::LeftUnder,
+        (false, false) => Now::Under,
+        (false, true) => Now::There,
+    })
+}
+
 impl Changed {
+    /// Lets go of a disk whose mount is the one its path reaches.
+    fn unmount(&mut self, mount: Mount) -> Result<(), Unmade> {
+        match disks::unmount(Path::new(&mount.at)) {
+            Ok(how) => {
+                tracing::info!(block = %mount.block, at = %mount.at, ?how, "a disk is let go");
+                self.unmounted.push(mount);
+                Ok(())
+            }
+            Err(disks::Unmounting::Busy(_)) => Err(Unmade::Busy {
+                block: mount.block,
+                at: mount.at,
+            }),
+            Err(disks::Unmounting::Io(error)) => Err(Unmade::Io(error)),
+        }
+    }
+
     fn make(
         &mut self,
-        wanted: Vec<Mount>,
-        gone: Vec<Mount>,
+        mounts: Mounts,
         files: &[virtax_init_proto::init::File],
         nets: &[virtax_init_proto::init::NetSettings],
         host: &str,
@@ -94,23 +158,89 @@ impl Changed {
             self.dropped = true;
         }
         crate::hostname::write(Path::new("/"), host, before)?;
-        for mount in gone {
-            match disks::unmount(Path::new(&mount.at)) {
-                Ok(how) => {
-                    tracing::info!(block = %mount.block, at = %mount.at, ?how, "a disk is let go");
-                    self.unmounted.push(mount);
+        let Mounts {
+            kept,
+            mut wanted,
+            gone,
+            marks,
+        } = mounts;
+        // Deepest first, so that a disk under another is seen before the
+        // one over it is detached.
+        let staying = kept.clone();
+        let mut known: Vec<(Mount, bool)> = gone
+            .into_iter()
+            .map(|mount| (mount, false))
+            .chain(kept.into_iter().map(|mount| (mount, true)))
+            .collect();
+        known.sort_by_key(|(mount, _)| std::cmp::Reverse(depth(mount)));
+        for (mount, keep) in known {
+            let at = Path::new(&mount.at);
+            // A disk mounted by an init before marks were kept (handed over
+            // from an older library) is let go by its path, as it was.
+            let Some(mark) = marks.get(&mount.at) else {
+                if !keep {
+                    self.unmount(mount)?;
                 }
-                Err(disks::Unmounting::Busy(_)) => {
+                continue;
+            };
+            match now(&devices, &mount, mark)? {
+                Now::There if keep => {}
+                Now::There => self.unmount(mount)?,
+                Now::Under if keep => {}
+                Now::Under => {
                     return Err(Unmade::Busy {
                         block: mount.block,
                         at: mount.at,
                     });
                 }
-                Err(disks::Unmounting::Io(error)) => return Err(Unmade::Io(error)),
+                Now::Gone => {
+                    tracing::info!(block = %mount.block, at = %mount.at, "a disk's mount is no longer there: it is let go");
+                    self.unmounted.push(mount.clone());
+                    if keep && devices.number(&mount.block).is_some() {
+                        wanted.push(mount);
+                    }
+                }
+                Now::Left => {
+                    // A disk that left while mounted (taken away before or
+                    // as init mounted it) leaves its file system shut down
+                    // at its path: it is detached, with nothing synced, and
+                    // mounted again when the disk is back.
+                    disks::detach(at)?;
+                    let back = devices.number(&mount.block).is_some();
+                    tracing::warn!(block = %mount.block, at = %mount.at, back, "a disk left the machine while mounted: it is let go");
+                    self.unmounted.push(mount.clone());
+                    if keep && back {
+                        wanted.push(mount);
+                    }
+                }
+                Now::LeftUnder => {
+                    tracing::warn!(block = %mount.block, at = %mount.at, "a disk left the machine while mounted, under another mount at its path: it goes with that mount");
+                    if !keep {
+                        self.unmounted.push(mount);
+                    }
+                }
             }
         }
+        // A disk kept under one that was detached went with it: mounted
+        // again, after the one it was under.
+        for mount in staying {
+            let gone_with = match marks.get(&mount.at) {
+                Some(mark) => !disks::there(mark.id)?,
+                None => false,
+            };
+            if gone_with && !self.unmounted.contains(&mount) {
+                tracing::info!(block = %mount.block, at = %mount.at, "a disk went with the one it was under: it is mounted again");
+                self.unmounted.push(mount.clone());
+                if devices.number(&mount.block).is_some() {
+                    wanted.push(mount);
+                }
+            }
+        }
+        // Parents first.
+        wanted.sort_by_key(depth);
         for mount in wanted {
-            disks::mount_at(&devices, &mount.block, Path::new(&mount.at))?;
+            let mark = disks::mount_at(&devices, &mount.block, Path::new(&mount.at))?;
+            self.marked.push((mount.at.clone(), mark));
             self.mounted.push(mount);
         }
         self.known.name_servers(Path::new("/"))?;
@@ -409,6 +539,19 @@ impl Machine {
                 begun: handoff.begun,
                 known: crate::nets::Known::default(),
                 dropped: handoff.dropped,
+                marks: handoff
+                    .marks
+                    .iter()
+                    .map(|mark| {
+                        (
+                            mark.at.clone(),
+                            disks::Mark {
+                                id: mark.id,
+                                disk: mark.disk,
+                            },
+                        )
+                    })
+                    .collect(),
                 mounted: handoff.mounted,
                 stopping: handoff.stopping,
                 runs: handoff.runs,
@@ -500,6 +643,15 @@ impl Machine {
             command,
             lines: self.log.kept(),
             mounted: state.mounted.clone(),
+            marks: state
+                .marks
+                .iter()
+                .map(|(at, mark)| crate::handoff::Mark {
+                    at: at.clone(),
+                    id: mark.id,
+                    disk: mark.disk,
+                })
+                .collect(),
             stopping: state.stopping,
             runs: state.runs,
             unanswered: state.unanswered.map(Ending::status),
@@ -650,16 +802,14 @@ impl Machine {
         });
     }
 
-    async fn begin(self: &Arc<Self>, mut request: BeginRequest) -> Result<BeginAnswer, Status> {
+    async fn begin(self: &Arc<Self>, request: BeginRequest) -> Result<BeginAnswer, Status> {
         let _serial = self.serial.lock().await;
-        if let Some(wake) = request.wake.take() {
-            crate::comeback::wake(wake).map_err(internal)?;
-        }
-        let (dropped, mounted, stopping, known, before) = {
+        let (dropped, mounted, marks, stopping, known, before) = {
             let state = self.state();
             (
                 state.dropped,
                 state.mounted.clone(),
+                state.marks.clone(),
                 state.stopping,
                 state.known.clone(),
                 state.begun.as_ref().map(|begun| {
@@ -682,6 +832,11 @@ impl Machine {
             .filter(|mount| !request.mounts.contains(mount))
             .cloned()
             .collect();
+        let kept: Vec<Mount> = mounted
+            .iter()
+            .filter(|mount| request.mounts.contains(mount))
+            .cloned()
+            .collect();
         let files = request.files.clone();
         let nets = request.nets.clone();
         let host = crate::hostname::chosen(request.name.as_deref(), &request.machine).to_owned();
@@ -690,9 +845,16 @@ impl Machine {
                 known,
                 dropped,
                 mounted: Vec::new(),
+                marked: Vec::new(),
                 unmounted: Vec::new(),
             };
-            let done = changed.make(wanted, gone, &files, &nets, &host, before.as_deref());
+            let mounts = Mounts {
+                kept,
+                wanted,
+                gone,
+                marks,
+            };
+            let done = changed.make(mounts, &files, &nets, &host, before.as_deref());
             (changed, done)
         })
         .await
@@ -705,7 +867,11 @@ impl Machine {
             state
                 .mounted
                 .retain(|mount| !changed.unmounted.contains(mount));
+            state
+                .marks
+                .retain(|at, _| !changed.unmounted.iter().any(|mount| mount.at == *at));
             state.mounted.extend(changed.mounted);
+            state.marks.extend(changed.marked);
             done.map_err(|unmade| match unmade {
                 Unmade::Busy { block, at } => virtax_guest_program::failure(
                     tonic::Code::FailedPrecondition,

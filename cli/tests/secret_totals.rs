@@ -34,7 +34,24 @@ impl c::cluster_server::Cluster for Fake {
     }
 
     async fn totals(&self, _: Request<c::TotalsRequest>) -> Result<Response<c::Totals>, Status> {
+        let each =
+            |architecture: virtax_machine::proto::Architecture, machines| c::ArchitectureTotals {
+                architecture: architecture.into(),
+                workers: 1,
+                machines,
+                cpus: 32,
+                memory: 128 << 30,
+                memory_used: 20 << 30,
+            };
         Ok(Response::new(c::Totals {
+            by_architecture: if self.at.octets()[3] == 4 {
+                vec![
+                    each(virtax_machine::proto::Architecture::X8664, 5),
+                    each(virtax_machine::proto::Architecture::Arm64, 2),
+                ]
+            } else {
+                Vec::new()
+            },
             workers: 2,
             machines: 7,
             cpus: 64,
@@ -164,4 +181,21 @@ async fn the_clusters_totals_are_shown() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
     assert_eq!(json["memoryUsed"], 40_u64 << 30);
     assert_eq!(json["poolUsed"], 1_u64 << 40);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_totals_say_each_architecture_when_the_cluster_does() {
+    let api = serve(4).await;
+    let output = vx(api, &["cluster", "totals"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "        Workers: 2\n       Machines: 7\n     Processors: 64\n         Memory: 40 GiB of 256 GiB in use\n           Pool: 1 TiB of 4 TiB in use\nBy architecture: x86-64: workers 1, machines 5, processors 32, memory 20 GiB of 128 GiB in use; arm64: workers 1, machines 2, processors 32, memory 20 GiB of 128 GiB in use\n\n"
+    );
+    let output = vx(api, &["--json", "cluster", "totals"]).await;
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(
+        json["byArchitecture"][1],
+        serde_json::json!({ "architecture": "arm64", "workers": 1, "machines": 2, "cpus": 32, "memory": 128_u64 << 30, "memoryUsed": 20_u64 << 30 })
+    );
 }

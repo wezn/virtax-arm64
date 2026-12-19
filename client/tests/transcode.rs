@@ -11,7 +11,7 @@ use virtax_control_api::machine::{
     Chunk, ConsoleRequest, GetRequest, UpdateRequest, console_request,
 };
 use virtax_machine::proto::{
-    BlockDevice, Described, Device, Kind, Labels, Phase, Shape, Tags, device,
+    Architecture, BlockDevice, Described, Device, Kind, Labels, Needs, Phase, Shape, Tags, device,
 };
 
 fn dynamic<M: prost::Message>(message: &M, name: &str) -> DynamicMessage {
@@ -53,6 +53,10 @@ fn placed(id: String, described: Described) -> Placed {
             .map(|labels| labels.labels)
             .unwrap_or_default(),
         tags: described.tags.map(|tags| tags.tags).unwrap_or_default(),
+        needs: Some(Needs {
+            architecture: Architecture::X8664.into(),
+            interrupt_controller: None,
+        }),
         ..Placed::default()
     }
 }
@@ -84,6 +88,7 @@ fn an_answer_comes_back_in_the_spec_shape() {
         "name": "secret-token",
         "labels": { "team": "storage" },
         "tags": ["web"],
+        "needs": { "architecture": "x86-64" },
     });
 
     assert_eq!(

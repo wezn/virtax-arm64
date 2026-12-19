@@ -764,3 +764,25 @@ mod tests {
 
 #[cfg(test)]
 mod brief_tests;
+
+/// An architecture as the spec writes it: x86-64 or arm64; nothing for one
+/// this build does not know.
+pub fn architecture(value: i32) -> Option<&'static str> {
+    Some(
+        match virtax_machine::proto::Architecture::try_from(value).ok()? {
+            virtax_machine::proto::Architecture::X8664 => "x86-64",
+            virtax_machine::proto::Architecture::Arm64 => "arm64",
+        },
+    )
+}
+
+/// An interrupt controller as the spec writes it: gic-v3 or gic-v2; nothing for one this build does
+/// not know.
+pub fn interrupt_controller(value: i32) -> Option<&'static str> {
+    Some(
+        match virtax_machine::proto::InterruptController::try_from(value).ok()? {
+            virtax_machine::proto::InterruptController::GicV3 => "gic-v3",
+            virtax_machine::proto::InterruptController::GicV2 => "gic-v2",
+        },
+    )
+}

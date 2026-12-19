@@ -49,6 +49,10 @@ fn change(index: u64, dice: &mut Dice) -> Kind {
             at: format!("10.0.{}.{}", index / 200, index % 200),
             kind: proto::NodeKind::Worker as i32,
             applies: Some(crate::APPLIES),
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         }),
         1 => Kind::Drain(proto::DrainNode {
             node: format!("w{}", earlier(dice)),
@@ -194,6 +198,10 @@ impl Story {
                 at: String::from("10.0.0.1"),
                 kind: proto::NodeKind::Worker as i32,
                 applies: Some(crate::APPLIES),
+                has: Some(virtax_machine::proto::Has {
+                    architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                    interrupt_controllers: Vec::new(),
+                }),
             }),
             Kind::Capacity(proto::Capacity {
                 node: String::from("w1"),
@@ -259,6 +267,7 @@ impl Story {
                         start: Some(virtax_machine::proto::Start {
                             from: Some(virtax_machine::proto::start::From::Efi(
                                 virtax_machine::proto::FromEfi {
+                                    architecture: None,
                                     disk: disk.clone(),
                                     size: Some(virtax_machine::proto::Size {
                                         cpus: 1,
@@ -559,6 +568,10 @@ async fn a_raise_of_the_rules_is_in_both_copies() {
                 at: String::from("10.0.0.1"),
                 kind: proto::NodeKind::Worker as i32,
                 applies: Some(crate::APPLIES),
+                has: Some(virtax_machine::proto::Has {
+                    architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                    interrupt_controllers: Vec::new(),
+                }),
             }),
         ),
         entry(
@@ -904,6 +917,7 @@ fn machine_with_a_sealed_region() -> Vec<Kind> {
             start: Some(virtax_machine::proto::Start {
                 from: Some(virtax_machine::proto::start::From::Efi(
                     virtax_machine::proto::FromEfi {
+                        architecture: None,
                         disk: String::from("d1"),
                         size: Some(virtax_machine::proto::Size {
                             cpus: 1,

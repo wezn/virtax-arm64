@@ -2441,6 +2441,12 @@ fn follow_under_writes(keeping: bool, small: bool) -> UnderWrites {
         reads: AtomicU64::new(0),
     });
     let destination = place.worker_on("worker-1", Arc::clone(&counted) as Arc<dyn PoolIo>);
+    // As before each round's follow: the writer's log all pushed first, so
+    // that the follower starts where the writer is. Followed only as far as
+    // a push lagging behind had reached, it would start further behind the
+    // writer than a log is kept for a follower, and be read again from the
+    // newest checkpoint by design at its first round.
+    settle(&source);
     let first = destination
         .follow(&volume, Some(pushed(&place, "v-0")))
         .expect("a follow");
@@ -2759,7 +2765,9 @@ fn a_place_granted_to_another_layer_between_two_follows_is_never_read_as_the_fol
 #[test]
 fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
     const SEGMENT: u64 = 4 * MIB;
-    const KEPT: Duration = Duration::from_secs(3);
+    // Long enough for a bucket's latency to make a segment one that would be
+    // given back, were it not kept, before the keep lapses.
+    const KEPT: Duration = Duration::from_secs(10);
     let place = Place::small();
     let volume = VolumeName::from("v");
     place
@@ -2784,12 +2792,21 @@ fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
             .range(u32::try_from(from / SEGMENT).unwrap()..)
             .count()
     };
-    for _ in 0..3 {
+    // Written over until a segment is held for the follower alone: how many
+    // writes that takes is the pool's pace, not what is told here.
+    let mut kept = stats(&source, "v-0");
+    for _ in 0..8 {
         overwrite(&mut model, &disk, 2, 2 * MIB);
         disk.flush().expect("a flush");
+        settle(&source);
+        kept = stats(&source, "v-0");
+        if kept.kept_for_follower > 0
+            || !within(pushed(&place, "v-0") + 2 * MIB)
+            || kept_at.elapsed() > KEPT / 2
+        {
+            break;
+        }
     }
-    settle(&source);
-    let kept = stats(&source, "v-0");
     assert!(
         kept_at.elapsed() < KEPT,
         "the writes while the keep holds took {:?}: too slow to tell the lapse apart",

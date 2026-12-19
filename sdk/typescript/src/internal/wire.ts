@@ -223,13 +223,21 @@ function words(type: protobuf.Type, value: Record<string, unknown>): Record<stri
   for (const [name, field] of Object.entries(type.fields)) {
     const raw = value[name];
     const kind = field.resolve().resolvedType;
-    if (kind instanceof protobuf.Enum && typeof raw === "string") {
+    if (kind instanceof protobuf.Enum && (typeof raw === "string" || Array.isArray(raw))) {
       const names = Object.keys(kind.values);
-      const shared = names.reduce((prefix, other) => {
-        while (!other.startsWith(prefix)) prefix = prefix.slice(0, prefix.lastIndexOf("_", prefix.length - 2) + 1);
-        return prefix;
-      }, names[0] ?? "");
-      out[name] = raw.slice(shared.length).toLowerCase().replaceAll("_", "-");
+      // The enum's own name, as Protocol Buffers prefixes its values (InterruptController's INTERRUPT_CONTROLLER_GIC_V2);
+      // else what every value shares, for an enum whose values are not so named.
+      const own = kind.name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toUpperCase() + "_";
+      const shared = names.every((one) => one.startsWith(own))
+        ? own
+        : names.reduce((prefix, other) => {
+            while (!other.startsWith(prefix)) prefix = prefix.slice(0, prefix.lastIndexOf("_", prefix.length - 2) + 1);
+            return prefix;
+          }, names[0] ?? "");
+      const said = (one: unknown) => (typeof one === "string" ? one.slice(shared.length).toLowerCase().replaceAll("_", "-") : one);
+      out[name] = Array.isArray(raw) ? raw.map(said) : said(raw);
+    } else if (kind instanceof protobuf.Type && Array.isArray(raw)) {
+      out[name] = raw.map((one) => words(kind, one as Record<string, unknown>));
     } else if (kind instanceof protobuf.Type && raw && typeof raw === "object" && !(raw instanceof Uint8Array)) {
       out[name] = words(kind, raw as Record<string, unknown>);
     } else {

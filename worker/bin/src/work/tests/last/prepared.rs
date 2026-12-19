@@ -1224,6 +1224,10 @@ async fn a_machine_whose_last_came_straight_says_what_taking_its_last_waited_for
             .with_writer(kept.clone())
             .finish(),
     );
+    // With this test's the only dispatcher alive, tracing takes a callsite's
+    // interest from the default of whichever thread reaches it first: another
+    // test's thread, with none, would leave the step line unlogged here.
+    let _not_alone = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let mut coming = coming_built(Some(built())).await;
     coming.sent().await;
     prepared(&coming.processes).await;

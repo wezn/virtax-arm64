@@ -180,7 +180,7 @@ test("zones, hosts and certificates: records, certify, allow, proxy protocol", a
 });
 
 test("nodes and the cluster: one node, joining, excluding, the leader as a stream", async () => {
-  expect(await client.node.get("control-1")).toEqual({ kind: "control", name: "control-1", at: "127.0.0.1", leading: true });
+  expect(await client.node.get("control-1")).toEqual({ kind: "control", name: "control-1", at: "127.0.0.1", leading: true, architecture: "x86-64" });
   expect(await client.node.get("worker-1")).toMatchObject({
     kind: "worker",
     membership: "serving",

@@ -312,6 +312,18 @@ pub fn machine_item(machine: &Placed) -> View {
             ("ID", machine.id.to_string().into()),
             ("Name", present(machine.name.clone())),
             ("Kind", shape.kind.as_str().into()),
+            (
+                "Architecture",
+                machine.needs.architecture.to_string().into(),
+            ),
+            (
+                "Interrupt controller",
+                machine
+                    .needs
+                    .interrupt_controller
+                    .map(|controller| controller.to_string())
+                    .into(),
+            ),
             ("Phase", phase(machine).into()),
             ("Waiting for", machine.waiting.clone().into()),
             (
@@ -396,6 +408,15 @@ pub fn point_item(point: &virtax::Point) -> View {
                 shown::yes(matches!(point.state, virtax::PointState::Ready)).into(),
             ),
             ("Kind", point.shape.kind.as_str().into()),
+            ("Architecture", point.needs.architecture.to_string().into()),
+            (
+                "Interrupt controller",
+                point
+                    .needs
+                    .interrupt_controller
+                    .map(|controller| controller.to_string())
+                    .into(),
+            ),
             ("Processors", point.shape.cpus.to_string().into()),
             ("Memory", shown::bytes(point.shape.memory.get()).into()),
             (
@@ -477,11 +498,19 @@ impl Create {
         let on = self.making.on.clone();
         let machines = client.machines();
         let made = match start {
-            Start::Oci { disk, size, inside } => {
+            Start::Oci {
+                disk,
+                size,
+                inside,
+                interrupt_controller,
+            } => {
                 let mut builder = machines
                     .create_oci(disk, size)
                     .command(inside.run.command)
                     .args(inside.run.args);
+                if let Some(controller) = interrupt_controller {
+                    builder = builder.interrupt_controller(controller);
+                }
                 if let Some(workdir) = inside.run.workdir {
                     builder = builder.workdir(workdir);
                 }
@@ -509,8 +538,15 @@ impl Create {
                 let builder = with_devices!(described!(builder, &self.describe), devices, on);
                 builder.await?
             }
-            Start::Efi { disk, size } => {
-                let builder = machines.create_efi(disk, size);
+            Start::Efi {
+                disk,
+                size,
+                architecture,
+            } => {
+                let mut builder = machines.create_efi(disk, size);
+                if let Some(architecture) = architecture {
+                    builder = builder.architecture(architecture);
+                }
                 with_devices!(described!(builder, &self.describe), devices, on).await?
             }
             Start::Point { point, disk } => {

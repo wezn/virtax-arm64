@@ -201,6 +201,81 @@ async fn get_shows_a_disk() {
     let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
     assert_eq!(answer["id"], "d-1");
     assert_eq!(answer["says"]["image"], "docker.io/library/nginx:1.29");
+    assert!(
+        answer.get("architecture").is_none(),
+        "a disk that says no architecture has none"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_shows_its_interrupt_controller_beside_its_architecture() {
+    let fake = serve("127.41.0.33").await;
+    let output = fake.vx(&["point", "get", "p-gic"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("\n                Kind: oci\n        Architecture: arm64\nInterrupt controller: gic-v2\n          Processors: 2\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = fake.vx(&["point", "get", "p-gic", "--json"]).await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(
+        answer["needs"],
+        serde_json::json!({ "architecture": "arm64", "interruptController": "gic-v2" })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_of_an_architecture_shows_it_after_its_image() {
+    let fake = serve("127.41.0.31").await;
+    let output = fake.vx(&["disk", "get", "d-arm"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "          ID: d-arm\n        Name: web\n        Size: 20 GiB\n       State: ready\n       Image: docker.io/library/nginx:1.29\nArchitecture: arm64\n     Command: nginx -g daemon off;\n   Variables: PATH\n      Labels: team=edge\n\n"
+    );
+    let output = fake.vx(&["disk", "get", "d-arm", "--json"]).await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(answer["architecture"], "arm64");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_from_an_image_is_asked_of_the_variant_given() {
+    let fake = serve("127.41.0.32").await;
+    for word in ["arm64", "x86-64"] {
+        let output = fake
+            .vx(&[
+                "disk",
+                "from-image",
+                "docker.io/library/nginx:1.29",
+                "--architecture",
+                word,
+            ])
+            .await;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    }
+    assert_eq!(
+        fake.heard(),
+        [
+            "disk.from_image docker.io/library/nginx:1.29 credential=None inline=None architecture=Some(Arm64)",
+            "disk.from_image docker.io/library/nginx:1.29 credential=None inline=None architecture=Some(X8664)",
+        ]
+    );
+    let output = fake
+        .vx(&[
+            "disk",
+            "from-image",
+            "docker.io/library/nginx:1.29",
+            "--architecture",
+            "amd64",
+        ])
+        .await;
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "a word that is neither is unreadable"
+    );
+    assert_eq!(fake.heard().len(), 2, "and nothing is asked");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -238,7 +313,8 @@ async fn get_shows_a_point() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
-        "        ID: p-1\n   Machine: m-1\n     Ready: no\n      Kind: oci\nProcessors: 2\n    Memory: 1 GiB\n     Disks: boot  d-7\n      Tags: nightly\n\n"
+        "          ID: p-1\n     Machine: m-1\n       Ready: no\n        Kind: oci\nArchitecture: x86-64\n  Processors: 2\n      Memory: 1 GiB\n       Disks: boot  d-7\n        Tags: nightly\n\n",
+        "a point the cluster says no needs of is x86-64, as everything made before rules 8 is"
     );
 }
 
@@ -272,8 +348,8 @@ async fn a_disk_from_an_image_names_saved_credentials() {
     assert_eq!(
         fake.heard(),
         [
-            "disk.from_image ghcr.io/team/app:1 credential=Some(\"rgc-1\") inline=None",
-            "disk.from_image ghcr.io/team/app:1 credential=None inline=Some(\"robot text \\\"hunter2\\\"\")",
+            "disk.from_image ghcr.io/team/app:1 credential=Some(\"rgc-1\") inline=None architecture=None",
+            "disk.from_image ghcr.io/team/app:1 credential=None inline=Some(\"robot text \\\"hunter2\\\"\") architecture=None",
         ]
     );
 }
@@ -391,7 +467,7 @@ async fn a_failed_point_says_why_and_its_wait_ends() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert!(
         text(&output.stdout).contains(
-            "     Ready: no\n    Failed: its machine stopped before all of the point was kept\n"
+            "       Ready: no\n      Failed: its machine stopped before all of the point was kept\n"
         ),
         "{}",
         text(&output.stdout)

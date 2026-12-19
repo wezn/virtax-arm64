@@ -111,11 +111,21 @@ struct Inner {
     vhost: PathBuf,
     queues: u16,
     attached: Mutex<HashMap<VolumeName, Attachment>>,
+    /// Each volume's writes on their way to its disk, shared by its sessions.
+    landing: Mutex<HashMap<VolumeName, Arc<vhost::Landing>>>,
     generations: AtomicU64,
     changing: tokio::sync::Mutex<()>,
 }
 
 impl Inner {
+    /// The volume's count of writes on their way to its disk, kept while a
+    /// session of it may still have one: one for every session of it.
+    fn landing_of(&self, volume: &VolumeName) -> Arc<vhost::Landing> {
+        let mut landing = locked(&self.landing);
+        landing.retain(|_, held| Arc::strong_count(held) > 1);
+        Arc::clone(landing.entry(volume.clone()).or_default())
+    }
+
     fn release(&self, volume: &VolumeName, generation: u64) -> Option<Attachment> {
         let mut attached = locked(&self.attached);
         match attached.get(volume) {
@@ -248,6 +258,7 @@ impl Blocks {
                 vhost,
                 queues,
                 attached: Mutex::new(HashMap::new()),
+                landing: Mutex::new(HashMap::new()),
                 generations: AtomicU64::new(started_numbering()),
                 changing: tokio::sync::Mutex::new(()),
             }),
@@ -359,7 +370,7 @@ impl Blocks {
             stopped: AtomicBool::new(false),
             connection: Mutex::new(None),
             channel: vhost::Channel::default(),
-            mapped: Arc::new(vhost::Mapped::default()),
+            mapped: Arc::new(vhost::Mapped::of_volume(self.inner.landing_of(&volume))),
         });
         let held = disk.held();
         let serving = Serving {

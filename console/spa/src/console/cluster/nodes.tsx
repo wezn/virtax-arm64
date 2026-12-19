@@ -1,4 +1,5 @@
-import type { Control, Member, NodeName } from "@/api/types/cluster";
+import type { ArchitectureTotals, Control, Member, NodeName } from "@/api/types/cluster";
+import { ByteCount } from "@/ui/byte-count";
 import { Button } from "@/ui/button";
 import { CopyText } from "@/ui/copy";
 import type { Loading } from "@/ui/loading";
@@ -35,6 +36,10 @@ function narrowedWith(place: Here, change: Omit<Narrowed, "more">, only: Record<
 
 export function Nodes({ place }: { place: Here }) {
   const nodes = useKept(() => api.cluster.nodes({}), about.node, []);
+  const totals = useKept(() => api.cluster.totals({}), about.node, []);
+  const byArchitecture: Loading<ArchitectureTotals[]> = totals.state === "ready" ? { ...totals, value: totals.value.byArchitecture ?? [] } : totals;
+  const saysByArchitecture = totals.state !== "ready" || totals.value.byArchitecture !== undefined;
+  const [architectureOrder, setArchitectureOrder] = useState<Order>({ by: "Architecture", going: "up" });
   const leader: Control | undefined = nodes.state === "ready" ? nodes.value.controls.find((control) => control.name === nodes.value.leader) : undefined;
   const more = place.narrowed?.more ?? {};
   const kind = oneOf<Member["kind"]>(more.kind, ["worker", "ingress"]);
@@ -81,6 +86,7 @@ export function Nodes({ place }: { place: Here }) {
               columns={[
                 { heading: "Name", shows: (control) => control.name, sorts: (control) => control.name, waits: "word", mono: true },
                 { heading: "Address", shows: (control) => <CopyText value={control.at} />, waits: "id", mono: true },
+                { heading: "Architecture", shows: (control) => control.architecture, sorts: (control) => control.architecture ?? "", waits: "word" },
                 { heading: "Role", shows: (control) => (leader?.name === control.name ? <StatusMark tone="good" label="leader" /> : <StatusMark tone="resting" label="voter" />), waits: "mark" },
               ]}
               order={controlOrder}
@@ -150,6 +156,13 @@ export function Nodes({ place }: { place: Here }) {
               columns={[
                 { heading: "Name", shows: (member) => member.name, sorts: (member) => member.name, waits: "word", mono: true },
                 { heading: "Kind", shows: (member) => member.kind, sorts: (member) => member.kind, waits: "word" },
+                {
+                  heading: "Architecture",
+                  shows: (member) => (member.kind === "worker" ? member.has?.architecture : member.architecture),
+                  sorts: (member) => (member.kind === "worker" ? member.has?.architecture : member.architecture) ?? "",
+                  waits: "word",
+                },
+                { heading: "Interrupt controllers", shows: (member) => (member.kind === "worker" ? member.has?.interruptControllers?.join(", ") : undefined), waits: "word" },
                 { heading: "Health", shows: (member) => <HealthMark health={member.health} />, sorts: (member) => member.health, waits: "mark" },
                 { heading: "Membership", shows: (member) => <MembershipMark member={member} />, sorts: (member) => member.membership, waits: "mark" },
                 { heading: "Placement", shows: (member) => (member.kind === "worker" ? <PlacementMark placement={member.placement} /> : undefined), waits: "mark" },
@@ -172,6 +185,39 @@ export function Nodes({ place }: { place: Here }) {
             />
           </div>
         </Section>
+        {saysByArchitecture && (
+          <Section title="By architecture" says="A machine runs only on workers of its own architecture: what each architecture has to place machines on.">
+            <div className="flex flex-col">
+              <Behind since={totals.behind} />
+              <DataTable<ArchitectureTotals>
+                rows={byArchitecture}
+                noun={["architecture", "architectures"]}
+                id={(one) => one.architecture}
+                columns={[
+                  { heading: "Architecture", shows: (one) => one.architecture, waits: "word" },
+                  { heading: "Workers", shows: (one) => one.workers, waits: "word" },
+                  { heading: "Machines", shows: (one) => one.machines, waits: "word" },
+                  { heading: "Processors", shows: (one) => one.cpus, waits: "word" },
+                  {
+                    heading: "Memory in use",
+                    shows: (one) => (
+                      <span>
+                        <ByteCount of={one.memoryUsed} />
+                        {" of "}
+                        <ByteCount of={one.memory} />
+                      </span>
+                    ),
+                    waits: "word",
+                  },
+                ]}
+                order={architectureOrder}
+                sort={setArchitectureOrder}
+                empty={{ title: "No workers yet", says: "Each architecture the cluster's workers are of shows here once a worker has joined." }}
+                again={totals.again}
+              />
+            </div>
+          </Section>
+        )}
       </div>
       {place.open === "new" ? <JoinNode /> : place.open && <NodeSheet key={place.open} name={place.open as NodeName} />}
     </div>

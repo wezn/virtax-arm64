@@ -15,6 +15,7 @@ pub const PATIENCE: Duration = Duration::from_secs(2);
 
 pub fn here(from: &NodeName, config: &IngressConfig) -> HereRequest {
     HereRequest {
+        has: Some(virtax_cluster::host_has()),
         from: from.to_string(),
         config: Some(Config {
             addresses: config.addresses.iter().map(ToString::to_string).collect(),

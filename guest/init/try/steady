@@ -6,13 +6,23 @@
 # so that each of their lines moves; the files must be byte for byte those of
 # ASSETS, which guest/init/try/assets built from this checkout (it is built
 # first when ASSETS does not exist). Fails when they differ, and says which.
-# Takes the guest kernel's tree to build and compare the guest's module too.
+# Takes the guest kernel's tree to build and compare the guest's module too,
+# and --architecture arm64 for the arm64 guest (guest/init/try/assets).
 #
-#   guest/init/try/steady ASSETS [GUEST-KERNEL-TREE]
+#   guest/init/try/steady [--architecture x86-64|arm64] ASSETS [GUEST-KERNEL-TREE]
 set -eu
 
-if [ $# -lt 1 ] || [ $# -gt 2 ]; then
-    echo "usage: guest/init/try/steady ASSETS [GUEST-KERNEL-TREE]" >&2
+architecture=x86-64
+if [ "${1:-}" = --architecture ]; then
+    architecture=${2:-}
+    [ $# -lt 2 ] || shift 2
+fi
+case "$architecture" in
+x86-64 | arm64) ;;
+*) architecture="" ;;
+esac
+if [ -z "$architecture" ] || [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    echo "usage: guest/init/try/steady [--architecture x86-64|arm64] ASSETS [GUEST-KERNEL-TREE]" >&2
     exit 2
 fi
 tree=${2:-}
@@ -21,7 +31,7 @@ repo=$(pwd)
 
 guest/init/try/source --crates >&2
 if [ ! -d "$1" ]; then
-    guest/init/try/assets "$1" ${tree:+"$tree"} >/dev/null
+    guest/init/try/assets --architecture "$architecture" "$1" ${tree:+"$tree"} >/dev/null
 fi
 built=$(cd "$1" && pwd)
 
@@ -77,7 +87,7 @@ print(" ".join(moved))
         git -c user.name=steady -c user.email=steady@guest.invalid commit --quiet -m "every crate not the guest's moved"
 )
 echo "steady: building the guest again with every line moved in: $moved" >&2
-CARGO_TARGET_DIR=$target/guest-steady/target "$copy/guest/init/try/assets" "$copy/assets" ${tree:+"$tree"} >/dev/null
+CARGO_TARGET_DIR=$target/guest-steady/target "$copy/guest/init/try/assets" --architecture "$architecture" "$copy/assets" ${tree:+"$tree"} >/dev/null
 
 digests() {
     (cd "$1" && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum)

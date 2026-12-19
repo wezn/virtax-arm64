@@ -30,7 +30,7 @@ import type {
   Wanted,
 } from "../machine.js";
 import { VirtaxError } from "../errors.js";
-import { bytes, concat, describing, described, enumValue, matching, present, ref, time, word } from "./convert.js";
+import { bytes, concat, described, describing, enumValue, matching, needsOut, present, ref, time, word } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import type { Wire } from "./wire.js";
 import { Files } from "./fs.js";
@@ -268,6 +268,7 @@ export function machineOut(wire: W): Machine {
     ...(present(wire, "held_still_at_most") ? { heldStillAtMost: Number(wire["held_still_at_most"]) } : {}),
     phase: phaseOut(wire["phase"]),
     wanted: phaseOut(wire["wanted"]),
+    needs: needsOut(wire["needs"]),
     ...(present(wire, "waiting") && wire["waiting"] ? { waiting: wire["waiting"] } : {}),
     ...(present(wire, "called_off") && wire["called_off"]
       ? { calledOff: { doing: word(wire["called_off"]["doing"], "doing") as "move" | "hibernation" | "start", why: wire["called_off"]["why"] ?? "", at: time(wire["called_off"]["at"]) } }
@@ -372,11 +373,11 @@ export class Machines$ implements Machines {
       if (given["most"] !== undefined) size["most"] = { cpus: given["most"].cpus, memory: given["most"].memory };
       const disk = inward("disk", from["disk"]);
       if (from["kind"] === "efi") {
-        request["start"] = { efi: { disk, size } };
+        request["start"] = { efi: { disk, size, ...(given["architecture"] !== undefined ? { architecture: enumValue(given["architecture"], "architecture") } : {}) } };
       } else {
         const inside: W = { run: runIn(given), environment: environmentIn(given as Environment) };
         if (given["services"] !== undefined) inside["services"] = servicesIn(given["services"]);
-        request["start"] = { oci: { disk, size, inside } };
+        request["start"] = { oci: { disk, size, inside, ...(given["interruptController"] !== undefined ? { interrupt_controller: enumValue(given["interruptController"], "interrupt_controller") } : {}) } };
       }
     }
     return this.out(await this.wire.unary("Machine", "Create", request));

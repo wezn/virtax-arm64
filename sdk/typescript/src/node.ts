@@ -1,5 +1,5 @@
 import type { Bytes, Cancel, NodeName } from "./common.js";
-import type { Machine } from "./machine.js";
+import type { Architecture, Has, Machine } from "./machine.js";
 
 export type NodeKind = "control" | "ingress" | "worker";
 export type Membership = "serving" | "draining" | "drained";
@@ -67,6 +67,10 @@ export interface Node {
   readonly overcommit?: number | "disabled";
   /** A worker's host's endpoint in a fabric, as the worker last said; not there on a worker whose host has none. */
   readonly endpoint?: EndpointSeen;
+  /** A control node's or an ingress node's host's architecture, as the node last said; not there before the cluster knew architectures, nor for a node that has not said. */
+  readonly architecture?: Architecture;
+  /** What a worker has of what a machine can need, its architecture first, as it last said; not there before the cluster knew architectures, nor for a worker that has not said. */
+  readonly has?: Has;
 }
 
 /** A host's endpoint in a fabric as the cluster knows it, from what the worker on that host says each time it reports. */
@@ -144,6 +148,19 @@ export interface Totals {
   readonly pool: Bytes;
   /** How much of the pool layers hold. */
   readonly poolUsed: Bytes;
+  /** The same for the workers of each architecture the cluster has, x86-64 first: what a machine of that architecture can be placed on. */
+  readonly byArchitecture: readonly ArchitectureTotals[];
+}
+
+/** What the workers of one architecture have and use. */
+export interface ArchitectureTotals {
+  readonly architecture: Architecture;
+  readonly workers: number;
+  /** The machines of that architecture, in any phase. */
+  readonly machines: number;
+  readonly cpus: number;
+  readonly memory: Bytes;
+  readonly memoryUsed: Bytes;
 }
 
 export interface Cluster {

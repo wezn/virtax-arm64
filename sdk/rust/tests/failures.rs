@@ -676,10 +676,14 @@ fn table() -> Vec<Sent> {
             code: Code::ResourceExhausted,
             sentence: "no worker has room for the machine",
             name: "virtax.machine.NoRoom",
-            detail: model::NoRoom { why: None }.encode_to_vec(),
+            detail: model::NoRoom {
+                why: None,
+                lacks: Vec::new(),
+            }
+            .encode_to_vec(),
             shown: &[],
             class: Class::Exhausted,
-            is: |e| matches!(e, Error::Exhausted(Exhausted::NoRoom { why: None })),
+            is: |e| matches!(e, Error::Exhausted(Exhausted::NoRoom { why: None, .. })),
         },
         Sent {
             code: Code::ResourceExhausted,
@@ -687,11 +691,122 @@ fn table() -> Vec<Sent> {
             name: "virtax.machine.NoRoom",
             detail: model::NoRoom {
                 why: Some("every worker lacks memory".into()),
+                lacks: Vec::new(),
             }
             .encode_to_vec(),
             shown: &["why every worker lacks memory"],
             class: Class::Exhausted,
-            is: |e| matches!(e, Error::Exhausted(Exhausted::NoRoom { why: Some(why) }) if why == "every worker lacks memory"),
+            is: |e| matches!(e, Error::Exhausted(Exhausted::NoRoom { why: Some(why), .. }) if why == "every worker lacks memory"),
+        },
+        Sent {
+            code: Code::ResourceExhausted,
+            sentence: "no worker has room for the machine",
+            name: "virtax.machine.NoRoom",
+            detail: model::NoRoom {
+                why: Some("worker-4 is of x86-64, and the machine needs arm64".into()),
+                lacks: vec![model::Lacking {
+                    key: Some(model::lacking::Key::Architecture(
+                        model::ArchitectureLacking {
+                            has: model::Architecture::X8664 as i32,
+                            needs: model::Architecture::Arm64 as i32,
+                        },
+                    )),
+                }],
+            }
+            .encode_to_vec(),
+            shown: &["lacks architecture x86-64, needs arm64"],
+            class: Class::Exhausted,
+            is: |e| {
+                matches!(e, Error::Exhausted(Exhausted::NoRoom { lacks, .. })
+                    if lacks == &[virtax::Lacking::Architecture { has: virtax::Architecture::X86_64, needs: virtax::Architecture::Arm64 }])
+            },
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "a machine with a gic-v2 has at most 8 processors",
+            name: "virtax.machine.GicV2Processors",
+            detail: model::GicV2Processors { cpus: 16 }.encode_to_vec(),
+            shown: &["cpus 16"],
+            class: Class::Invalid,
+            is: |e| matches!(e, Error::Invalid(Invalid::GicV2Processors { cpus: 16 })),
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "only an arm64 machine has an interrupt controller to choose",
+            name: "virtax.machine.NoInterruptControllerThere",
+            detail: model::NoInterruptControllerThere {
+                architecture: model::Architecture::X8664 as i32,
+            }
+            .encode_to_vec(),
+            shown: &["architecture x86-64"],
+            class: Class::Invalid,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Invalid(Invalid::NoInterruptControllerThere {
+                        architecture: virtax::Architecture::X86_64
+                    })
+                )
+            },
+        },
+        Sent {
+            code: Code::ResourceExhausted,
+            sentence: "no worker has room for the machine",
+            name: "virtax.machine.NoRoom",
+            detail: model::NoRoom {
+                why: Some("pi-one gives gic-v3 and the machine has gic-v2".into()),
+                lacks: vec![model::Lacking {
+                    key: Some(model::lacking::Key::InterruptController(
+                        model::InterruptControllerLacking {
+                            has: vec![model::InterruptController::GicV3 as i32],
+                            needs: model::InterruptController::GicV2 as i32,
+                        },
+                    )),
+                }],
+            }
+            .encode_to_vec(),
+            shown: &["lacks interrupt controller gic-v3, needs gic-v2"],
+            class: Class::Exhausted,
+            is: |e| {
+                matches!(e, Error::Exhausted(Exhausted::NoRoom { lacks, .. })
+                    if lacks == &[virtax::Lacking::InterruptController { has: vec![virtax::InterruptController::GicV3], needs: virtax::InterruptController::GicV2 }])
+            },
+        },
+        Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the boot disk is of another architecture than the machine",
+            name: "virtax.machine.OtherArchitecture",
+            detail: model::OtherArchitecture {
+                disk: "dsk_a".into(),
+                disk_architecture: model::Architecture::Arm64 as i32,
+                machine: model::Architecture::X8664 as i32,
+            }
+            .encode_to_vec(),
+            shown: &["disk dsk_a", "disk architecture arm64", "machine x86-64"],
+            class: Class::Conflict,
+            is: |e| {
+                matches!(e, Error::Conflict(Conflict::OtherArchitecture { disk, disk_architecture: virtax::Architecture::Arm64, machine: virtax::Architecture::X86_64 })
+                    if disk.as_str() == "dsk_a")
+            },
+        },
+        Sent {
+            code: Code::Unavailable,
+            sentence: "efi machines of arm64 are not there yet: the firmware for them is not part of virtax",
+            name: "virtax.machine.NoFirmwareThere",
+            detail: model::NoFirmwareThere {
+                architecture: model::Architecture::Arm64 as i32,
+            }
+            .encode_to_vec(),
+            shown: &["architecture arm64"],
+            class: Class::Unavailable,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Unavailable(Unavailable::NoFirmwareThere {
+                        architecture: virtax::Architecture::Arm64
+                    })
+                )
+            },
         },
         Sent {
             code: Code::InvalidArgument,

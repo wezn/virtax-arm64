@@ -1,0 +1,149 @@
+#!/bin/bash
+# Tests installer/try/hosts-proof on this computer, against no host: the scripts it sends a host (the take-down, the
+# pool, the looks) are valid shell; the looks run here (they only read) and two looks in a row are judged the same;
+# a refusal is told from an answer and from other words; the polls' count and longest gap; move-judge's counts and
+# held figures read from its lines. Needs a release's directory for the tool to start (its virtax-install and vx).
+#
+#   installer/try/hosts-proof-test RELEASE_DIRECTORY
+# run, judge and failures are the tool's own, read and set across the source below.
+# shellcheck disable=SC2154,SC2034,SC2317
+set -uo pipefail
+[ $# -eq 1 ] || { sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2; exit 2; }
+here=$(mktemp -d)
+trap 'rm -rf "$here"' EXIT
+touch "$here/key" "$here/known"
+cat >"$here/proof.env" <<FILE
+PROOF_KEY=$here/key
+PROOF_KNOWN_HOSTS=$here/known
+PROOF_RELEASE=$1
+PROOF_DIR=$here/runs
+PROOF_HOST_SINGLE="198.51.100.10 192.0.2.10 eth0"
+PROOF_HOST_ARM_B="198.51.100.50 192.0.2.50 eth0"
+FILE
+bad=0
+check() { if eval "$2"; then echo "ok: $1"; else echo "FAILED: $1"; bad=$((bad + 1)); fi; }
+
+# shellcheck disable=SC1091 # the tool itself, as a library
+HOSTS_PROOF_LIBRARY=1 . "$(dirname "$0")/hosts-proof" single "$here/proof.env" >/dev/null
+
+down_script 0 192.0.2.41 eth0 >"$here/down.sh"
+check "the take-down is valid shell" "bash -n '$here/down.sh'"
+check "the take-down puts forwarding back when it was off" "grep -q 'forward_before=0' '$here/down.sh'"
+on_script() { cat >"$here/pool.sh"; }
+pool_up ARM_B /dev/nvme9n9 00000000-0000-4000-8000-000000000001
+check "the pool's setup is valid shell" "bash -n '$here/pool.sh'"
+check "the pool is served at the host's private address" "grep -q 'echo 192.0.2.50 > ' '$here/pool.sh'"
+check "the look is valid shell" "look_script | bash -n"
+if sudo -n true 2>/dev/null; then
+    on_script() { bash; }
+    look SINGLE before
+    look SINGLE after
+    check "a look says each of its 15 things" "[ \$(wc -l <'$run/looks/SINGLE.before') = 15 ]"
+    failures=0
+    judge_look SINGLE >/dev/null
+    check "two looks in a row are the same" "[ \$failures = 0 ]"
+    echo "units virtax-left.service" >>"$run/looks/SINGLE.after"
+    judge_look SINGLE >/dev/null
+    check "a unit left behind fails the after-look" "[ \$failures = 1 ]"
+else
+    echo "skipped: the looks need sudo -n here"
+fi
+hosts=(SINGLE ARM_B)
+choose_addresses >/dev/null
+check "hosts outside 10.64.0.0/10 leave machines the installer's block" "[ '$machines_block $service_at' = '10.64.0.0/10 10.64.0.10' ]"
+PROOF_HOST_SINGLE="198.51.100.10 10.64.0.10 eth0"
+machines_block=""
+choose_addresses >/dev/null
+check "a host at 10.64.0.10 moves machines to 10.128.0.0/10, blink to 10.128.0.10" "[ '$machines_block $service_at' = '10.128.0.0/10 10.128.0.10' ]"
+PROOF_HOST_ARM_B="198.51.100.50 10.130.0.5 eth0"
+machines_block=""
+choose_addresses >/dev/null
+check "hosts in both move machines to 172.16.0.0/12" "[ '$machines_block' = 172.16.0.0/12 ]"
+PROOF_ADDRESSES=100.64.0.0/16 machines_block=""
+choose_addresses >/dev/null
+check "PROOF_ADDRESSES is taken as given" "[ '$machines_block $service_at' = '100.64.0.0/16 100.64.0.10' ]"
+check "the cluster file says it" "[ \"\$(addresses_line)\" = 'addresses = \"100.64.0.0/16\"' ]"
+unset PROOF_ADDRESSES
+rm -f "$run/failed"
+inner=$(failed "said inside a subshell")
+check "a failure said inside \$(...) is counted all the same" "[ \$(wc -l <'$run/failed') = 1 ] && [ -n '$inner' ]"
+rm -f "$run/failed"
+vxq() {
+    case "$*" in
+    *"machine capture"*) echo '{"id": "pnt_1"}' ;;
+    *"point get"*) echo '{"disks": [{"name": "boot", "disk": "dsk_b"}, {"name": "kept", "disk": "dsk_k"}]}' ;;
+    *"disk copy"*) echo '{"id": "dsk_c"}' ;;
+    *"machine create"*) echo '{"id": "mch_from_point"}' ;;
+    *) : ;;
+    esac
+}
+counter_goes_on() { ok "$2: the counter goes on"; }
+id=$(from_point mch_m m5 "kept:/kept" "eth0=net_a")
+check "from_point hands back the machine's id alone" "[ '$id' = mch_from_point ]"
+printf '4: tcx  prog 409  \n\tifindex enp1s0(2)  attach_type tcx_ingress  \n7: xdp  prog 12\n' >"$here/links"
+check "the take-down's tcx links are told by their ids alone" "[ \"\$(awk '/^[0-9]+: +tcx/ {sub(\":\", \"\", \$1); print \$1}' '$here/links')\" = 4 ]"
+check "and the take-down reads them so" "down_script 0 '' eth0 | grep -qF \"awk '/^[0-9]+: +tcx/\""
+check "the x86-64 parts make x1 alone, using mixed's own a1" "[ \$(declare -f cross_architecture | grep -c 'new_machine') = 1 ] && ! declare -f cross_architecture | grep -q 'a1=\\\$(new_machine'"
+# A net plugged into a running machine: the worker's tap for its address must be a tap more on the host. The
+# stand-ins keep their state in files: the tool asks them inside $(...).
+plug_net_with() {
+    echo "$1" >"$here/taps"
+    echo "$2" >"$here/taps-plugged"
+    touch "$here/tap-there"
+    vxq() { [ "$2" = unplug ] && rm -f "$here/tap-there"; return 0; }
+    until_in() { return 0; }
+    address_of() { [ "$2" = eth1 ] && echo 10.64.0.9 || echo 10.64.0.4; }
+    in_m() {
+        case "$2" in
+        *wget*) echo "page of " ;;
+        *ping*) [ -e "$here/tap-there" ] ;;
+        esac
+    }
+    on() {
+        case "$2" in
+        *"grep -c virtax-x"*) cat "$here/taps"; cp "$here/taps-plugged" "$here/taps" ;;
+        *journalctl*) echo virtax-x0000a ;;
+        "ip link show virtax-x0000a") [ -e "$here/tap-there" ] ;;
+        esac
+    }
+    failures=0
+    prove_plug_net m1 net_side m3 SINGLE >/dev/null 2>&1
+}
+plug_net_with 2 3
+check "a plug that raises a tap passes" "[ \$failures = 0 ]"
+plug_net_with 2 2
+check "a plug that raises no tap fails" "[ \$failures = 1 ]"
+unset -f vxq until_in address_of in_m on
+failures=0
+refused "worker-a is arm64" sh -c 'echo "error: no worker has room"; echo "  why: worker-a is arm64 and the machine is x86-64"; exit 5' >/dev/null
+check "a refusal in the words asked passes" "[ \$failures = 0 ]"
+refused "worker-a is arm64" sh -c 'echo done' >/dev/null
+check "an answer where a refusal is asked fails" "[ \$failures = 1 ]"
+refused "worker-a is arm64" sh -c 'echo "error: no such machine"; exit 3' >/dev/null
+check "a refusal in other words fails" "[ \$failures = 2 ]"
+printf '1000 200\n1100 200\n1200 000\n2300 200\n2400 200\n' >"$here/poll"
+echo $$ >"$here/poll.pid"
+read -r -a p <<<"$(kill() { :; }; poll_end "$here/poll")"
+check "five polls, four answered, the longest gap 1200 ms" "[ '${p[*]}' = '5 4 1200' ]"
+mkdir -p "$here/judge-notes"
+row() { printf '%s\t%s\tworker-a>worker-b\t%s' "$1" "$2" "$3"; for _ in $(seq 5 19); do printf '\t-'; done; printf '\t%s\t0\n' "$4"; }
+{ row judge-idle 1 moved 33000; row judge-idle 2 moved 65000; row judge-disk 1 called-off -; } >"$here/judge-notes/moves.tsv"
+cat >"$here/judge" <<JUDGE
+#!/bin/sh
+cat <<LOG
+judge-idle: 20 moves, moved 20
+judge-disk: 20 moves, moved 19, called-off 1
+judge-idle held_us: min 29000 median 33000 max 65000
+notes in $here/judge-notes (moves.tsv, failures); run began 2026-01-01T00:00:00 UTC
+PASS
+LOG
+JUDGE
+chmod +x "$here/judge"
+judge=$here/judge failures=0
+judge_moves a b "idle disk" "" "" >/dev/null
+check "move-judge's PASS passes" "[ \$failures = 0 ]"
+check "its counts are figures" "grep -q 'judge_judge-disk 20_moves,_moved_19,_called-off_1' '$run/figures'"
+check "its held times are figures" "grep -q 'judge_judge-idle_held_us min_29000_median_33000_max_65000' '$run/figures'"
+check "from its record: three moves, one called off" "grep -qx 'figure: moves 3' '$run/figures' && grep -qx 'figure: moves_called_off 1' '$run/figures'"
+check "from its record: held 33 ms the median, 65 ms the worst" "grep -qx 'figure: held_ms_median 33' '$run/figures' && grep -qx 'figure: held_ms_worst 65' '$run/figures'"
+if [ $bad -eq 0 ]; then echo PASS; else echo "FAIL ($bad)"; exit 1; fi

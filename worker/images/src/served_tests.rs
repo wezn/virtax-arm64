@@ -66,12 +66,16 @@ impl Layer {
     }
 }
 
-/// A registry on 127.0.0.1 that serves one image, `test/image`, of
-/// `layers` and the config `config` (which its `rootfs` is added to): the
-/// image's name and its manifest's digest.
-pub(crate) fn served(config: serde_json::Value, layers: Vec<Layer>) -> (ImageName, ImageDigest) {
+/// An image manifest of `layers` and the config `config` for `architecture`
+/// (its `rootfs` is added to it): the manifest, its digest, and the blobs it
+/// names.
+fn manifest_of(
+    config: serde_json::Value,
+    layers: Vec<Layer>,
+    architecture: &str,
+) -> (Vec<u8>, String, Vec<Blob>) {
     let mut config = config;
-    config["architecture"] = architecture().into();
+    config["architecture"] = architecture.into();
     config["os"] = "linux".into();
     config["rootfs"] = serde_json::json!({
         "type": "layers",
@@ -80,7 +84,7 @@ pub(crate) fn served(config: serde_json::Value, layers: Vec<Layer>) -> (ImageNam
     let config = serde_json::to_vec(&config).expect("a config");
     let manifest = serde_json::to_vec(&serde_json::json!({
         "schemaVersion": 2,
-        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "mediaType": MANIFEST,
         "config": {
             "mediaType": "application/vnd.oci.image.config.v1+json",
             "digest": sha256(&config),
@@ -94,15 +98,30 @@ pub(crate) fn served(config: serde_json::Value, layers: Vec<Layer>) -> (ImageNam
     }))
     .expect("a manifest");
     let digest = sha256(&manifest);
-    let mut blobs: Vec<(String, Vec<u8>)> = vec![(sha256(&config), config)];
+    let mut blobs: Vec<Blob> = vec![(sha256(&config), config)];
     blobs.extend(
         layers
             .into_iter()
             .map(|layer| (sha256(&layer.bytes), layer.bytes)),
     );
+    (manifest, digest, blobs)
+}
+
+/// A blob a registry serves: its digest and its bytes.
+type Blob = (String, Vec<u8>);
+
+const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+const INDEX: &str = "application/vnd.oci.image.index.v1+json";
+
+/// Serves on a registry of the test's own, as `test/image`, the manifests
+/// `manifests` (each with its media type) by their digests and the first of
+/// them as the tag `latest`, and the blobs `blobs`: the image's name.
+fn serve(
+    manifests: Vec<(String, &'static str, Vec<u8>)>,
+    blobs: Vec<(String, Vec<u8>)>,
+) -> ImageName {
     let listener = TcpListener::bind((host_address(), 0)).expect("a port");
     let address = listener.local_addr().expect("an address");
-    let served_digest = digest.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
@@ -117,24 +136,39 @@ pub(crate) fn served(config: serde_json::Value, layers: Vec<Layer>) -> (ImageNam
             let request = String::from_utf8_lossy(&request);
             let mut words = request.split_whitespace();
             let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
-            let (status, kind, body): (&str, &str, Vec<u8>) = if path == "/v2/" {
-                ("200 OK", "application/json", b"{}".to_vec())
-            } else if path.starts_with("/v2/test/image/manifests/") {
-                (
-                    "200 OK",
-                    "application/vnd.oci.image.manifest.v1+json",
-                    manifest.clone(),
-                )
+            let not_found = (
+                "404 Not Found",
+                "application/json",
+                b"{}".to_vec(),
+                String::new(),
+            );
+            let (status, kind, body, digest): (&str, &str, Vec<u8>, String) = if path == "/v2/" {
+                ("200 OK", "application/json", b"{}".to_vec(), String::new())
+            } else if let Some(asked) = path.strip_prefix("/v2/test/image/manifests/") {
+                let found = if asked.starts_with("sha256:") {
+                    manifests.iter().find(|(digest, _, _)| digest == asked)
+                } else {
+                    manifests.first()
+                };
+                match found {
+                    Some((digest, kind, bytes)) => ("200 OK", *kind, bytes.clone(), digest.clone()),
+                    None => not_found,
+                }
             } else if let Some(asked) = path.strip_prefix("/v2/test/image/blobs/") {
                 match blobs.iter().find(|(digest, _)| digest == asked) {
-                    Some((_, bytes)) => ("200 OK", "application/octet-stream", bytes.clone()),
-                    None => ("404 Not Found", "application/json", b"{}".to_vec()),
+                    Some((digest, bytes)) => (
+                        "200 OK",
+                        "application/octet-stream",
+                        bytes.clone(),
+                        digest.clone(),
+                    ),
+                    None => not_found,
                 }
             } else {
-                ("404 Not Found", "application/json", b"{}".to_vec())
+                not_found
             };
             let head = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nDocker-Content-Digest: {served_digest}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nDocker-Content-Digest: {digest}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(head.as_bytes());
@@ -143,10 +177,61 @@ pub(crate) fn served(config: serde_json::Value, layers: Vec<Layer>) -> (ImageNam
             }
         }
     });
-    (
-        ImageName::new(format!("{address}/test/image:latest")),
-        ImageDigest::new(digest),
-    )
+    ImageName::new(format!("{address}/test/image:latest"))
+}
+
+/// Serves an image of one manifest, of `layers` and the config `config`
+/// (which its `rootfs` is added to), for this host's architecture: the
+/// image's name and its manifest's digest.
+pub(crate) fn served(config: serde_json::Value, layers: Vec<Layer>) -> (ImageName, ImageDigest) {
+    served_for(config, layers, architecture())
+}
+
+/// As [`served`], for `architecture` as OCI names it.
+fn served_for(
+    config: serde_json::Value,
+    layers: Vec<Layer>,
+    architecture: &str,
+) -> (ImageName, ImageDigest) {
+    let (manifest, digest, blobs) = manifest_of(config, layers, architecture);
+    let image = serve(vec![(digest.clone(), MANIFEST, manifest)], blobs);
+    (image, ImageDigest::new(digest))
+}
+
+/// Serves an index of one variant for each of `architectures`, each of one
+/// file `hello` that holds the variant's architecture: the image's name and
+/// each variant's manifest digest, in the order given.
+fn served_index(architectures: &[&str]) -> (ImageName, Vec<ImageDigest>) {
+    let mut manifests = Vec::new();
+    let mut blobs = Vec::new();
+    let mut children = Vec::new();
+    for architecture in architectures {
+        let (manifest, digest, more) = manifest_of(
+            a_config(),
+            vec![Layer::tar(a_tar_of(architecture.as_bytes()))],
+            architecture,
+        );
+        children.push(serde_json::json!({
+            "mediaType": MANIFEST,
+            "digest": digest,
+            "size": manifest.len(),
+            "platform": { "os": "linux", "architecture": architecture },
+        }));
+        manifests.push((digest, MANIFEST, manifest));
+        blobs.extend(more);
+    }
+    let index = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": INDEX,
+        "manifests": children,
+    }))
+    .expect("an index");
+    let digests = manifests
+        .iter()
+        .map(|(digest, _, _)| ImageDigest::new(digest.clone()))
+        .collect();
+    manifests.insert(0, (sha256(&index), INDEX, index));
+    (serve(manifests, blobs), digests)
 }
 
 /// The registry of `image`, served here, as one the cluster keeps a
@@ -247,4 +332,88 @@ fn an_image_s_stop_signal_comes_as_its_config_names_it_for_the_api_to_judge() {
     };
     assert_eq!(stops("SIGNOTAREAL").as_deref(), Some("NOTAREAL"));
     assert_eq!(stops("15").as_deref(), Some("TERM"));
+}
+
+fn hello_of(image: &ImageName, digest: &ImageDigest, architecture: Architecture) -> String {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let into = directory.path().join("files");
+    unpack_for(image, digest, None, &known(image), architecture, &into)
+        .expect("the variant unpacks");
+    std::fs::read_to_string(into.join("hello")).expect("its file")
+}
+
+#[test]
+fn an_index_gives_each_architecture_its_own_variant_and_either_is_made_on_any_host() {
+    let (image, digests) = served_index(&["amd64", "arm64"]);
+    let reach = known(&image);
+    for (architecture, digest, word) in [
+        (Architecture::X86_64, &digests[0], "amd64"),
+        (Architecture::Arm64, &digests[1], "arm64"),
+    ] {
+        assert_eq!(
+            &resolve_for(&image, None, &reach, architecture).expect("the variant resolves"),
+            digest
+        );
+        assert_eq!(hello_of(&image, digest, architecture), word);
+    }
+    let mut disk = super::tests::Memory(Vec::new());
+    convert_for(
+        &image,
+        &digests[1],
+        None,
+        &reach,
+        Architecture::Arm64,
+        &mut disk,
+    )
+    .expect("a disk of arm64's variant is made, whatever this host is");
+}
+
+#[test]
+fn an_image_of_one_manifest_for_another_architecture_is_refused_in_the_specs_words() {
+    for (built, asked, other) in [
+        ("arm64", Architecture::X86_64, "amd64"),
+        ("amd64", Architecture::Arm64, "arm64"),
+    ] {
+        let (image, digest) = served_for(a_config(), vec![Layer::tar(a_tar())], built);
+        let words = format!("is for linux/{built}, and the disk was asked for linux/{other}");
+        // Found when it is fetched for the disk, as for its files.
+        let refused = match asked {
+            Architecture::X86_64 => {
+                let directory = tempfile::tempdir().expect("a temporary directory");
+                unpack_for(
+                    &image,
+                    &digest,
+                    None,
+                    &known(&image),
+                    asked,
+                    &directory.path().join("f"),
+                )
+                .map(|_| ())
+                .map_err(|error| match error {
+                    UnpackError::NoSuchImage { image, reason } => {
+                        ImageError::NoSuchImage { image, reason }
+                    }
+                    other => panic!("{other:?}"),
+                })
+            }
+            Architecture::Arm64 => {
+                let mut disk = super::tests::Memory(Vec::new());
+                convert_for(&image, &digest, None, &known(&image), asked, &mut disk).map(|_| ())
+            }
+        };
+        assert!(
+            matches!(&refused, Err(ImageError::NoSuchImage { reason, .. }) if reason.contains(&words)),
+            "{refused:?}"
+        );
+    }
+}
+
+#[test]
+fn an_index_without_the_variant_asked_says_the_variants_it_has() {
+    let (image, _) = served_index(&["amd64"]);
+    let resolved = resolve_for(&image, None, &known(&image), Architecture::Arm64);
+    assert!(
+        matches!(&resolved, Err(ImageError::NoSuchImage { reason, .. }) if reason.contains("has no variant for linux/arm64; it has linux/amd64")),
+        "{resolved:?}"
+    );
 }

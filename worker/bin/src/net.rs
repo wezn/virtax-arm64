@@ -18,11 +18,7 @@ const _: () = assert!(
 );
 
 pub fn gateway(addresses: Block) -> Ipv4Addr {
-    Ipv4Addr::from_bits(
-        (addresses.address() & addresses.mask())
-            .to_bits()
-            .wrapping_add(1),
-    )
+    addresses.gateway()
 }
 
 pub fn name_servers(given: &[String]) -> Vec<Ipv4Addr> {

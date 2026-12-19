@@ -69,10 +69,12 @@ fn a_ring_part_that_runs_from_high_ram_into_the_growth_region_is_refused() {
 #[test]
 fn a_ring_wholly_inside_one_region_is_taken_in_each_region() {
     let (memory, boundary) = machine();
-    let low = arch::ram(5 * GIB)[0].at + 0x10_0000;
+    let stretches = arch::ram(5 * GIB);
+    let low = stretches.first().expect("RAM").at + 0x10_0000;
+    let high = stretches.last().expect("RAM").at;
     for start in [
         low,
-        4 * GIB,
+        high,
         boundary - 64 * 1024,
         boundary,
         boundary + GIB - 64 * 1024,
@@ -80,6 +82,6 @@ fn a_ring_wholly_inside_one_region_is_taken_in_each_region() {
         usable(&queue(start, start + 8192, start + 16384), &memory)
             .unwrap_or_else(|error| panic!("a ring at {start:#x}: {error:#}"));
     }
-    usable(&queue(low, 4 * GIB, boundary + 4096), &memory)
-        .expect("parts in distinct regions, each wholly inside one");
+    usable(&queue(low, high, boundary + 4096), &memory)
+        .expect("parts in regions of their own, each wholly inside one");
 }

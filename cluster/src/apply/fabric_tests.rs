@@ -71,6 +71,10 @@ fn worker(state: &mut State, name: &str) {
             at: String::from("10.0.0.9"),
             kind: proto::NodeKind::Worker as i32,
             applies: Some(crate::proto::Applies { from: 5, to: 7 }),
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     ));
     done::<proto::Member>(&apply_to(
@@ -165,6 +169,7 @@ fn machine(state: &mut State, id: &str, nets: Vec<proto::NewDevice>, on: &str) -
             id: String::from(id),
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk: format!("{id}-disk"),
                     size: Some(model::Size {
                         cpus: 1,
@@ -705,6 +710,7 @@ fn an_endpoint_said_by_a_node_that_is_no_worker_is_refused_and_one_that_changes_
             at: String::from("10.0.0.8"),
             kind: proto::NodeKind::Ingress as i32,
             applies: Some(crate::proto::Applies { from: 5, to: 7 }),
+            has: None,
         })),
     ));
     assert_eq!(

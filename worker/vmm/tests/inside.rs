@@ -284,6 +284,7 @@ async fn reaches_inside_a_machine_through_its_vmm() {
             nets: Vec::new(),
         }),
         fittings: Some(Fittings {
+            interrupt_controller: virtax_vmm::proto::saved::InterruptController::GicV3.into(),
             seen: None,
             boot: Some(fittings::Boot::Kernel(KernelBoot {
                 kernel,
@@ -642,6 +643,8 @@ async fn reaches_inside_a_machine_through_its_vmm() {
         left.output.trim()
     );
     assert_eq!(left.output.trim(), "0");
+    disk_left_while_mounted(&mut vmm, &begun).await;
+    disks_by_their_marks(&mut vmm, &begun).await;
     let before = started_at(&mut vmm).await;
     let ticked = ticks(&mut vmm).await;
     println!(
@@ -756,4 +759,305 @@ async fn reaches_inside_a_machine_through_its_vmm() {
         .expect("the machine stops");
     running.stop().await;
     println!("virtax-try: the machine is stopped");
+}
+
+/// Whether the machine sees a disk named `block` (its serial) now.
+async fn sees(vmm: &mut VmmClient<Channel>, block: &str) -> bool {
+    let found = exec(
+        vmm,
+        command(&[
+            "sh",
+            "-c",
+            &format!("grep -lx {block} /sys/block/*/serial 2>/dev/null | wc -l"),
+        ]),
+        &[],
+    )
+    .await;
+    found.output.trim() != "0"
+}
+
+/// Begins with `request` until init has the disk named `block` there to
+/// mount, as a worker's begin after a plug comes again.
+async fn begun_with(vmm: &mut VmmClient<Channel>, block: &str, request: &init::BeginRequest) {
+    let asked = Instant::now();
+    while !sees(vmm, block).await {
+        assert!(asked.elapsed() < PATIENCE, "the machine never saw {block}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    one::<init::BeginAnswer>(vmm, "/virtax.init.Init/Begin", request)
+        .await
+        .expect("the machine begins with the disk");
+}
+
+async fn unplugged(vmm: &mut VmmClient<Channel>, block: &str) {
+    vmm.unplug(UnplugRequest {
+        unplug: Some(unplug_request::Unplug::Block(block.to_owned())),
+    })
+    .await
+    .expect("the disk is taken away");
+    let asked = Instant::now();
+    while sees(vmm, block).await {
+        assert!(asked.elapsed() < PATIENCE, "{block} never left the machine");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A disk taken away while init has it mounted, with no begin without it
+/// first (as when a worker takes it away a second after plugging it, before
+/// or as init mounts it), leaves its file system shut down at its path.
+/// Plugged again at the same path, it is mounted again and reads; taken away
+/// so once more, a begin without it lets it go.
+async fn disk_left_while_mounted(
+    vmm: &mut VmmClient<Channel>,
+    begun: &impl Fn(Vec<init::Mount>) -> init::BeginRequest,
+) {
+    let file = std::path::Path::new(&wanted("VIRTAX_TRY_WORK")).join("late.ext4");
+    std::fs::copy(wanted("VIRTAX_TRY_DATA"), &file).expect("the late disk is made");
+    let plug = |vmm: &mut VmmClient<Channel>| {
+        let mut vmm = vmm.clone();
+        let file = file.display().to_string();
+        async move {
+            vmm.plug(PlugRequest {
+                plug: Some(plug_request::Plug::Block(PlugBlock {
+                    block: Some(machine::Block {
+                        name: "late".into(),
+                        volume: "late".into(),
+                    }),
+                    file: Some(file),
+                })),
+            })
+            .await
+            .expect("the late disk is plugged");
+        }
+    };
+    let late = begun(vec![init::Mount {
+        block: "late".into(),
+        at: "/late".into(),
+    }]);
+    plug(vmm).await;
+    begun_with(vmm, "late", &late).await;
+    let wrote = exec(
+        vmm,
+        command(&[
+            "sh",
+            "-c",
+            "echo before it left > /late/note && sync && cat /late/note",
+        ]),
+        &[],
+    )
+    .await;
+    assert_eq!(wrote.output.trim(), "before it left");
+    let plugged = Instant::now();
+    unplugged(vmm, "late").await;
+    println!(
+        "virtax-try: the late disk left the machine mounted, {:?} after it was mounted",
+        plugged.elapsed()
+    );
+    plug(vmm).await;
+    begun_with(vmm, "late", &late).await;
+    let read = exec(
+        vmm,
+        command(&[
+            "sh",
+            "-c",
+            "cat /late/note; grep ' /late ' /proc/mounts | wc -l",
+        ]),
+        &[],
+    )
+    .await;
+    println!(
+        "virtax-try: plugged again at the same path, the late disk reads {:?}",
+        read.output.trim()
+    );
+    assert_eq!(read.output.trim(), "before it left\n1");
+    unplugged(vmm, "late").await;
+    one::<init::BeginAnswer>(vmm, "/virtax.init.Init/Begin", &begun(Vec::new()))
+        .await
+        .expect("a begin without the disk that left lets it go");
+    let left = exec(
+        vmm,
+        command(&["sh", "-c", "grep -c ' /late ' /proc/mounts; true"]),
+        &[],
+    )
+    .await;
+    assert_eq!(left.output.trim(), "0", "the disk that left is let go");
+    println!("virtax-try: taken away mounted again, a begin without it lets it go");
+}
+
+async fn plugged(vmm: &mut VmmClient<Channel>, block: &str, file: &std::path::Path) {
+    vmm.plug(PlugRequest {
+        plug: Some(plug_request::Plug::Block(PlugBlock {
+            block: Some(machine::Block {
+                name: block.into(),
+                volume: block.into(),
+            }),
+            file: Some(file.display().to_string()),
+        })),
+    })
+    .await
+    .expect("the disk is plugged");
+}
+
+async fn said(vmm: &mut VmmClient<Channel>, script: &str) -> String {
+    exec(vmm, command(&["sh", "-c", script]), &[])
+        .await
+        .output
+        .trim()
+        .to_owned()
+}
+
+/// Init judges each disk it mounted by that mount and that disk, never by
+/// what else is at its path: a disk the machine unmounted itself is let go
+/// already and mounted again; a disk under one that left is mounted again
+/// after it; the machine's own mount over a disk is never taken away in its
+/// place; and a disk at a path through a symbolic link is left as it is.
+async fn disks_by_their_marks(
+    vmm: &mut VmmClient<Channel>,
+    begun: &impl Fn(Vec<init::Mount>) -> init::BeginRequest,
+) {
+    let work = std::path::Path::new(&wanted("VIRTAX_TRY_WORK")).to_path_buf();
+    let late_file = work.join("late.ext4");
+    let deep_file = work.join("deep.ext4");
+    std::fs::copy(wanted("VIRTAX_TRY_DATA"), &deep_file).expect("the deep disk is made");
+    let mount = |block: &str, at: &str| init::Mount {
+        block: block.into(),
+        at: at.into(),
+    };
+    let begin = |vmm: &mut VmmClient<Channel>, request: init::BeginRequest| {
+        let mut vmm = vmm.clone();
+        async move { one::<init::BeginAnswer>(&mut vmm, "/virtax.init.Init/Begin", &request).await }
+    };
+
+    // The machine's own mounts are made in its command's mount namespace
+    // (`nsenter -t 1 -m`, the command being 1 in its own), which shares
+    // mounts with init's; an exec's own namespace does not.
+    // The machine unmounts the disk itself: the next begin lets it go
+    // already and mounts it again.
+    let late = vec![mount("late", "/late")];
+    plugged(vmm, "late", &late_file).await;
+    begun_with(vmm, "late", &begun(late.clone())).await;
+    assert_eq!(
+        said(vmm, "umount /late && grep -c ' /late ' /proc/mounts; true").await,
+        "0"
+    );
+    begin(vmm, begun(late.clone()))
+        .await
+        .expect("a begin after the machine unmounted its disk");
+    assert_eq!(
+        said(vmm, "cat /late/note; grep -c ' /late ' /proc/mounts").await,
+        "before it left\n1",
+        "the disk the machine unmounted is mounted again"
+    );
+    println!("virtax-try: a disk the machine unmounted itself is mounted again by the next begin");
+
+    // The machine unmounts the disk and mounts a tmpfs at the same path, which
+    // may take the very id mountinfo gave the disk's mount: init knows its
+    // mount by an id never given again, so a begin that keeps the disk mounts
+    // it again (over the tmpfs) and one that lets it go takes only its own.
+    said(
+        vmm,
+        "nsenter -t 1 -m -- umount /late && nsenter -t 1 -m -- mount -t tmpfs again /late",
+    )
+    .await;
+    begin(vmm, begun(late.clone()))
+        .await
+        .expect("a begin keeping the disk the machine replaced with a tmpfs");
+    assert_eq!(
+        said(
+            vmm,
+            "stat -f -c %T /late; cat /late/note; grep -c ' /late ' /proc/mounts"
+        )
+        .await,
+        "ext2/ext3\nbefore it left\n2",
+        "the disk is mounted again over the machine's tmpfs"
+    );
+    begin(vmm, begun(Vec::new()))
+        .await
+        .expect("a begin letting go of the disk over the machine's tmpfs");
+    assert_eq!(
+        said(vmm, "stat -f -c %T /late; grep -c ' /late ' /proc/mounts").await,
+        "tmpfs\n1",
+        "only the disk is let go: the machine's tmpfs stays"
+    );
+    said(vmm, "nsenter -t 1 -m -- umount /late").await;
+    begin(vmm, begun(late.clone()))
+        .await
+        .expect("the disk is mounted again");
+    println!("virtax-try: a tmpfs the machine put in the disk's place is never taken for the disk");
+
+    // A disk under one that leaves goes with it, and comes back after it.
+    plugged(vmm, "deep", &deep_file).await;
+    let both = vec![mount("late", "/late"), mount("deep", "/late/sub")];
+    begun_with(vmm, "deep", &begun(both.clone())).await;
+    assert_eq!(
+        said(
+            vmm,
+            "echo deep > /late/sub/note && sync && cat /late/sub/note"
+        )
+        .await,
+        "deep"
+    );
+    unplugged(vmm, "late").await;
+    plugged(vmm, "late", &late_file).await;
+    begun_with(vmm, "late", &begun(both.clone())).await;
+    assert_eq!(
+        said(
+            vmm,
+            "cat /late/note /late/sub/note; grep -c ' /late' /proc/mounts"
+        )
+        .await,
+        "before it left\ndeep\n2",
+        "the disk under the one that left is mounted again after it"
+    );
+    println!("virtax-try: a disk under one that left is mounted again after it");
+    begin(vmm, begun(late.clone()))
+        .await
+        .expect("the disk under the other is let go");
+
+    // The machine's own mount over the disk is left alone: a begin that
+    // keeps the disk changes nothing, one that lets it go finds it in use.
+    said(vmm, "nsenter -t 1 -m -- mount -t tmpfs over /late").await;
+    begin(vmm, begun(late.clone()))
+        .await
+        .expect("a begin with the machine's mount over the disk");
+    assert_eq!(
+        said(vmm, "stat -f -c %T /late; grep -c ' /late ' /proc/mounts").await,
+        "tmpfs\n2",
+        "the machine's mount and the disk under it are both still there"
+    );
+    let busy = begin(vmm, begun(Vec::new()))
+        .await
+        .expect_err("a disk under the machine's own mount is in use");
+    assert_eq!(busy.code(), tonic::Code::FailedPrecondition);
+    said(vmm, "nsenter -t 1 -m -- umount /late").await;
+    begin(vmm, begun(Vec::new()))
+        .await
+        .expect("the disk is let go once the machine's mount is gone");
+    assert_eq!(said(vmm, "grep -c ' /late ' /proc/mounts; true").await, "0");
+    println!("virtax-try: the machine's own mount over a disk is never taken away in its place");
+
+    // A path through a symbolic link (a directory above it, as the mount
+    // itself is never made on one): the disk is kept as it is.
+    said(vmm, "mkdir -p /real/disk && ln -sfn /real /linked").await;
+    let linked = vec![mount("late", "/linked/disk")];
+    begin(vmm, begun(linked.clone()))
+        .await
+        .expect("a begin with the disk at a linked path");
+    let id = "awk '$5 == \"/real/disk\" { print $1 }' /proc/self/mountinfo";
+    let first = said(vmm, id).await;
+    begin(vmm, begun(linked.clone()))
+        .await
+        .expect("a second begin with the disk at a linked path");
+    let second = said(vmm, id).await;
+    assert!(!first.is_empty(), "the disk is mounted through the link");
+    assert_eq!(
+        first, second,
+        "a disk at a linked path is not mounted again"
+    );
+    println!("virtax-try: a disk at a path through a symbolic link is kept as it is ({first})");
+    begin(vmm, begun(Vec::new()))
+        .await
+        .expect("the linked disk is let go");
+    unplugged(vmm, "late").await;
+    unplugged(vmm, "deep").await;
 }

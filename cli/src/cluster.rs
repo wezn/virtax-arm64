@@ -9,6 +9,7 @@ use crate::cx::Cx;
 use crate::json;
 use crate::out::{Item, Shown, Table, View};
 use crate::shown;
+use crate::words;
 
 pub const INTERRUPTED: u8 = 130;
 
@@ -63,6 +64,8 @@ pub enum Joins {
 struct Row {
     name: String,
     kind: Kind,
+    architecture: Option<&'static str>,
+    interrupt_controllers: Option<String>,
     at: String,
     membership: Option<&'static str>,
     placement: Option<&'static str>,
@@ -85,6 +88,25 @@ struct Row {
     put_away_room: Option<u64>,
     overcommit: Option<String>,
     endpoint: Option<model::EndpointSeen>,
+}
+
+/// The architecture of a node's host, as it last said: a worker's from what it
+/// has, a control node's and an ingress node's from what it says of its host;
+/// nothing before the cluster knew architectures, or while it has not said.
+fn architecture(has: Option<&virtax_machine::proto::Has>) -> Option<&'static str> {
+    words::architecture(has?.architecture)
+}
+
+/// For a worker that says them, the interrupt controllers its host gives, joined
+/// with a comma and a space, such as gic-v3, gic-v2; nothing for any other
+/// node, and for a worker of x86-64, which says none.
+fn interrupt_controllers(has: Option<&virtax_machine::proto::Has>) -> Option<String> {
+    let said: Vec<&str> = has?
+        .interrupt_controllers
+        .iter()
+        .filter_map(|value| words::interrupt_controller(*value))
+        .collect();
+    (!said.is_empty()).then(|| said.join(", "))
 }
 
 fn membership(member: &model::Member) -> Option<&'static str> {
@@ -113,6 +135,8 @@ fn control_row(control: &model::Control) -> Row {
     Row {
         name: control.name.clone(),
         kind: Kind::Control,
+        architecture: architecture(control.has.as_ref()),
+        interrupt_controllers: None,
         at: control.at.clone(),
         membership: None,
         placement: None,
@@ -151,6 +175,9 @@ fn member_row(member: &model::Member) -> Row {
     Row {
         name,
         kind,
+        architecture: architecture(member.has.as_ref()),
+        interrupt_controllers: interrupt_controllers(member.has.as_ref())
+            .filter(|_| kind == Kind::Worker),
         at,
         membership: membership(member),
         placement: placement(member),
@@ -228,6 +255,8 @@ fn node_table(nodes: &[Row]) -> View {
         headings: vec![
             "NAME",
             "KIND",
+            "ARCHITECTURE",
+            "INTERRUPT CONTROLLERS",
             "ADDRESS",
             "MEMBERSHIP",
             "PLACEMENT",
@@ -241,6 +270,8 @@ fn node_table(nodes: &[Row]) -> View {
                 vec![
                     node.name.as_str().into(),
                     node.kind.word().into(),
+                    shown(node.architecture),
+                    node.interrupt_controllers.clone().into(),
                     node.at.as_str().into(),
                     shown(node.membership),
                     shown(node.placement),
@@ -259,6 +290,11 @@ fn node_item(node: &Row) -> View {
         fields: vec![
             ("Name", node.name.as_str().into()),
             ("Kind", node.kind.word().into()),
+            ("Architecture", shown(node.architecture)),
+            (
+                "Interrupt controllers",
+                node.interrupt_controllers.clone().into(),
+            ),
             ("Address", node.at.as_str().into()),
             ("Membership", shown(node.membership)),
             ("Placement", shown(node.placement)),
@@ -611,8 +647,33 @@ fn totals(all: &api::Totals) -> View {
                 )
                 .into(),
             ),
+            ("By architecture", by_architecture(&all.by_architecture)),
         ],
     })
+}
+
+/// What the workers of each architecture have and use, each as in
+/// arm64: workers 2, machines 3, processors 128, memory 12 GiB of 512 GiB in use;
+/// joined by "; ", and nothing when the control API says none.
+fn by_architecture(each: &[api::ArchitectureTotals]) -> Shown {
+    if each.is_empty() {
+        return Shown::None;
+    }
+    each.iter()
+        .map(|one| {
+            format!(
+                "{}: workers {}, machines {}, processors {}, memory {} of {} in use",
+                words::architecture(one.architecture).unwrap_or_default(),
+                one.workers,
+                one.machines,
+                one.cpus,
+                shown::bytes(one.memory_used),
+                shown::bytes(one.memory)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+        .into()
 }
 
 fn pool(answer: &api::PoolAnswer) -> View {

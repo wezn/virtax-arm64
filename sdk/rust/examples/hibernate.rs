@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             println!("awake on {}", now.on.map(String::from).unwrap_or_default())
         }
         Ok(other) => println!("not woken: {other:?}"),
-        Err(Failed::Exhausted(Exhausted::NoRoom { why })) => match why {
+        Err(Failed::Exhausted(Exhausted::NoRoom { why, .. })) => match why {
             Some(why) => println!("no worker has room for it now: {why}"),
             None => println!("no worker has room for it now"),
         },

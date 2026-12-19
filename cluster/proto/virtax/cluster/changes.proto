@@ -3,6 +3,7 @@ syntax = "proto3";
 package virtax.cluster;
 
 import "google/protobuf/timestamp.proto";
+import "virtax/machine/machine.proto";
 import "virtax/machine/model.proto";
 import "virtax/cluster/access.proto";
 import "virtax/cluster/ingress.proto";
@@ -20,6 +21,11 @@ message JoinNode {
   // The rules the node's build can apply, under the second rules: a node
   // whose build cannot apply the agreed ones is not let in.
   Applies applies = 4;
+  // What the node's host has, as it said it to the control nodes before it
+  // asked, from the eighth rules: a member takes machines as what it has
+  // from the moment it joins, and a worker that has said nothing is held up
+  // until it has.
+  optional virtax.machine.Has has = 5;
 }
 
 // The refusal of a node whose build cannot apply the rules the cluster has
@@ -27,6 +33,12 @@ message JoinNode {
 message CannotFollow {
   Applies applies = 1;
   uint32 agreed = 2;
+}
+
+// The refusal of a worker or an ingress node that asks to join under the
+// name of one of the cluster's control nodes.
+message NodeNameTaken {
+  string node = 1;
 }
 
 message DrainNode {
@@ -115,6 +127,8 @@ message DiskFromImage {
   reserved "image_layer";
   string live = 7;
   string credential = 8;
+  // From rules 8: which of the image's variants the disk is made of.
+  optional virtax.machine.Architecture architecture = 9;
 }
 
 message KeptCredential {
@@ -792,6 +806,14 @@ message Built {
 message Sized {
   uint32 cpus = 1;
   uint64 memory_total = 2;
+}
+
+// From rules 8: what a node's host has, as the node says it: a worker and
+// an ingress node with what they send the control nodes, a control node of
+// itself.
+message HasSaid {
+  string node = 1;
+  virtax.machine.Has has = 2;
 }
 
 // From rules 7: a worker's endpoint in a fabric as it last said it, or none

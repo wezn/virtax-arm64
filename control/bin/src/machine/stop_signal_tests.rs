@@ -22,6 +22,7 @@ fn with_a_disk_whose_image_stops_by(signal: &str) -> State {
 fn from_the_disk(stop_signal: Option<&str>) -> Start {
     Start {
         from: Some(start::From::Oci(Box::new(FromOci {
+            interrupt_controller: None,
             disk: String::from("dsk_a"),
             size: None,
             inside: Some(Inside {

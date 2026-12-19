@@ -269,6 +269,7 @@ async fn an_answer_comes_back_in_the_spec_shape() {
             "on": "worker-1",
             "phase": "running",
             "wanted": "paused",
+            "needs": { "architecture": "x86-64" },
             "name": "secret-token",
             "labels": { "team": "storage" },
             "tags": ["web"],

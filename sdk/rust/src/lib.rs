@@ -42,7 +42,9 @@ pub use certificates::{
     Issuers, ListCertificates, UpdateCertificate,
 };
 pub use client::{Api, ApiKey, Client, Connecting, InvalidApi, NotASecret, Proof, SessionToken};
-pub use cluster::{Applies, Pool, PoolVolumeSeen, Raise, SeenBy, Totals, Version, Waiting};
+pub use cluster::{
+    Applies, ArchitectureTotals, Pool, PoolVolumeSeen, Raise, SeenBy, Totals, Version, Waiting,
+};
 pub use disk::{
     CopyDisk, CreateDisk, Disk, DiskHandle, DiskState, Disks, FromImage, FromUrl, ImageSays,
     ListDisks, Password, ReadyDisk, UpdateDisk,
@@ -68,9 +70,9 @@ pub use ids::{
 pub use inside::{Exec, Line, LineStream, Signal, Terminal, TunnelTo, Typed, Written};
 pub use license::{Feature, License, LicenseSeen, Licensed, Licenses, Rejection, Standing, Terms};
 pub use machine::{
-    Action, Block, CalledOff, Device, Doing, Egress, Ended, EnvValue, Environment, Inside, Kind,
-    Machine, Most, Net, Phase, Ports, Protocol, Rule, Run, SecretFile, SecretRef, Shape, Size,
-    UsesService, Wanted, WhenItEnds,
+    Action, Architecture, Block, CalledOff, Device, Doing, Egress, Ended, EnvValue, Environment,
+    Has, Inside, InterruptController, Kind, Lacking, Machine, Most, Needs, Net, Phase, Ports,
+    Protocol, Rule, Run, SecretFile, SecretRef, Shape, Size, UsesService, Wanted, WhenItEnds,
 };
 pub use machines::{
     AddBlock, AddNet, Back, Capture, CreateEfi, CreateFromPoint, CreateOci, Lifecycle,

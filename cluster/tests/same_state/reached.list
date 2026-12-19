@@ -63,6 +63,7 @@ virtax.cluster.Gateway.HostKey
 virtax.cluster.Gateway.LabelsEntry
 virtax.cluster.GivenCertificate
 virtax.cluster.GrowDisk
+virtax.cluster.HasSaid
 virtax.cluster.HibernateMachine
 virtax.cluster.HoldAddresses
 virtax.cluster.Host
@@ -259,6 +260,7 @@ virtax.machine.ExternChange
 virtax.machine.FromEfi
 virtax.machine.FromOci
 virtax.machine.FromPoint
+virtax.machine.Has
 virtax.machine.ImageSays
 virtax.machine.ImageSays.EnvEntry
 virtax.machine.Inside
@@ -266,6 +268,7 @@ virtax.machine.Labels
 virtax.machine.Labels.LabelsEntry
 virtax.machine.Most
 virtax.machine.MostGiven
+virtax.machine.Needs
 virtax.machine.NetDevice
 virtax.machine.Point
 virtax.machine.Point.LabelsEntry

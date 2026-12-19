@@ -295,6 +295,7 @@ async fn arriving_within(seen: &str, source: Source, within: Duration) -> Arrivi
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -424,6 +425,7 @@ async fn arriving_within(seen: &str, source: Source, within: Duration) -> Arrivi
         crate::proto::workers_client::WorkersClient::new(virtax_program::unix_channel(workers_at));
     client
         .expect(crate::proto::ExpectRequest {
+            position: 0,
             assets: says,
             attempt: String::new(),
             machine: "m".into(),

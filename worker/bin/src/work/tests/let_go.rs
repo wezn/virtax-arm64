@@ -86,6 +86,7 @@ impl Alone {
                 state.machines.insert(
                     id.clone(),
                     Machine {
+                        interrupt_controller: crate::state::InterruptController::GicV3,
                         most: None,
                         shape: Shape {
                             cpus: 1,

@@ -180,6 +180,7 @@ async fn a_worker_started_again_beside_a_running_machine_freezes_what_a_copy_fro
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;

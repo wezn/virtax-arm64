@@ -42,6 +42,7 @@ async fn the_state_of_a_machine_handed_over_here_is_brought_before_the_move_is_a
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -131,6 +132,7 @@ async fn the_state_of_a_machine_handed_over_here_is_brought_before_the_move_is_a
         .unwrap();
     peers
         .expect(tonic::Request::new(crate::proto::ExpectRequest {
+            position: 0,
             assets: false,
             attempt: String::new(),
             machine: "m".into(),

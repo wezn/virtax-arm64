@@ -1,0 +1,16 @@
+# The C library and the compiler's runtime library the guest's init is shipped with on arm64: the aarch64 builds of
+# the very packages release/guest-libraries pins for x86-64, from the same source (which that file pins and every
+# release publishes once, virtax-guest-libraries-source.tar). Ubuntu's snapshot service keeps no arm64 archive, so they
+# are taken from Launchpad, which keeps every build; each pinned by its sha256. release/carries-licenses refuses a
+# release whose arm64 guest libraries are not, byte for byte, the files named here.
+#
+#   snapshot URL                 where every path below is found
+#   binary SHA256 PATH           a binary package the libraries are taken from
+#   library NAME BINARY FILE     assets/init/lib/NAME is the file FILE of the binary package BINARY
+snapshot https://launchpad.net/ubuntu/+archive/primary/+files
+binary 2578bc27d4e077f5e93c283d2502bc693c516d9590a20a27840b548a4d436820 libc6_2.39-0ubuntu8.12_arm64.deb
+binary 5b191f79ad985a9a653dbba45214619f729f9178a9bdf92f7c68db06c50d070b libgcc-s1_14.2.0-4ubuntu2~24.04.1_arm64.deb
+library libc.so.6 libc6_2.39-0ubuntu8.12_arm64.deb usr/lib/aarch64-linux-gnu/libc.so.6
+library libm.so.6 libc6_2.39-0ubuntu8.12_arm64.deb usr/lib/aarch64-linux-gnu/libm.so.6
+library ld-linux-aarch64.so.1 libc6_2.39-0ubuntu8.12_arm64.deb usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+library libgcc_s.so.1 libgcc-s1_14.2.0-4ubuntu2~24.04.1_arm64.deb usr/lib/aarch64-linux-gnu/libgcc_s.so.1

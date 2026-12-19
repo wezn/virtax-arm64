@@ -13,20 +13,27 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 out="$repo/dist/$version"
 
-if [ "$(uname -s)" != Linux ]; then
-    echo "release/build needs Linux (use release/build-cli on macOS for client binaries)" >&2
+# Each architecture's files are built on a machine of that architecture, and named by it as uname -m says it. On
+# x86_64 the build is the whole release, as it always was: the files every architecture shares (the host module's
+# packages, the sources, the SDKs, the license texts beside the bare files, manifest.json and SHA256SUMS) and
+# x86_64's own. On aarch64 it is aarch64's own files alone, and a part (dist/parts-<version>/aarch64.json) that
+# release/assemble adds to the whole release's manifest.json.
+case "$(uname -s):$(uname -m)" in
+Linux:x86_64)
+    arch=x86_64 architecture=x86-64 kernel_image=bzImage whole=yes
+    ;;
+Linux:aarch64)
+    arch=aarch64 architecture=arm64 kernel_image=Image whole=no
+    ;;
+*)
+    echo "release/build must run on Linux, x86_64 or aarch64 (use release/build-cli on macOS for client binaries)" >&2
     exit 1
-fi
-arch=$("$here/linux-arch")
-if [ -f "$out/manifest.json" ] && [ "$("$here/linux-arch" "$out")" != "$arch" ]; then
-    echo "release: $out already contains a build for a different Linux architecture" >&2
-    exit 1
-fi
-machine=$(uname -m)
-case "$arch" in
-    arm64) image=Image ;;
-    x86_64) image=bzImage ;;
+    ;;
 esac
+parts="$repo/dist/parts-$version"
+
+firmware_url=${VIRTAX_FIRMWARE_URL:-https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb7b09/CLOUDHV.fd}
+firmware_sha256=${VIRTAX_FIRMWARE_SHA256:-dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624}
 
 say() {
     printf 'release: %s\n' "$*"
@@ -40,11 +47,21 @@ cd "$repo"
 commit=$(git rev-parse HEAD)
 releases=${VIRTAX_RELEASES_URL:-https://storage.googleapis.com/virtax-releases}
 
+# One linker for both architectures: the toolchain's own LLD, which a Rust build uses on x86-64 by itself and on
+# aarch64 only when asked, through the same driver. GNU ld marks the C library's versions that only weak symbols need
+# as needed whole, so arm64's programs would need the newest C library of the builder; LLD marks them weak, as on x86-64.
+if [ "$arch" = aarch64 ]; then
+    sysroot=$(cd "$repo" && rustc --print sysroot)
+    host=$(cd "$repo" && rustc -vV | sed -n 's/^host: //p')
+    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Clink-arg=-fuse-ld=lld -Clink-arg=-B$sysroot/lib/rustlib/$host/bin/gcc-ld"
+fi
+
 say "building release binaries"
 # vx says the release and the commit it was built from (vx version), and the leading control node says them in its
 # usage reports; only the cli and the control crates read these, so no other program's bytes, and nothing a
 # machine carries, change with them.
-VIRTAX_RELEASE=$version VIRTAX_COMMIT=$commit cargo build --release \
+# Built from exactly the lock committed (--locked): a lock short of an entry fails the build, not quietly completed.
+VIRTAX_RELEASE=$version VIRTAX_COMMIT=$commit cargo build --release --locked \
     --package virtax-control \
     --package virtax-console \
     --package virtax-worker \
@@ -56,7 +73,7 @@ VIRTAX_RELEASE=$version VIRTAX_COMMIT=$commit cargo build --release \
 # The cluster build the programs apply the cluster's changes with, as the
 # cluster crate's build script gives it to the compiler (cluster/build_id.rs):
 # the one the release's nodes report, which manifest.json names.
-cluster=$(cargo build --release --package virtax-cluster --message-format=json | python3 -c '
+cluster=$(cargo build --release --locked --package virtax-cluster --message-format=json | python3 -c '
 import json, sys
 for line in sys.stdin:
     message = json.loads(line)
@@ -90,19 +107,28 @@ say "proving the programs take no license signed by the development key"
 # fetches no kernel's tree. It publishes the packages only when their source is one the module's gate passed
 # (release/module-passed, written by worker/kernel/try/gate): the module's own tests ran against a module the
 # package's own build made from that very source.
+if [ "$whole" = yes ]; then
 say "packaging the host module's source for DKMS (.deb and .rpm)"
-host_module_source=$("$here/build-host-dkms" "$version" "$out")
+# Each architecture's source has an identity of its own (what its hosts build from): host_module_source is x86-64's,
+# unchanged by arm64's beside it, and host_module_source_arm64 arm64's.
+host_module_source=$("$here/build-host-dkms" "$version" "$out" "$scratch/module-sources")
+host_module_source_arm64=$(sed -n 's/^arm64 //p' "$scratch/module-sources")
 say "the host module's source is sha256 $host_module_source"
 host_module_deb=$(cd "$out" && ls virtax-host-dkms_*_all.deb)
-package_digest=$("$here/package-digest" "$host_module_source")
-passed=$(awk -v package="package=$package_digest" -v arch="arch=$machine" '$1 == package && $NF == arch' "$here/module-passed")
-if [ -z "$passed" ]; then
-    echo "release/module-passed holds no $machine pass of the module's gate for this package (source $host_module_source, package $package_digest: the source with the dkms.conf and the scripts the package runs as root): run worker/kernel/try/gate and commit the line it writes there; a release publishes no package the module's tests did not run against" >&2
-    exit 1
-fi
+package_digest=$("$here/package-digest" "$host_module_source" ${host_module_source_arm64:+"$host_module_source_arm64"})
+passed=$(awk -v package="package=$package_digest" '$1 == package' "$here/module-passed")
+# A pass for each source the package carries: x86-64's, and arm64's when its tree is there, each run on its own
+# processor (worker/kernel/try/gate).
+for source in "$host_module_source" ${host_module_source_arm64:+"$host_module_source_arm64"}; do
+    if ! awk -v source="source=$source" '$2 == source' <<<"$passed" | grep -q .; then
+        echo "release/module-passed holds no pass of the module's gate for this package's source $source (package $package_digest: the sources with the dkms.conf and the scripts the package runs as root): run worker/kernel/try/gate on the processor whose source it is and commit the line it writes there; a release publishes no package the module's tests did not run against" >&2
+        exit 1
+    fi
+done
 while read -r line; do
     say "the module's gate passed this source: $line"
 done <<<"$passed"
+fi
 
 say "packaging virtax-server-linux-$arch.tar.gz"
 server_stage="$scratch/server"
@@ -114,27 +140,65 @@ install -m 0755 "$repo/installer/node/install-node.sh" "$server_stage/install-no
 for unit in "$repo"/installer/node/systemd/*.service; do
     install -m 0644 "$unit" "$server_stage/systemd/$(basename "$unit")"
 done
-if [ "$image" != bzImage ]; then
-    sed -i "s|/guest/bzImage|/guest/$image|g" "$server_stage/systemd/virtax-worker.service"
+# The worker's unit names the guest's kernel and firmware as x86_64 has them; aarch64's bundle carries a unit of its
+# own, whose machine boots the guest's Image with no firmware.
+if [ "$arch" = aarch64 ]; then
+    x86_guest="--kernel /usr/share/virtax/guest/bzImage --firmware /usr/share/virtax/guest/firmware.fd"
+    worker_unit="$server_stage/systemd/virtax-worker.service"
+    grep -qF -- "$x86_guest" "$worker_unit" || {
+        echo "release: the worker's unit does not name the guest's kernel as this build knows it, so aarch64's cannot be made from it" >&2
+        exit 1
+    }
+    sed -i "s#$x86_guest#--kernel /usr/share/virtax/guest/Image#" "$worker_unit"
 fi
 "$here/license-files" "$server_stage"
 tar -C "$server_stage" -czf "$out/virtax-server-linux-$arch.tar.gz" .
 
 say "building guest kernel and assets"
-guest_linux_dir=${VIRTAX_GUEST_LINUX:-$target_dir/guestlinux}
+# Each architecture's kernel tree is its own; x86-64's is built as it always was.
+if [ "$arch" = x86_64 ]; then
+    guest_linux_dir=${VIRTAX_GUEST_LINUX:-$target_dir/guestlinux}
+    "$repo/guest/linux/build" "$guest_linux_dir"
+    assets_architecture=()
+else
+    guest_linux_dir=${VIRTAX_GUEST_LINUX:-$target_dir/guestlinux-$architecture}
+    "$repo/guest/linux/build" "$guest_linux_dir" "$architecture"
+    assets_architecture=(--architecture "$architecture")
+fi
 guest_linux_version=$(sed -n 's/^version=//p' "$repo/guest/linux/build")
-"$repo/guest/linux/build" "$guest_linux_dir"
 
 guest_stage="$scratch/guest"
 mkdir -p "$guest_stage"
-install -m 0644 "$guest_linux_dir/$image" "$guest_stage/$image"
-guest_library=$("$repo/guest/init/try/assets" "$guest_stage/assets" "$guest_linux_dir/linux-$guest_linux_version" | tail -n 1)
-say "proving the guest's files change only with the guest's crates"
-"$repo/guest/init/try/steady" "$guest_stage/assets" "$guest_linux_dir/linux-$guest_linux_version"
+install -m 0644 "$guest_linux_dir/$kernel_image" "$guest_stage/$kernel_image"
+# The kernel's pin is guest/linux/sums, the one its build checks too: the release checks the bytes it packages.
+pinned_kernel=$(awk -v architecture="$architecture" '$1 == architecture { print $2 }' "$repo/guest/linux/sums")
+built_kernel=$(sha256sum <"$guest_stage/$kernel_image" | cut -d' ' -f1)
+if [ -z "$pinned_kernel" ]; then
+    echo "release: guest/linux/sums names no $kernel_image for $architecture (this build's is sha256 $built_kernel): pin it from a build of the guest's kernel its author proved" >&2
+    exit 1
+elif [ "$built_kernel" != "$pinned_kernel" ]; then
+    echo "release: the guest's $kernel_image for $architecture is sha256 $built_kernel, and guest/linux/sums pins $pinned_kernel: the kernel was built by another tool than the one it is pinned from" >&2
+    exit 1
+fi
+say "the guest's $kernel_image is the one pinned (sha256 $pinned_kernel)"
+guest_library=$("$repo/guest/init/try/assets" "${assets_architecture[@]}" "$guest_stage/assets" "$guest_linux_dir/linux-$guest_linux_version" | tail -n 1)
+say "proving the guest's files change only with the guest's crates on $architecture"
+"$repo/guest/init/try/steady" "${assets_architecture[@]}" "$guest_stage/assets" "$guest_linux_dir/linux-$guest_linux_version"
 
-firmware_cache="$target_dir/release-cache/firmware-$arch.fd"
-firmware_sha256=$("$repo/guest/firmware" "$firmware_cache")
+# The UEFI firmware is x86_64's: a machine on arm64 boots its kernel directly, and has no efi boot yet.
+firmware="none"
+if [ "$arch" = x86_64 ]; then
+firmware="firmware $firmware_sha256"
+firmware_cache="$target_dir/release-cache/firmware.fd"
+mkdir -p "$(dirname "$firmware_cache")"
+if ! { [ -f "$firmware_cache" ] && echo "$firmware_sha256  $firmware_cache" | sha256sum --check --quiet; }; then
+    say "downloading pinned UEFI firmware"
+    curl -fsSL --retry 3 -o "$firmware_cache.part" "$firmware_url"
+    echo "$firmware_sha256  $firmware_cache.part" | sha256sum --check --quiet
+    mv "$firmware_cache.part" "$firmware_cache"
+fi
 install -m 0644 "$firmware_cache" "$guest_stage/firmware.fd"
+fi
 printf 'VIRTAX_GUEST_LIBRARY=%s\n' "$guest_library" >"$guest_stage/manifest"
 
 # What the guest's files are built from, and the files themselves, as one
@@ -142,7 +206,7 @@ printf 'VIRTAX_GUEST_LIBRARY=%s\n' "$guest_library" >"$guest_stage/manifest"
 # source must give the same files, and when the files differ the release says
 # why (guest_change in manifest.json).
 say "comparing the guest with the release before"
-guest_source=$("$repo/guest/init/try/source" "firmware $firmware_sha256")
+guest_source=$("$repo/guest/init/try/source" "$firmware")
 guest_files=$(cd "$guest_stage" && find . -type f ! -name manifest -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -d' ' -f1)
 before=${VIRTAX_RELEASE_BEFORE:-$(curl -fsS --retry 3 "$releases/releases/latest")} ||
     { echo "release: cannot read $releases/releases/latest to compare the guest with the release before (VIRTAX_RELEASE_BEFORE names it, or none)" >&2; exit 1; }
@@ -160,12 +224,19 @@ if [ -n "$before_commit" ] && { git cat-file -e "$before_commit^{commit}" 2>/dev
     # shellcheck disable=SC2046
     changed=$(git diff --name-only "$before_commit" "$commit" -- $("$repo/guest/init/try/source" --paths) | paste -sd ' ' -)
 fi
-guest_change=$(python3 - "$before" "$before_manifest" "$guest_source" "$guest_files" "$guest_library" "$changed" <<'PYTHON'
+guest_change=$(python3 - "$before" "$before_manifest" "$guest_source" "$guest_files" "$guest_library" "$changed" "$architecture" <<'PYTHON'
 import json, sys
-before, manifest, source, files, library, changed = sys.argv[1:]
+before, manifest, source, files, library, changed, architecture = sys.argv[1:]
 was = json.load(open(manifest))
+# A release before says its guests by architecture, or says x86-64's alone at its top.
+if "architectures" in was:
+    was = was["architectures"].get(architecture)
+elif architecture != "x86-64":
+    was = None
 if before == "none":
     print("no release before is compared")
+elif was is None:
+    print("%s carried no guest for %s" % (before, architecture))
 elif "guest_files" not in was:
     if was.get("guest_library") == library:
         print("the same library as %s, which names no guest files" % before)
@@ -192,6 +263,7 @@ tar -C "$guest_stage" -czf "$out/virtax-guest-$arch.tar.gz" .
 # The guest kernel is GPL-2.0-only: its source goes beside every release, the very tarball the build used (its sha256
 # checked again against the pin of guest/linux/build at this commit), with the configuration and the script it was
 # built with.
+if [ "$whole" = yes ]; then
 say "packaging virtax-guest-linux-source.tar, the guest kernel's source"
 linux_sha256=$(git show HEAD:guest/linux/build | sed -n 's/^sha256=//p')
 linux_archive="$guest_linux_dir/linux-$guest_linux_version.tar.xz"
@@ -200,11 +272,14 @@ echo "$linux_sha256  $linux_archive" | sha256sum --check --quiet ||
 linux_stage="$scratch/linux-source"
 mkdir -p "$linux_stage/guest/linux"
 install -m 0644 "$linux_archive" "$linux_stage/linux-$guest_linux_version.tar.xz"
-for fragment in config config.x86_64 config.aarch64; do
-    git show "HEAD:guest/linux/$fragment" >"$linux_stage/guest/linux/$fragment"
-    chmod 0644 "$linux_stage/guest/linux/$fragment"
-done
+git show HEAD:guest/linux/config >"$linux_stage/guest/linux/config"
 git show HEAD:guest/linux/build >"$linux_stage/guest/linux/build"
+chmod 0644 "$linux_stage/guest/linux/config"
+# arm64's Image is built from the same tarball with a fragment of its own, which goes beside it.
+if git cat-file -e HEAD:guest/linux/config-arm64 2>/dev/null; then
+    git show HEAD:guest/linux/config-arm64 >"$linux_stage/guest/linux/config-arm64"
+    chmod 0644 "$linux_stage/guest/linux/config-arm64"
+fi
 chmod 0755 "$linux_stage/guest/linux/build"
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$linux_stage" \
     -cf "$out/virtax-guest-linux-source.tar" "linux-$guest_linux_version.tar.xz" guest
@@ -214,12 +289,10 @@ tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$linux_stage"
 # release/guest-libraries, goes beside every release too.
 say "packaging virtax-guest-libraries-source.tar, the source of the guest's C and runtime libraries"
 guest_libraries_cache="$target_dir/release-cache/guest-libraries"
-pins=$scratch/pins
-"$here/guest-libraries-for" "$arch" <"$here/guest-libraries" >"$pins"
-"$here/guest-libraries-fetch" "$pins" "$guest_libraries_cache" source >"$scratch/sources"
-mapfile -t guest_libraries_source <"$scratch/sources"
+mapfile -t guest_libraries_source < <("$here/guest-libraries-fetch" "$here/guest-libraries" "$guest_libraries_cache" source)
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$guest_libraries_cache" \
     -cf "$out/virtax-guest-libraries-source.tar" "${guest_libraries_source[@]##*/}"
+fi
 
 say "packaging vx and virtax-install for linux-$arch"
 cli_stage="$scratch/cli"
@@ -228,6 +301,44 @@ install -m 0755 "$bin_dir/vx" "$cli_stage/vx"
 "$here/license-files" "$cli_stage"
 tar -C "$cli_stage" -czf "$out/vx-linux-$arch.tar.gz" vx LICENSE LICENSES NOTICE
 install -m 0755 "$bin_dir/virtax-install" "$out/virtax-install-linux-$arch"
+
+# What this architecture's files are, for manifest.json (release/assemble): the same cluster build and rules on every
+# architecture, as the build id hashes the sources alone.
+glibc=$("$here/glibc-needed" "${server_stage:?}"/bin/*)
+[ -n "$glibc" ] || { echo "release: the programs say no version of the C library they need" >&2; exit 1; }
+say "the programs need glibc $glibc or later"
+mkdir -p "$parts"
+python3 - "$parts/$arch.json" "$architecture" "$arch" "$kernel_image" "$cluster" "$applies" "$commit" "$guest_library" \
+    "$guest_source" "$guest_files" "$guest_change" "$glibc" "$firmware" <<'PYTHON'
+import json, sys
+path, architecture, arch, kernel, cluster, applies, commit, library, source, files, change, glibc, firmware = sys.argv[1:]
+part = {
+    "architecture": architecture,
+    "cluster": cluster,
+    "applies": json.loads(applies),
+    "commit": commit,
+    "server": "virtax-server-linux-%s.tar.gz" % arch,
+    "guest": "virtax-guest-%s.tar.gz" % arch,
+    "guest_kernel": kernel,
+    "guest_firmware": firmware != "none",
+    "guest_library": library,
+    "guest_source": source,
+    "guest_files": files,
+    "guest_change": change,
+    "glibc": glibc,
+    "vx": "vx-linux-%s.tar.gz" % arch,
+    "installer": "virtax-install-linux-%s" % arch,
+}
+with open(path, "w") as f:
+    json.dump(part, f, indent=2)
+    f.write("\n")
+PYTHON
+
+if [ "$whole" = no ]; then
+    say "done: $architecture's files in $out, its part in $parts/$arch.json (release/assemble adds it to the release)"
+    ls -lh "$out"
+    exit 0
+fi
 
 say "packaging virtax (TypeScript)"
 "$here/build-sdk" "$version"
@@ -242,21 +353,13 @@ say "packaging virtax, the Rust SDK"
 say "writing manifest.json and SHA256SUMS"
 # The branch the build is made from (main for a release; a preview's own branch, which its version names).
 source_ref=$("$here/preview" source-ref "$version" "${VIRTAX_SOURCE_REF:-$(git rev-parse --abbrev-ref HEAD)}")
-# The C library every node's host needs at the least, read from the programs themselves.
-glibc=$("$here/glibc-needed" "${server_stage:?}"/bin/*)
-[ -n "$glibc" ] || { echo "release: the programs say no version of the C library they need" >&2; exit 1; }
-say "the programs need glibc $glibc or later"
-VIRTAX_LINUX_ARCH=$arch VIRTAX_GLIBC=$glibc VIRTAX_APPLIES=$applies "$here/manifest" "$out/manifest.json" "$version" "$commit" "$source_ref" "$cluster" \
+# The C library every node's host needs at the least, read from the programs themselves (above).
+VIRTAX_GLIBC=$glibc VIRTAX_APPLIES=$applies VIRTAX_HOST_MODULE_SOURCE_ARM64=$host_module_source_arm64 "$here/manifest" "$out/manifest.json" "$version" "$commit" "$source_ref" "$cluster" \
     "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "$host_module_deb"
 
-(
-    cd "$out"
-    rm -f SHA256SUMS
-    for file in *; do
-        [ -f "$file" ] || continue
-        sha256sum "$file"
-    done | LC_ALL=C sort -k2 >SHA256SUMS
-)
+# What each architecture built here carries, into manifest.json, and SHA256SUMS over every file; the workflow runs it
+# again once aarch64's files are in.
+"$here/assemble" "$out" "$parts/$arch.json"
 
 say "proving every archive and package carries the license texts, and the guest kernel's source is beside them"
 # What release/published-files traces each SDK package's files to, and the binary packages the guest's libraries are
@@ -266,7 +369,9 @@ check_dir="$repo/dist/check-$version"
 rm -rf "$check_dir"
 mkdir -p "$check_dir/guest-libraries"
 "$here/published-files" --sources >"$check_dir/package-sources.json"
-"$here/guest-libraries-fetch" "$pins" "$guest_libraries_cache" binary | xargs -d '\n' cp -t "$check_dir/guest-libraries"
+for pins in "$here/guest-libraries" "$here/guest-libraries-aarch64"; do
+    "$here/guest-libraries-fetch" "$pins" "$guest_libraries_cache" binary | xargs -d '\n' cp -t "$check_dir/guest-libraries"
+done
 VIRTAX_GUEST_LIBRARIES_CACHE=$check_dir/guest-libraries "$here/carries-licenses" --sources "$check_dir/package-sources.json" "$out"
 
 say "done: $out"

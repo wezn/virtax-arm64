@@ -143,9 +143,10 @@ struct Rig {
 }
 
 fn rig() -> Rig {
+    let vm = crate::vm::arch::machine_for_tests();
     let maker = Maker {
         joins: Arc::default(),
-        routes: Arc::new(Routes::new(vm_with_irqchip()).expect("routes")),
+        routes: Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes")),
         windows: Arc::new(Windows(Vec::new())),
         guest: vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)])
             .expect("memory"),

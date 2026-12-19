@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { ImageName } from "@/api/types/images";
+import type { Architecture } from "@/api/types/machine";
 import type { CredentialId, Described, Disk, DiskId } from "@/api/types/model";
 import { failed, type Failure } from "@/kit/failure";
 import { Form } from "@/ui/form";
@@ -27,6 +28,7 @@ export function NewDisk({ from, made, close: leave = close }: { from?: { copy: D
   const [image, setImage] = useState("");
   const [signIn, setSignIn] = useState(false);
   const [credential, setCredential] = useState<CredentialId | undefined>(undefined);
+  const [architecture, setArchitecture] = useState<Architecture | undefined>(undefined);
   const [url, setUrl] = useState("");
   const [original, setOriginal] = useState<DiskId | undefined>(from?.copy);
   const [described, setDescribed] = useState<Described>({});
@@ -40,6 +42,7 @@ export function NewDisk({ from, made, close: leave = close }: { from?: { copy: D
     image !== "" ||
     signIn ||
     credential !== undefined ||
+    architecture !== undefined ||
     url !== "" ||
     original !== from?.copy ||
     Boolean(described.name) ||
@@ -71,6 +74,7 @@ export function NewDisk({ from, made, close: leave = close }: { from?: { copy: D
           ? await api.disk.fromImage({
               image: image as ImageName,
               credentials: credential,
+              architecture,
               ...described,
             })
           : origin === "url"
@@ -113,6 +117,18 @@ export function NewDisk({ from, made, close: leave = close }: { from?: { copy: D
             <div className="flex flex-col gap-l">
               <TextField label="Image" holds={image} set={setImage} example="docker.io/library/nginx:1.27" mono hint="In the usual registry format." />
               <CredentialField image={image} shown={signIn} show={setSignIn} chosen={credential} choose={setCredential} />
+              <SelectField<Architecture>
+                label="Architecture"
+                shape="segments"
+                none="The cluster's choice"
+                options={[
+                  { value: "x86-64", label: "x86-64" },
+                  { value: "arm64", label: "arm64" },
+                ]}
+                chosen={architecture}
+                choose={setArchitecture}
+                hint="Which of the image's variants the disk holds. A machine that boots from it runs only on workers of it."
+              />
             </div>
           </Section>
         )}

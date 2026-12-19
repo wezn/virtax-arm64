@@ -223,6 +223,7 @@ async fn started_again(paused: bool, kept_arriving: bool, settle: Duration) -> (
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;

@@ -78,9 +78,53 @@ async fn nodes_list_controls_then_members_by_name() {
         .filter_map(|line| line.split_whitespace().next())
         .collect();
     assert_eq!(names, ["NAME", "c-1", "c-2", "i-1", "w-1", "w-2"]);
+    assert_eq!(
+        listed.lines().next(),
+        Some(
+            "NAME  KIND     ARCHITECTURE  INTERRUPT CONTROLLERS  ADDRESS      MEMBERSHIP  PLACEMENT  HEALTH  BUILD  RULES"
+        )
+    );
+    let lines: Vec<&str> = listed.lines().collect();
+    for (line, why) in [
+        (
+            "c-1   control  x86-64                               127.42.0.1",
+            "a control node shows its architecture, never interrupt controllers",
+        ),
+        (
+            "c-2   control                                       10.0.0.2",
+            "a node that has not said shows neither",
+        ),
+        (
+            "i-1   ingress  arm64                                i-1.example  serving                alive",
+            "an ingress node shows none, whatever its host gives",
+        ),
+        (
+            "w-1   worker   arm64         gic-v3, gic-v2         w-1.example  serving     included   alive",
+            "an arm64 worker shows what it gives, joined with a comma and a space",
+        ),
+        (
+            "w-2   worker                                        w-2.example  draining    excluded   alive",
+            "a worker that has not said shows neither",
+        ),
+    ] {
+        assert!(lines.contains(&line), "{why}: {listed}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_shows_its_architecture_when_it_has_said_one() {
+    let fake = serve("127.42.0.41").await;
+    let output = fake.vx(&["node", "get", "w-5"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert!(
-        listed.contains("w-2   worker   w-2.example  draining    excluded   alive"),
-        "{listed}"
+        text(&output.stdout).starts_with("                 Name: w-5\n                 Kind: worker\n         Architecture: arm64\nInterrupt controllers: gic-v2\n              Address: w-5.example\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = fake.vx(&["node", "get", "w-1"]).await;
+    assert!(
+        !text(&output.stdout).contains("Architecture"),
+        "a worker that has not said has no such line"
     );
 }
 

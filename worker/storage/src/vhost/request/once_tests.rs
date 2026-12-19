@@ -109,7 +109,14 @@ fn a_header_changed_after_the_request_is_taken_cannot_get_a_write_past_the_room_
         assert_eq!(taken.order(), Order::Goes, "a read does not wait for room");
         header(&memory, changed_to);
         let disk = Noted::default();
-        let _ = handle(&memory, &disk, &[0; ID_BYTES], &descriptors, taken);
+        let _ = handle(
+            &memory,
+            &super::super::Mapped::default(),
+            &disk,
+            &[0; ID_BYTES],
+            &descriptors,
+            taken,
+        );
         assert!(
             !disk
                 .asked()
@@ -132,7 +139,14 @@ fn a_write_held_for_room_is_served_as_the_write_it_was_taken_as() {
     assert_eq!(taken.order(), Order::Changes { flush: false });
     header(&memory, IN);
     let disk = Noted::default();
-    let answer = handle(&memory, &disk, &[0; ID_BYTES], &descriptors, taken);
+    let answer = handle(
+        &memory,
+        &super::super::Mapped::default(),
+        &disk,
+        &[0; ID_BYTES],
+        &descriptors,
+        taken,
+    );
     assert_eq!(disk.asked(), ["write"]);
     assert_eq!(status(&memory), 0, "done");
     assert_eq!(answer.written, 1, "the status byte alone");
@@ -152,8 +166,35 @@ fn a_header_left_alone_is_served_as_it_says() {
         let taken = asked(&memory, &descriptors);
         assert_eq!(taken.order(), order);
         let disk = Noted::default();
-        let _ = handle(&memory, &disk, &[0; ID_BYTES], &descriptors, taken);
+        let _ = handle(
+            &memory,
+            &super::super::Mapped::default(),
+            &disk,
+            &[0; ID_BYTES],
+            &descriptors,
+            taken,
+        );
         assert_eq!(disk.asked(), [served]);
         assert_eq!(status(&memory), 0);
     }
+}
+
+/// A write carried out once its session's memory is let go writes nothing to
+/// the disk: what that memory holds is the storage server's own, not the
+/// machine's.
+#[test]
+fn a_write_whose_memory_is_let_go_writes_nothing() {
+    let memory = memory();
+    let descriptors = shaped_as_a_write();
+    header(&memory, OUT);
+    let taken = asked(&memory, &descriptors);
+    let mapped = super::super::Mapped::default();
+    mapped.let_go();
+    let disk = Noted::default();
+    let _ = handle(&memory, &mapped, &disk, &[0; ID_BYTES], &descriptors, taken);
+    assert!(
+        !disk.asked().contains(&"write"),
+        "the disk was asked {:?}",
+        disk.asked()
+    );
 }

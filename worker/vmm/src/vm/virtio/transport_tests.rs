@@ -127,7 +127,8 @@ fn transport_of(
     failing: &Arc<AtomicBool>,
     memory: GuestMemoryMmap,
 ) -> Transport {
-    let routes = Arc::new(Routes::new(crate::vm::vm_with_irqchip()).expect("routes"));
+    let vm = crate::vm::arch::machine_for_tests();
+    let routes = Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes"));
     Transport::new(
         label,
         Box::new(Taking {
@@ -138,7 +139,7 @@ fn transport_of(
         Arc::new(Windows(Vec::new())),
         memory,
         0xe000_0000,
-        8,
+        0,
     )
     .expect("a transport")
 }
@@ -360,7 +361,8 @@ impl Backend for Remembering {
 }
 
 fn remembering(memory: &GuestMemoryMmap, refusing: bool) -> (Transport, Starts) {
-    let routes = Arc::new(Routes::new(crate::vm::vm_with_irqchip()).expect("routes"));
+    let vm = crate::vm::arch::machine_for_tests();
+    let routes = Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes"));
     let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
     let device = Transport::new(
         Label {
@@ -375,7 +377,7 @@ fn remembering(memory: &GuestMemoryMmap, refusing: bool) -> (Transport, Starts) 
         Arc::new(Windows(Vec::new())),
         memory.clone(),
         0xe000_0000,
-        8,
+        0,
     )
     .expect("a transport");
     (device, starts)

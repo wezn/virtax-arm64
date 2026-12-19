@@ -258,7 +258,7 @@ impl Service for Api {
             environment: request.environment,
         }))
         .await
-        .map(Response::new)
+        .map(crate::answered::answer)
     }
 
     async fn services(
@@ -273,6 +273,6 @@ impl Service for Api {
             services: request.services,
         }))
         .await
-        .map(Response::new)
+        .map(crate::answered::answer)
     }
 }

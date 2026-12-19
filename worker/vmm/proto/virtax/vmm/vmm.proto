@@ -3,6 +3,7 @@ syntax = "proto3";
 package virtax.vmm;
 
 import "virtax/machine/machine.proto";
+import "virtax/vmm/saved.proto";
 
 service Vmm {
   rpc Holding(HoldingRequest) returns (HoldingAnswer);
@@ -44,7 +45,11 @@ message TelemetryBatch {
 
 message HoldingRequest {}
 
-message Spare {}
+message Spare {
+  // arm64: every interrupt controller this host's KVM gives a machine, as the
+  // vmm finds it by asking KVM to make each in test; none on x86-64.
+  repeated virtax.vmm.saved.InterruptController interrupt_controllers = 1;
+}
 
 message Busy {
   virtax.machine.Machine holding = 1;
@@ -152,6 +157,9 @@ message Fittings {
   optional Saved state = 6;
   optional Assets assets = 7;
   optional Seen seen = 8;
+  // arm64: the machine's interrupt controller; unset is gic-v3, as every
+  // arm64 machine had before. A vmm refuses one its host's KVM does not give.
+  virtax.vmm.saved.InterruptController interrupt_controller = 9;
 }
 
 message TakeRequest {
@@ -251,6 +259,12 @@ message Seen {
 }
 
 // This host's processors lack what the machine's processors show it.
+// An unplug the machine's guest did not let go of in time (arm64): the device
+// stays the machine's, whole, and may be asked for again.
+message NotGivenUp {
+  string name = 1;
+}
+
 message CannotShow {
   // Each thing the machine was shown that this host cannot show.
   repeated string lacks = 1;

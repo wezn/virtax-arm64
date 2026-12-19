@@ -1,4 +1,7 @@
 mod channel;
+#[cfg(feature = "testing")]
+pub mod ending;
+mod inflight;
 mod mapped;
 mod queue;
 mod request;
@@ -35,7 +38,7 @@ use request::{LARGEST, SECTOR};
 use workers::Workers;
 
 pub use channel::Channel;
-pub use mapped::Mapped;
+pub use mapped::{Landing, Mapped};
 use room::Gate;
 pub use room::{BUDGET, FileSystem, Free, Room, Watcher};
 
@@ -120,6 +123,7 @@ fn protocol_features() -> VhostUserProtocolFeatures {
         | VhostUserProtocolFeatures::CONFIG
         | VhostUserProtocolFeatures::REPLY_ACK
         | VhostUserProtocolFeatures::BACKEND_REQ
+        | VhostUserProtocolFeatures::INFLIGHT_SHMFD
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -172,6 +176,13 @@ pub struct Device<B> {
     protocol: VhostUserProtocolFeatures,
     memory: Option<Memory>,
     slots: Vec<Slot>,
+    /// Whether this session has waited for the writes of the volume's
+    /// sessions before it to reach the disk: once, before its first ring.
+    landed: bool,
+    volume: String,
+    /// The vmm's region of what is in flight, for this session: none for a
+    /// vmm that gives none, which is served as before.
+    inflight: Option<Arc<inflight::Region>>,
 }
 
 fn queue_error(error: impl std::fmt::Display) -> Error {
@@ -185,8 +196,10 @@ impl<B: Block> Device<B> {
         queues: u16,
         gate: Arc<Gate>,
         mapped: Arc<Mapped>,
+        volume: String,
     ) -> std::io::Result<Self> {
         Ok(Self {
+            volume,
             disk,
             id,
             workers: Arc::new(Workers::new(IO_THREADS)?),
@@ -196,6 +209,8 @@ impl<B: Block> Device<B> {
             protocol: VhostUserProtocolFeatures::empty(),
             memory: None,
             slots: (0..queues).map(|_| Slot::default()).collect(),
+            landed: false,
+            inflight: None,
         })
     }
 
@@ -244,6 +259,7 @@ impl<B: Block> Device<B> {
             memory,
             workers: self.workers.clone(),
             gate: self.gate.clone(),
+            mapped: self.mapped.clone(),
         };
         let Some(slot) = self.slots.get_mut(index) else {
             return Err(Error::InvalidParam);
@@ -257,6 +273,17 @@ impl<B: Block> Device<B> {
         ) else {
             return Ok(());
         };
+        let tracked = self
+            .inflight
+            .as_ref()
+            .and_then(|region| region.queue(index, slot.size));
+        if self.inflight.is_some() && tracked.is_none() {
+            tracing::error!(
+                queue = index,
+                size = slot.size,
+                "the vmm's region of what is in flight does not track this ring (another number of queues or ring size): what this ring has in flight is not kept across a reconnect"
+            );
+        }
         let mut queue = Queue::new(QUEUE_SIZE).map_err(queue_error)?;
         queue.set_size(slot.size);
         queue
@@ -277,9 +304,57 @@ impl<B: Block> Device<B> {
         {
             return Err(Error::InvalidParam);
         }
+        // With the vmm's region, the ring goes on from what the machine's
+        // memory says was answered, and what the region marks in flight is
+        // taken again, in the order it was first taken.
+        let tracking = match tracked {
+            Some(tracked) => {
+                let used = queue
+                    .used_idx(
+                        serving.memory.as_ref(),
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .map_err(queue_error)?
+                    .0;
+                let recovered = tracked.recover(used);
+                if slot.base != used {
+                    tracing::warn!(
+                        queue = index,
+                        base = slot.base,
+                        used,
+                        "the base the vmm set is not the ring's used index; the ring goes on from the used index and the region"
+                    );
+                }
+                if !recovered.heads.is_empty() {
+                    tracing::info!(
+                        queue = index,
+                        again = recovered.heads.len(),
+                        used,
+                        "requests in flight when the last session ended are taken again"
+                    );
+                }
+                queue.set_next_avail(recovered.next_avail);
+                queue.set_next_used(used);
+                Some(queue::Tracking {
+                    tracked,
+                    again: recovered.heads,
+                    counter: recovered.counter,
+                })
+            }
+            None => None,
+        };
         let kick = kick.try_clone().map_err(Error::ReqHandlerError)?;
+        if !self.landed {
+            if !self.mapped.wait_landed(&self.volume) {
+                tracing::warn!(volume = %self.volume, "the session ended while it waited for the writes of the one before to reach the disk: its rings are not started");
+                return Err(Error::InvalidOperation(
+                    "the session ended before the volume's earlier writes reached its disk",
+                ));
+            }
+            self.landed = true;
+        }
         slot.running = Some(
-            Running::start(index, queue, kick, slot.call.clone(), serving)
+            Running::start(index, queue, kick, slot.call.clone(), serving, tracking)
                 .map_err(Error::ReqHandlerError)?,
         );
         self.mapped.ring_started();
@@ -517,15 +592,37 @@ impl<B: Block> VhostUserBackendReqHandlerMut for Device<B> {
         Err(Error::InvalidOperation("no shared objects"))
     }
 
-    fn get_inflight_fd(
-        &mut self,
-        _inflight: &VhostUserInflight,
-    ) -> Result<(VhostUserInflight, File)> {
-        Err(Error::InvalidOperation("no inflight memory"))
+    fn get_inflight_fd(&mut self, asked: &VhostUserInflight) -> Result<(VhostUserInflight, File)> {
+        let most = u16::try_from(self.slots.len()).unwrap_or(u16::MAX);
+        inflight::make(asked.num_queues, asked.queue_size, most).map_err(|refused| {
+            tracing::error!(%refused, "no region of what is in flight is made for the vmm; its sessions go on without one");
+            Error::InvalidParam
+        })
     }
 
-    fn set_inflight_fd(&mut self, _inflight: &VhostUserInflight, _file: File) -> Result<()> {
-        Err(Error::InvalidOperation("no inflight memory"))
+    fn set_inflight_fd(&mut self, given: &VhostUserInflight, file: File) -> Result<()> {
+        if let (Some(held), Ok(identity)) = (&self.inflight, inflight::identity(&file))
+            && held.identity() == identity
+        {
+            return Ok(());
+        }
+        let most = u16::try_from(self.slots.len()).unwrap_or(u16::MAX);
+        match inflight::Region::take(given, file, most) {
+            Ok(region) => {
+                tracing::info!(
+                    queues = given.num_queues,
+                    size = given.queue_size,
+                    "the vmm's region of what is in flight is taken"
+                );
+                self.inflight = Some(Arc::new(region));
+                Ok(())
+            }
+            Err(refused) => {
+                tracing::error!(%refused, "the storage server refuses the vmm's region of what is in flight; this session goes on without it");
+                self.inflight = None;
+                Err(Error::InvalidParam)
+            }
+        }
     }
 
     fn get_max_mem_slots(&mut self) -> Result<u64> {
@@ -623,6 +720,7 @@ pub fn serve<B: Block>(
         queues,
         gate,
         mapped.clone(),
+        volume.to_owned(),
     )?));
     let mut handler = BackendReqHandler::from_stream(stream, device.clone());
     let outcome = loop {

@@ -35,7 +35,7 @@ use crate::ids::{
     CertificateId, CredentialId, DiskId, GatewayId, HostId, IssuerName, KeyId, MachineId,
     NetworkId, NodeName, PointId, PortId, RangeName, SshKeyId, StoreId, ZoneId,
 };
-use crate::machine::{Most, Phase, SecretRef};
+use crate::machine::{Architecture, InterruptController, Lacking, Most, Phase, SecretRef};
 use crate::units::Bytes;
 use crate::words::words;
 use crate::zones::RecordKind;
@@ -409,6 +409,18 @@ pub enum Invalid {
         /// What was given, in milliseconds.
         held_still_at_most: i64,
     },
+    /// A machine with a gic-v2 has at most 8 processors: it was asked for more, to start with or as the most it may be
+    /// grown to. Nothing was made.
+    GicV2Processors {
+        /// The processors asked.
+        cpus: u32,
+    },
+    /// Only an arm64 machine has an interrupt controller to choose: one was said for a machine of another
+    /// architecture. Nothing was made.
+    NoInterruptControllerThere {
+        /// The machine's architecture.
+        architecture: Architecture,
+    },
     /// This is not a number a fabric knows a routed network by: not a whole number from 1 to 16777215.
     NotAVni {
         /// The number given.
@@ -548,6 +560,10 @@ impl Invalid {
             }
             Self::NotIssued { .. } => "only a certificate from an issuer can be got anew",
             Self::NotASpan { .. } => "the longest a machine may be held still is more than nothing",
+            Self::GicV2Processors { .. } => "a machine with a gic-v2 has at most 8 processors",
+            Self::NoInterruptControllerThere { .. } => {
+                "only an arm64 machine has an interrupt controller to choose"
+            }
             Self::NotAVni { .. } => "this is not a number a fabric knows a routed network by",
             Self::NotATarget { .. } => "this is not a route target",
             Self::NoTargets { .. } => {
@@ -670,6 +686,10 @@ impl fmt::Display for Invalid {
                 "held still at most",
                 format_args!("{held_still_at_most} ms"),
             ),
+            Self::GicV2Processors { cpus } => Said::new(self.reason()).field("cpus", cpus),
+            Self::NoInterruptControllerThere { architecture } => {
+                Said::new(self.reason()).field("architecture", architecture)
+            }
             Self::NotAVni { vni } => Said::new(self.reason()).field("vni", vni),
             Self::NotATarget { target } => Said::new(self.reason()).field("target", target),
             Self::NoTargets { missing } => Said::new(self.reason()).field("missing", missing),
@@ -1041,6 +1061,16 @@ pub enum Conflict {
         /// Its net.
         net: String,
     },
+    /// The boot disk is of another architecture than the machine: an efi machine said to be of another architecture
+    /// than its boot disk, or a machine made from a point with a boot disk of another architecture than the point's.
+    OtherArchitecture {
+        /// The boot disk.
+        disk: DiskId,
+        /// The boot disk's architecture.
+        disk_architecture: Architecture,
+        /// The machine's.
+        machine: Architecture,
+    },
     /// The worker the machine is on has no endpoint in the fabric with a session up.
     NoEndpointThere {
         /// The worker.
@@ -1246,6 +1276,9 @@ impl Conflict {
             Self::NotConnected { .. } => {
                 "the network is not connected to anything outside the cluster"
             }
+            Self::OtherArchitecture { .. } => {
+                "the boot disk is of another architecture than the machine"
+            }
             Self::NetConnected { .. } => {
                 "the net is on a connected network, which the outside reaches through the fabric it is connected to"
             }
@@ -1332,6 +1365,14 @@ impl fmt::Display for Conflict {
             Self::NetworkInUse { network } | Self::NotConnected { network } => {
                 Said::new(self.reason()).field("network", network)
             }
+            Self::OtherArchitecture {
+                disk,
+                disk_architecture,
+                machine,
+            } => Said::new(self.reason())
+                .field("disk", disk)
+                .field("disk architecture", disk_architecture)
+                .field("machine", machine),
             Self::NetConnected { machine, net } => Said::new(self.reason())
                 .field("machine", machine)
                 .field("net", net),
@@ -1418,6 +1459,9 @@ pub enum Exhausted {
         /// connected networks; of one named worker, that its host has no such endpoint, or that its build does not
         /// know connected networks.
         why: Option<String>,
+        /// For a worker named outright, what it lacks of what the machine needs; empty when it covers the machine
+        /// and something else keeps it out.
+        lacks: Vec<Lacking>,
     },
     /// No address of the machines' block is free.
     NoAddressFree {
@@ -1463,7 +1507,14 @@ impl Exhausted {
 impl fmt::Display for Exhausted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoRoom { why } => Said::new(self.reason()).maybe("why", why.as_ref()),
+            Self::NoRoom { why, lacks } => {
+                Said::new(self.reason()).maybe("why", why.as_ref()).maybe(
+                    "lacks",
+                    (!lacks.is_empty())
+                        .then(|| lacks.iter().map(lacking).collect::<Vec<_>>().join(", "))
+                        .as_ref(),
+                )
+            }
             Self::NoAddressFree { block } => Said::new(self.reason()).field("block", block),
             Self::PoolFull => Said::new(self.reason()),
             Self::NoFreePort { address } => {
@@ -1611,6 +1662,12 @@ pub enum Unavailable {
     },
     /// The configuration names no provider to sign in with.
     NoProvider,
+    /// Efi machines of this architecture are not there yet: the firmware for them is not part of virtax. Nothing was
+    /// made.
+    NoFirmwareThere {
+        /// The machine's architecture.
+        architecture: Architecture,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -1645,6 +1702,9 @@ impl Unavailable {
             }
             Self::IoError { .. } => "the disk under the file system failed",
             Self::NoProvider { .. } => "the configuration names no provider to sign in with",
+            Self::NoFirmwareThere { .. } => {
+                "efi machines of arm64 are not there yet: the firmware for them is not part of virtax"
+            }
             Self::Other { reason, .. } => reason,
         }
     }
@@ -1681,6 +1741,9 @@ impl fmt::Display for Unavailable {
                 Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
             }
             Self::NoProvider => Said::new(self.reason()),
+            Self::NoFirmwareThere { architecture } => {
+                Said::new(self.reason()).field("architecture", architecture)
+            }
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -1748,6 +1811,38 @@ struct RpcStatus {
 
 fn decoded<M: Message + Default>(bytes: &[u8]) -> Option<M> {
     M::decode(bytes).ok()
+}
+
+/// A key a worker lacks, as the wire carries it; none for a key this build does not know.
+fn lacking_of(lacking: model::Lacking) -> Option<Lacking> {
+    match lacking.key? {
+        model::lacking::Key::Architecture(it) => Some(Lacking::Architecture {
+            has: Architecture::of_wire(it.has)?,
+            needs: Architecture::of_wire(it.needs)?,
+        }),
+        model::lacking::Key::InterruptController(it) => Some(Lacking::InterruptController {
+            has: it
+                .has
+                .into_iter()
+                .filter_map(InterruptController::of_wire)
+                .collect(),
+            needs: InterruptController::of_wire(it.needs)?,
+        }),
+    }
+}
+
+/// A key a worker lacks, in words: what it has, and what the machine needs.
+fn lacking(lacking: &Lacking) -> String {
+    match lacking {
+        Lacking::Architecture { has, needs } => format!("architecture {has}, needs {needs}"),
+        Lacking::InterruptController { has, needs } => format!(
+            "interrupt controller {}, needs {needs}",
+            has.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ),
+    }
 }
 
 fn phase(value: i32) -> Phase {
@@ -2132,7 +2227,10 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
         }
         "virtax.machine.NoRoom" => {
             let it: model::NoRoom = decoded(bytes)?;
-            Error::Exhausted(Exhausted::NoRoom { why: it.why })
+            Error::Exhausted(Exhausted::NoRoom {
+                why: it.why,
+                lacks: it.lacks.into_iter().filter_map(lacking_of).collect(),
+            })
         }
         "virtax.cluster.NoAddressFree" => {
             let it: cluster::NoAddressFree = decoded(bytes)?;
@@ -2435,6 +2533,16 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
                 held_still_at_most: it.held_still_at_most,
             })
         }
+        "virtax.machine.GicV2Processors" => {
+            let it: model::GicV2Processors = decoded(bytes)?;
+            Error::Invalid(Invalid::GicV2Processors { cpus: it.cpus })
+        }
+        "virtax.machine.NoInterruptControllerThere" => {
+            let it: model::NoInterruptControllerThere = decoded(bytes)?;
+            Error::Invalid(Invalid::NoInterruptControllerThere {
+                architecture: Architecture::of_wire(it.architecture)?,
+            })
+        }
         "virtax.machine.NotAVni" => {
             let it: model::NotAVni = decoded(bytes)?;
             Error::Invalid(Invalid::NotAVni { vni: it.vni })
@@ -2464,6 +2572,20 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
             let it: model::NotConnected = decoded(bytes)?;
             Error::Conflict(Conflict::NotConnected {
                 network: NetworkId::from(it.network),
+            })
+        }
+        "virtax.machine.OtherArchitecture" => {
+            let it: model::OtherArchitecture = decoded(bytes)?;
+            Error::Conflict(Conflict::OtherArchitecture {
+                disk: DiskId::from(it.disk.clone()),
+                disk_architecture: Architecture::of_wire(it.disk_architecture)?,
+                machine: Architecture::of_wire(it.machine)?,
+            })
+        }
+        "virtax.machine.NoFirmwareThere" => {
+            let it: model::NoFirmwareThere = decoded(bytes)?;
+            Error::Unavailable(Unavailable::NoFirmwareThere {
+                architecture: Architecture::of_wire(it.architecture)?,
             })
         }
         "virtax.machine.NetConnected" => {

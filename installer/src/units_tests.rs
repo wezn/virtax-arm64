@@ -292,3 +292,38 @@ fn as_root_a_storage_server_whose_target_comes_late_brings_the_worker_up_when_it
         std::panic::resume_unwind(panic);
     }
 }
+
+#[test]
+fn on_aarch64_the_worker_boots_the_guest_s_image_with_no_firmware() {
+    let script = include_str!("../node/install-node.sh");
+    let unit = include_str!("../node/systemd/virtax-worker.service");
+    let x86 = script
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("local x86_guest=\""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .expect("install-node.sh names x86_64's guest in the worker's unit");
+    assert!(
+        unit.contains(x86),
+        "the worker's unit names the guest as install-node.sh rewrites it on aarch64"
+    );
+    let aarch64 = unit.replace(x86, "--kernel /usr/share/virtax/guest/Image");
+    assert!(aarch64.contains("--kernel /usr/share/virtax/guest/Image "));
+    assert!(!aarch64.contains("bzImage") && !aarch64.contains("--firmware"));
+    let build = include_str!("../../release/build");
+    assert!(
+        build.contains(&format!("x86_guest=\"{x86}\""))
+            && build.contains(
+                "sed -i \"s#$x86_guest#--kernel /usr/share/virtax/guest/Image#\" \"$worker_unit\""
+            ),
+        "release/build makes aarch64's bundle carry the same unit"
+    );
+    assert!(
+        script.contains("local aarch64_guest=\"--kernel /usr/share/virtax/guest/Image \"")
+            && aarch64.contains("--kernel /usr/share/virtax/guest/Image "),
+        "the installer takes the unit aarch64's bundle carries as it is"
+    );
+    assert!(
+        script.contains("if [ \"$arch\" = x86_64 ]; then\n        ensure_amd_avic\n        ensure_intel_apicv\n    fi"),
+        "AVIC and APICv are set up on x86_64 alone"
+    );
+}

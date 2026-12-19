@@ -108,6 +108,7 @@ export function DiskSheet({ id }: { id: DiskId }) {
                 State: (one) => <DiskMark disk={one} />,
                 Frozen: (one) => (one.frozen ? "Yes: it never changes. It can be copied, but no machine can use it" : "No"),
                 "Made from image": (one) => one.says && <CopyText value={one.says.image} />,
+                Architecture: (one) => one.architecture ?? "Not said: nothing tells what it holds",
               }}
             />
           </Section>

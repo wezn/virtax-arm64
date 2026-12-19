@@ -219,8 +219,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         .with_context(|| format!("disk {} cannot be taken away", disk.name))?;
                 }
                 false if self.telling_for() > STILL_AFTER => in_use.push(disk.name.0.clone()),
+                // At debug: alter runs at every change of the state, and this
+                // holds until init lets go; past STILL_AFTER the machine says
+                // the disk is in use, once, as what it waits for.
                 false => {
-                    tracing::info!(%id, block = %disk.name, "the block leaves once init has let go of it");
+                    tracing::debug!(%id, block = %disk.name, "the block leaves once init has let go of it");
                 }
             }
         }
@@ -588,12 +591,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .running
             .as_mut()
             .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
-        let busy = running
-            .orders
-            .unplug(request)
-            .await
-            .map_err(refused("unplug a device"))?
-            .into_inner();
+        let busy = match running.orders.unplug(request).await {
+            Ok(busy) => busy.into_inner(),
+            // Gone already: the machine let it go late, after an unplug its
+            // vmm answered NotGivenUp. The unplug is done.
+            Err(status)
+                if virtax_program::failure_detail::<machine::NoSuchDevice>(
+                    &status,
+                    "virtax.machine.NoSuchDevice",
+                )
+                .is_some() =>
+            {
+                tracing::info!(%id, "the machine no longer has the device: its unplug is done");
+                match device {
+                    Device::Block(disk) => running.has.blocks.retain(|held| held.name != disk.name),
+                    Device::Net(net) => running.has.nets.retain(|held| held.name != net.name),
+                }
+                return Ok(());
+            }
+            Err(status) => return Err(refused("unplug a device")(status)),
+        };
         running.phase = phase(busy.phase)?;
         running.has = busy.holding.as_ref().map(Has::from).unwrap_or_default();
         Ok(())
@@ -622,6 +639,7 @@ mod moving_tests {
     #[test]
     fn a_machine_that_moves_is_not_resized_until_its_move_is_over() {
         let mut machine = Machine {
+            interrupt_controller: crate::state::InterruptController::GicV3,
             most: None,
             shape: crate::state::Shape {
                 cpus: 2,

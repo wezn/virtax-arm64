@@ -7,16 +7,18 @@
 # that Zig writes out of the module's Zig, written here with the words of
 # worker/kernel/zig-as-c, as the module's build writes it. No kernel is needed.
 #   release/build-host-dkms <version> <out directory>
-# It prints the sha256 of the source the packages carry (source.sha256 in it),
-# which release/module-passed must hold a pass of the module's gate for.
+# It prints the sha256 of the x86-64 source the packages carry (source.sha256 in
+# it), which release/module-passed must hold a pass of the module's gate for;
+# given a sources file, it writes there each architecture's sha256, one a line
+# ("x86-64 <sha256>", "arm64 <sha256>": arm64/source.sha256's).
 set -euo pipefail
 shopt -s inherit_errexit
 
-if [ $# -ne 2 ]; then
-    echo "usage: release/build-host-dkms <version> <out directory>" >&2
+if [ $# -lt 2 ] || [ $# -gt 3 ]; then
+    echo "usage: release/build-host-dkms <version> <out directory> [<sources file>]" >&2
     exit 2
 fi
-version=$1 out=$2
+version=$1 out=$2 sources=${3:-}
 mkdir -p "$out"
 here=$(cd "$(dirname "$0")" && pwd)
 dkms="$here/../worker/kernel/dkms"
@@ -65,7 +67,28 @@ if [ -z "$zig_wanted" ] || [ "$(zig version)" != "$zig_wanted" ]; then
     echo "release/build-host-dkms: zig-kernel/zig.h is the one of zig ${zig_wanted:-unknown}, and the zig here is $(zig version): the module's Zig is written out as C only by zig ${zig_wanted:-unknown}" >&2
     exit 1
 fi
-"$kernel/write-zig-c" "$scratch/host.c"
+# write_c WORDS OUT: the module's Zig written out as C by the words of WORDS into OUT, twice, each time with a cache of
+# its own, and refused when the two differ: the source's identity, which decides on every worker whether its module is
+# swapped, must be the same for the same source.
+write_c() {
+    local words=$1 into=$2 first second
+    mapfile -t zig_as_c < <(grep -v '^#' "$words" | tr -s ' \t' '\n' | sed '/^$/d')
+    for attempt in 1 2; do
+        rm -rf "$scratch/zig-cache"
+        (cd "$kernel" && ZIG_GLOBAL_CACHE_DIR="$scratch/zig-cache/global" ZIG_LOCAL_CACHE_DIR="$scratch/zig-cache/local" \
+            zig "${zig_as_c[@]}" "-femit-bin=$scratch/written-$attempt.c" zig/host.zig)
+    done
+    rm -rf "$scratch/zig-cache"
+    first=$(sha256sum <"$scratch/written-1.c" | cut -d' ' -f1)
+    second=$(sha256sum <"$scratch/written-2.c" | cut -d' ' -f1)
+    if [ "$first" != "$second" ]; then
+        echo "release/build-host-dkms: zig wrote the module's Zig out as two different C files by the words of ${words#"$kernel"/} (sha256 $first, then $second): the source's identity would not be the same for the same source, so no package is made" >&2
+        exit 1
+    fi
+    mv "$scratch/written-1.c" "$into"
+    rm -f "$scratch/written-2.c"
+}
+write_c "$kernel/zig-as-c" "$scratch/host.c"
 cp -R "$kernel/Kbuild" "$kernel/zig.c" "$scratch/host.c" "$kernel/zig-kernel" "$stage/$source_dir/"
 mkdir "$stage/$source_dir/c"
 cp "$kernel"/c/*.[ch] "$stage/$source_dir/c/"
@@ -75,6 +98,24 @@ find "$stage" -type d -exec chmod 0755 {} + -o -type f ! -name compiler -exec ch
 "$dkms/source" "$stage/$source_dir" >"$scratch/source.sha256"
 install -m 0644 "$scratch/source.sha256" "$stage/$source_dir/source.sha256"
 source_sha=$(sha256sum <"$scratch/source.sha256" | cut -d' ' -f1)
+# arm64's tree, beside x86-64's and outside what x86-64's sha256 covers (worker/kernel/dkms/source reads the top's c/
+# and zig-kernel/ alone): the same files, with arm64's own host.c (worker/kernel/arm64/zig-as-c) and Kbuild (../Kbuild
+# followed by arm64/Kbuild), and a sha256 and version.h of its own, so that each architecture's identity is that of
+# what its hosts build from. dkms.conf builds it on an arm64 host.
+arm="$stage/$source_dir/arm64"
+mkdir -p "$arm/c"
+write_c "$kernel/arm64/zig-as-c" "$arm/host.c"
+cat "$kernel/Kbuild" "$kernel/arm64/Kbuild" >"$arm/Kbuild"
+cp -R "$kernel/zig.c" "$kernel/zig-kernel" "$arm/"
+cp "$kernel"/c/*.[ch] "$arm/c/"
+install -m 0644 "$kernel/Makefile" "$arm/Makefile"
+install -m 0755 "$kernel/compiler" "$arm/compiler"
+find "$arm" -type d -exec chmod 0755 {} + -o -type f ! -name compiler -exec chmod 0644 {} +
+"$dkms/source" "$arm" >"$scratch/source-arm64.sha256"
+install -m 0644 "$scratch/source-arm64.sha256" "$arm/source.sha256"
+arm_sha=$(sha256sum <"$scratch/source-arm64.sha256" | cut -d' ' -f1)
+printf '#include <linux/module.h>\nMODULE_VERSION("%s");\nMODULE_INFO(virtax_source, "%s");\n' "$version" "$arm_sha" >"$arm/version.h"
+[ -z "$sources" ] || printf 'x86-64 %s\narm64 %s\n' "$source_sha" "$arm_sha" >"$sources"
 sed "s/@VERSION@/$version/" "$dkms/dkms.conf" >"$stage/$source_dir/dkms.conf"
 # The license texts, beside the source and in the package's own place for them: the repository's, and the module's
 # own (c/LICENSE, zig/LICENSE). No part of the source's sha256 (worker/kernel/dkms/source), as version.h is not.

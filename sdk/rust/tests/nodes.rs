@@ -17,6 +17,7 @@ use virtax_cluster_proto as cluster;
 
 fn a_worker(membership: cluster::Membership) -> cluster::Member {
     cluster::Member {
+        has: None,
         endpoint: None,
         node: Some(cluster::Learner {
             kind: Some(cluster::learner::Kind::Worker(cluster::Worker {
@@ -64,6 +65,7 @@ fn ingress() -> cluster::Member {
 
 fn control() -> cluster::Control {
     cluster::Control {
+        has: None,
         name: "ctl-0".into(),
         at: "10.0.0.1".into(),
         build: Some("b1".into()),
@@ -329,6 +331,7 @@ async fn the_pool_totals_and_who_leads_read_back_whole() {
     fake.answer(
         "Cluster.Totals",
         &api::Totals {
+            by_architecture: Vec::new(),
             workers: 3,
             machines: 7,
             cpus: 24,

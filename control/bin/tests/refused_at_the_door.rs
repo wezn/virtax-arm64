@@ -84,6 +84,7 @@ fn create(device: model::Device) -> machine::CreateRequest {
     machine::CreateRequest {
         start: Some(model::Start {
             from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                interrupt_controller: None,
                 disk: s("dsk_x"),
                 size: Some(model::Size {
                     cpus: 1,

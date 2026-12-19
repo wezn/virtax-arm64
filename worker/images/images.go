@@ -176,13 +176,56 @@ func authenticator(username, password string) authn.Authenticator {
 	return authn.Anonymous
 }
 
-func fetch(ctx context.Context, reference name.Reference, username, password string, r *reach) (v1.Image, error) {
-	return remote.Image(reference,
+// fetch takes the variant of reference for linux on architecture, as OCI
+// names it (amd64, arm64): of an index, the manifest for it. An image of one
+// manifest is taken as it is: when checked, its config is held against
+// architecture and one built for another is refused. Resolving does not
+// check, so that it asks the registry nothing more than the manifest; the
+// fetch for a disk or for files does.
+func fetch(ctx context.Context, reference name.Reference, username, password string, r *reach, architecture string, checked bool) (v1.Image, error) {
+	options := []remote.Option{
 		remote.WithContext(ctx),
 		remote.WithTransport(r.transport()),
 		remote.WithAuth(authenticator(username, password)),
-		remote.WithPlatform(v1.Platform{OS: "linux", Architecture: runtime.GOARCH}),
-	)
+	}
+	img, err := remote.Image(reference, append(options, remote.WithPlatform(v1.Platform{OS: "linux", Architecture: architecture}))...)
+	if err != nil {
+		if offered := variants(reference, options); len(offered) > 0 {
+			return nil, fmt.Errorf("%s has no variant for linux/%s; it has %s", reference, architecture, strings.Join(offered, ", "))
+		}
+		return nil, err
+	}
+	if !checked {
+		return img, nil
+	}
+	file, err := img.ConfigFile()
+	if err != nil {
+		return nil, err
+	}
+	if file.Architecture != "" && file.Architecture != architecture {
+		return nil, fmt.Errorf("%s is for %s/%s, and the disk was asked for linux/%s", reference, file.OS, file.Architecture, architecture)
+	}
+	return img, nil
+}
+
+// variants are the platforms an index offers, as os/architecture: none when
+// reference is no index, or its index cannot be read.
+func variants(reference name.Reference, options []remote.Option) []string {
+	index, err := remote.Index(reference, options...)
+	if err != nil {
+		return nil
+	}
+	manifest, err := index.IndexManifest()
+	if err != nil {
+		return nil
+	}
+	var offered []string
+	for _, child := range manifest.Manifests {
+		if child.Platform != nil && child.Platform.OS != "unknown" {
+			offered = append(offered, child.Platform.OS+"/"+child.Platform.Architecture)
+		}
+	}
+	return offered
 }
 
 func pinned(image, digest string) (name.Reference, error) {
@@ -215,7 +258,7 @@ func said(img v1.Image) ([]byte, error) {
 }
 
 //export virtax_images_resolve
-func virtax_images_resolve(image, username, password, reachText *C.char, stallMillis C.uint64_t, digest, reason **C.char) C.int {
+func virtax_images_resolve(image, username, password, reachText, architecture *C.char, stallMillis C.uint64_t, digest, reason **C.char) C.int {
 	reference, err := name.ParseReference(C.GoString(image))
 	if err != nil {
 		*reason = C.CString(err.Error())
@@ -228,7 +271,7 @@ func virtax_images_resolve(image, username, password, reachText *C.char, stallMi
 	}
 	stalling := watchdog("the registry", stallMillis)
 	defer stalling.stop()
-	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r)
+	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r, C.GoString(architecture), false)
 	if err != nil {
 		*reason = C.CString(stalling.why(err).Error())
 		return unusable
@@ -243,7 +286,7 @@ func virtax_images_resolve(image, username, password, reachText *C.char, stallMi
 }
 
 //export virtax_images_from_image
-func virtax_images_from_image(image, digest, username, password, reachText *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
+func virtax_images_from_image(image, digest, username, password, reachText, architecture *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
 	into := &sink{write: write, context: context}
 	reference, err := pinned(C.GoString(image), C.GoString(digest))
 	if err != nil {
@@ -255,7 +298,7 @@ func virtax_images_from_image(image, digest, username, password, reachText *C.ch
 	}
 	stalling := watchdog("the registry", stallMillis)
 	defer stalling.stop()
-	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r)
+	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r, C.GoString(architecture), true)
 	if err != nil {
 		return into.failed(stalling.why(err), reason)
 	}
@@ -284,7 +327,7 @@ func virtax_images_from_image(image, digest, username, password, reachText *C.ch
 }
 
 //export virtax_images_files
-func virtax_images_files(image, digest, username, password, reachText *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
+func virtax_images_files(image, digest, username, password, reachText, architecture *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
 	into := &sink{write: write, context: context}
 	reference, err := pinned(C.GoString(image), C.GoString(digest))
 	if err != nil {
@@ -296,7 +339,7 @@ func virtax_images_files(image, digest, username, password, reachText *C.char, s
 	}
 	stalling := watchdog("the registry", stallMillis)
 	defer stalling.stop()
-	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r)
+	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r, C.GoString(architecture), true)
 	if err != nil {
 		return into.failed(stalling.why(err), reason)
 	}

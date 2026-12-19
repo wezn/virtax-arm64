@@ -16,9 +16,9 @@ use crate::cluster::Cluster;
 use crate::names::*;
 use crate::reported::{self, Reporting};
 use crate::state::{
-    self, AnyLayer, Boot, Change, Disk, Kept, Layer, LayerIs, Machine, MemoryLayer, Most, Net,
-    Phase, Placed, Places, Point, Refused, Region, Shape, Source, State, Step, Stretch, Taken,
-    Volume,
+    self, AnyLayer, Boot, Change, Disk, InterruptController, Kept, Layer, LayerIs, Machine,
+    MemoryLayer, Most, Net, Phase, Placed, Places, Point, Refused, Region, Shape, Source, State,
+    Step, Stretch, Taken, Volume,
 };
 
 /// How many of this worker's reports may be on their way before the writes of
@@ -151,6 +151,9 @@ pub struct Real {
     /// For tests: grants wait here before they are proposed.
     #[cfg(test)]
     grants_held: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// The interrupt controllers this worker's host gives a machine, asked
+    /// of the host's KVM once, at start.
+    gic: crate::gic::Given,
     /// For tests: grants the cluster agreed wait here before they are answered.
     #[cfg(test)]
     answers_held: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -350,6 +353,7 @@ fn usage_request(
     cluster::UsageRequest {
         from: node.0.clone(),
         usage: Some(cluster::Usage {
+            has: Some(virtax_cluster::host_has()),
             endpoint: None,
             networks: Vec::new(),
             load: usage.load,
@@ -521,6 +525,7 @@ impl Real {
             unknown_once: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             grants_held: Mutex::new(None),
+            gic: crate::gic::Given::asked(),
             #[cfg(test)]
             answers_held: Mutex::new(None),
             #[cfg(test)]
@@ -2578,7 +2583,21 @@ impl Cluster for Real {
             &self.stretches,
             &sizes,
         );
-        request.held = self.cluster.repository().said_held();
+        request.held = self
+            .cluster
+            .repository()
+            .said_held()
+            .or_else(|| self.gic.held())
+            .or_else(|| {
+                virtax_cluster::held_for_architecture(
+                    &self.cluster.repository().agreed().1,
+                    &self.node.0,
+                    virtax_cluster::host_has(),
+                )
+            });
+        if let Some(has) = request.usage.as_mut().and_then(|usage| usage.has.as_mut()) {
+            has.interrupt_controllers = self.gic.said();
+        }
         if let (Some((said, configured)), Some(usage)) = (self.speaks.get(), request.usage.as_mut())
         {
             let (endpoint, networks) = crate::speaker::reported(said.borrow().as_ref(), configured);
@@ -2965,6 +2984,19 @@ fn machine_of(
             .of_machine(&placed.id)
             .map(memory_region)
             .collect(),
+        interrupt_controller: interrupt_controller(placed),
+    }
+}
+
+/// The interrupt controller `placed` needs: gic-v3 unless the cluster's
+/// state says gic-v2 (absent needs, and an x86-64 machine, are gic-v3).
+fn interrupt_controller(placed: &cluster::Placed) -> InterruptController {
+    use virtax_cluster::apply::architecture::{needed, needs_of};
+    match needed(needs_of(placed)) {
+        Some(virtax_machine::proto::InterruptController::GicV2) => InterruptController::GicV2,
+        Some(virtax_machine::proto::InterruptController::GicV3) | None => {
+            InterruptController::GicV3
+        }
     }
 }
 
@@ -3064,6 +3096,13 @@ fn taken_point(
     })
 }
 
+fn architecture_of(making: &cluster::Making) -> Option<state::Architecture> {
+    match making.architecture() {
+        virtax_machine::proto::Architecture::X8664 => None,
+        virtax_machine::proto::Architecture::Arm64 => Some(state::Architecture::Arm64),
+    }
+}
+
 /// The disks being made, as the cluster's makings and `state`'s volumes and
 /// layers say, for no worker yet.
 fn makings_of(
@@ -3104,6 +3143,7 @@ fn makings_of(
                         .credentials
                         .as_ref()
                         .and_then(|credentials| credentials_of(credentials, secrets)),
+                    architecture: architecture_of(making),
                 },
             )),
             cluster::making::From::Url(url) => made_of(Source::Url { url: url.clone() }),
@@ -3335,6 +3375,45 @@ mod held_tests;
 #[cfg(test)]
 #[allow(deprecated, reason = "tests build and read agreed states whole")]
 mod tests {
+
+    #[test]
+    fn a_machine_is_given_the_interrupt_controller_its_needs_say() {
+        use virtax_machine::proto::{Architecture, InterruptController as Said, Needs};
+
+        use crate::state::InterruptController;
+        let of = |needs: Option<Needs>| {
+            super::interrupt_controller(&super::cluster::Placed {
+                needs,
+                ..Default::default()
+            })
+        };
+        let arm64 = |said: Option<Said>| {
+            Some(Needs {
+                architecture: Architecture::Arm64 as i32,
+                interrupt_controller: said.map(|said| said as i32),
+            })
+        };
+        assert_eq!(of(arm64(Some(Said::GicV2))), InterruptController::GicV2);
+        assert_eq!(of(arm64(Some(Said::GicV3))), InterruptController::GicV3);
+        assert_eq!(
+            of(arm64(None)),
+            InterruptController::GicV3,
+            "an arm64 machine of a build before the key"
+        );
+        assert_eq!(
+            of(None),
+            InterruptController::GicV3,
+            "a machine with no needs"
+        );
+        assert_eq!(
+            of(Some(Needs {
+                architecture: Architecture::X8664 as i32,
+                interrupt_controller: None,
+            })),
+            InterruptController::GicV3,
+            "an x86-64 machine"
+        );
+    }
 
     #[test]
     fn a_programs_incarnation_is_its_clock_unless_the_cluster_has_a_later_start_of_its_worker() {
@@ -3698,6 +3777,7 @@ mod tests {
                 },
                 Vec::new(),
                 vec![cluster::Making {
+                    architecture: None,
                     disk: "dsk_a".into(),
                     from: Some(cluster::making::From::Image("alpine".into())),
                     credentials: None,
@@ -3822,6 +3902,7 @@ mod tests {
                 image: "alpine".into(),
                 size: 3 << 30,
                 credentials: None,
+                architecture: None,
             })
         );
     }
@@ -4463,6 +4544,7 @@ mod tests {
 
     fn from_image(disk: &str, digest: &str) -> cluster::Making {
         cluster::Making {
+            architecture: None,
             disk: disk.into(),
             from: Some(cluster::making::From::Image("alpine".into())),
             credentials: None,
@@ -4499,6 +4581,7 @@ mod tests {
             image: "alpine".into(),
             size: 0,
             credentials: None,
+            architecture: None,
         }
     }
 
@@ -4595,6 +4678,55 @@ mod tests {
         );
         assert_eq!(step("dsk_waiting"), Step::Wait);
         assert_eq!(state.images, [LayerName::from("image-a3ed-1")].into());
+    }
+
+    #[test]
+    fn a_disk_asked_for_arm64_is_resolved_and_made_for_arm64() {
+        let arm64 = cluster::Making {
+            architecture: Some(virtax_machine::proto::Architecture::Arm64 as i32),
+            ..from_image("dsk_arm", DIGEST)
+        };
+        let agreed = agreed_of(
+            with_rows(
+                cluster::State {
+                    ..Default::default()
+                },
+                vec![image_layer("image-a3ed-1", "dsk_arm")],
+                vec![
+                    cluster::Making {
+                        architecture: Some(virtax_machine::proto::Architecture::Arm64 as i32),
+                        ..from_image("dsk_new", "")
+                    },
+                    arm64,
+                ],
+                Vec::new(),
+            ),
+            vec![
+                only_live("dsk_new"),
+                image_volume("dsk_arm", "image-a3ed-1"),
+            ],
+            Vec::new(),
+        );
+
+        let state = from_cluster(&agreed, &fitted());
+
+        let image = state::Image {
+            architecture: Some(state::Architecture::Arm64),
+            ..alpine()
+        };
+        let step = |disk: &str| state.making[&VolumeName::from(disk)].step.clone();
+        assert_eq!(step("dsk_new"), Step::Resolve(image.clone()));
+        assert_eq!(
+            step("dsk_arm"),
+            Step::Make {
+                source: Source::Image {
+                    image,
+                    digest: DIGEST.into(),
+                },
+                layer: "image-a3ed-1".into(),
+                before: state::Before::Nothing,
+            }
+        );
     }
 
     #[test]

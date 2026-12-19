@@ -331,6 +331,7 @@ async fn what_holding_a_machine_still_and_taking_its_state_costs() {
             .collect(),
     };
     let fittings = Fittings {
+        interrupt_controller: fitting::InterruptController::GicV3,
         seen: None,
         boot: fitting::Boot::Kernel {
             kernel: wanted("VIRTAX_TRY_KERNEL").into(),

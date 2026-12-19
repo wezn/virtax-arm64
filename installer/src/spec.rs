@@ -593,6 +593,12 @@ impl ClusterSpec {
                     anyhow::anyhow!("worker '{}' put_away.file must be valid UTF-8", node.name)
                 })?;
                 check_non_empty(file, "worker.put_away.file", &node.name)?;
+                if !put_away.file.is_absolute() {
+                    bail!(
+                        "worker '{}' put_away.file = {file:?} is not an absolute path: a worker's file to put memory away in is named from /, as the worker reads it, never from a home or a working directory",
+                        node.name
+                    );
+                }
                 if put_away.size.0 == 0 {
                     bail!(
                         "worker '{}' put_away.size must be greater than zero",

@@ -433,6 +433,8 @@ impl Worker {
                     }],
                 }),
                 fittings: Some(vmm::Fittings {
+                    interrupt_controller: virtax_vmm::proto::saved::InterruptController::GicV3
+                        .into(),
                     seen: None,
                     boot: Some(vmm::fittings::Boot::Kernel(vmm::KernelBoot {
                         kernel: self.config.kernel.display().to_string(),

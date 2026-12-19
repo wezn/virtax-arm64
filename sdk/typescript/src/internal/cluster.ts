@@ -5,7 +5,7 @@ import type { ClusterEvent, Events } from "../events.js";
 import type { Access, ApiKey, Person, Session } from "../access.js";
 import type { GuestService, GuestServices, Hook, HostService, HostServices } from "../services.js";
 import { VirtaxError } from "../errors.js";
-import { describing, described, matching, present, ref, time, timestamp, word } from "./convert.js";
+import { architectureOut, describing, interruptControllerOut, described, matching, present, ref, time, timestamp, word } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import { jsonOut, phaseOut, secretRefOut, type Machines$ } from "./machines.js";
 import type { Wire } from "./wire.js";
@@ -18,7 +18,16 @@ function appliesOut(wire: W | undefined): Applies | undefined {
 
 function controlOut(wire: W, leader: string | undefined): Node {
   const applies = appliesOut(wire["applies"]);
-  return { kind: "control", name: wire["name"], at: wire["at"], leading: wire["name"] === leader, ...(wire["build"] ? { build: wire["build"] } : {}), ...(applies ? { applies } : {}) };
+  const architecture = wire["has"] ? architectureOut(wire["has"]["architecture"]) : undefined;
+  return {
+    kind: "control",
+    name: wire["name"],
+    at: wire["at"],
+    leading: wire["name"] === leader,
+    ...(wire["build"] ? { build: wire["build"] } : {}),
+    ...(applies ? { applies } : {}),
+    ...(architecture ? { architecture } : {}),
+  };
 }
 
 function memberOut(wire: W): Node {
@@ -37,6 +46,12 @@ function memberOut(wire: W): Node {
   const applies = appliesOut(wire["applies"]);
   if (applies) node.applies = applies;
   if (wire["held"]) node.held = wire["held"];
+  const architecture = wire["has"] ? architectureOut(wire["has"]["architecture"]) : undefined;
+  if (architecture && kind === "worker") {
+    const given = (wire["has"]["interrupt_controllers"] ?? []).flatMap((one: unknown) => interruptControllerOut(one) ?? []);
+    node.has = { architecture, ...(given.length > 0 ? { interruptControllers: given } : {}) };
+  }
+  if (architecture && kind === "ingress") node.architecture = architecture;
   if (kind === "worker") {
     for (const [field, from] of workerNumbers) if (present(wire, from)) node[field] = Number(wire[from]);
     const overcommit: W | null | undefined = wire["overcommit"];
@@ -193,6 +208,12 @@ export class Cluster$ implements Cluster {
       memoryUsed: Number(answer["memory_used"] ?? 0),
       pool: Number(answer["pool"] ?? 0),
       poolUsed: Number(answer["pool_used"] ?? 0),
+      byArchitecture: (answer["by_architecture"] ?? []).flatMap((one: W) => {
+        const architecture = architectureOut(one["architecture"]);
+        return architecture
+          ? [{ architecture, workers: one["workers"] ?? 0, machines: one["machines"] ?? 0, cpus: Number(one["cpus"] ?? 0), memory: Number(one["memory"] ?? 0), memoryUsed: Number(one["memory_used"] ?? 0) }]
+          : [];
+      }),
     };
   }
 

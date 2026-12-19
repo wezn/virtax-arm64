@@ -490,6 +490,8 @@ pub type Seen = Arc<Mutex<BTreeMap<String, std::time::Instant>>>;
 pub type Helds = Arc<Mutex<BTreeMap<String, String>>>;
 /// What each node, member or not yet, last said its build applies, by name.
 pub type Said = Arc<Mutex<BTreeMap<String, crate::proto::Applies>>>;
+/// What each node, member or not yet, last said its host has, by name.
+pub type HasHeard = Arc<Mutex<BTreeMap<String, virtax_machine::proto::Has>>>;
 
 pub struct Nodes {
     proposer: Arc<Proposer>,
@@ -497,6 +499,7 @@ pub struct Nodes {
     seen: Seen,
     helds: Helds,
     said: Said,
+    has_heard: HasHeard,
     ranges: Vec<crate::configuration::RangeConfig>,
     repository: Arc<crate::Repository>,
     builds: Mutex<std::collections::HashSet<(String, String)>>,
@@ -864,6 +867,36 @@ pub(crate) fn endpoint_told(
 #[cfg(test)]
 mod endpoint_told_tests;
 
+/// The change that records what the node `from` says its host has, when it
+/// differs from what `agreed` holds of it: a member's, or a control node's.
+/// Nothing below the eighth rules, nor for a node the cluster does not
+/// know, nor when the node says nothing.
+pub fn has_told(
+    agreed: &crate::state::State,
+    from: &str,
+    has: Option<virtax_machine::proto::Has>,
+) -> Option<crate::proto::HasSaid> {
+    let has = has.filter(|_| crate::rules::eighth(agreed))?;
+    let known = match agreed
+        .table::<crate::state::Members>()
+        .get(&String::from(from))
+    {
+        Some(member) => member.has.as_ref(),
+        None => agreed
+            .table::<crate::state::ControlBuilds>()
+            .get(&String::from(from))?
+            .has
+            .as_ref(),
+    };
+    (known != Some(&has)).then(|| crate::proto::HasSaid {
+        node: String::from(from),
+        has: Some(has),
+    })
+}
+
+#[cfg(test)]
+mod has_told_tests;
+
 /// The record of the build a member `from` says it runs, with the rules it
 /// applies and its size, when that differs from what `agreed` holds of it:
 /// what the leader proposes. The rules are told as the node says them,
@@ -901,6 +934,16 @@ pub(crate) fn built_told(
 mod built_told_tests;
 
 impl Nodes {
+    /// Proposes what a node said its host has.
+    async fn propose_has(&self, said: crate::proto::HasSaid, from: &str) {
+        let change = Change {
+            change: Some(crate::proto::change::Change::HasSaid(said)),
+        };
+        if let Err(error) = self.proposer.propose(change).await {
+            tracing::warn!(%error, node = from, "what the node's host has is not recorded");
+        }
+    }
+
     async fn record_build(
         &self,
         from: &str,
@@ -952,6 +995,12 @@ impl Nodes {
     fn told_applies(&self, from: &str, applies: Option<crate::proto::Applies>) {
         if let (Some(applies), Ok(mut said)) = (applies, self.said.lock()) {
             said.insert(from.to_owned(), applies);
+        }
+    }
+
+    fn told_has(&self, from: &str, has: Option<&virtax_machine::proto::Has>) {
+        if let (Some(has), Ok(mut heard)) = (has, self.has_heard.lock()) {
+            heard.insert(from.to_owned(), has.clone());
         }
     }
 
@@ -1123,6 +1172,10 @@ impl nodes_server::Nodes for Nodes {
         self.saw(&request.from);
         self.told_held(&request.from, request.held.clone());
         self.told_applies(&request.from, request.applies);
+        self.told_has(
+            &request.from,
+            request.usage.as_ref().and_then(|usage| usage.has.as_ref()),
+        );
         self.record_held(&request.from, request.held.as_ref());
         self.built(&request.from, &request.build);
         self.record_build(&request.from, &request.build, request.applies, None)
@@ -1156,6 +1209,7 @@ impl nodes_server::Nodes for Nodes {
         }
         let agreed = self.repository.agreed().1;
         let endpoint = endpoint_told(&agreed, &request.from, &usage).filter(|_| leading);
+        let has = has_told(&agreed, &request.from, usage.has.clone()).filter(|_| leading);
         let kept = agreed
             .table::<crate::state::Pools>()
             .get(&request.from)
@@ -1189,6 +1243,9 @@ impl nodes_server::Nodes for Nodes {
             if let Err(error) = self.proposer.propose(change).await {
                 tracing::warn!(%error, node = request.from, "the worker's endpoint is not recorded");
             }
+        }
+        if let Some(said) = has {
+            self.propose_has(said, &request.from).await;
         }
         Ok(Response::new(UsageAnswer {}))
     }
@@ -1320,6 +1377,7 @@ impl nodes_server::Nodes for Nodes {
         self.saw(&request.from);
         self.told_held(&request.from, request.held.clone());
         self.told_applies(&request.from, request.applies);
+        self.told_has(&request.from, request.has.as_ref());
         self.record_held(&request.from, request.held.as_ref());
         self.built(&request.from, &request.build);
         self.record_build(&request.from, &request.build, request.applies, request.size)
@@ -1348,6 +1406,10 @@ impl nodes_server::Nodes for Nodes {
                 tracing::warn!(%error, node = request.from, "what the node holds is not recorded");
             }
         }
+        let agreed = self.repository.agreed().1;
+        if let Some(said) = has_told(&agreed, &request.from, request.has).filter(|_| leading) {
+            self.propose_has(said, &request.from).await;
+        }
         Ok(Response::new(HereAnswer {}))
     }
 }
@@ -1360,6 +1422,7 @@ pub(crate) fn nodes(cluster: &crate::Cluster) -> Nodes {
         seen: Arc::clone(&cluster.seen),
         helds: Arc::clone(&cluster.helds),
         said: Arc::clone(&cluster.said),
+        has_heard: Arc::clone(&cluster.has_heard),
         ranges: cluster.common.ranges.clone(),
         repository: Arc::clone(&cluster.repository),
         builds: Mutex::default(),

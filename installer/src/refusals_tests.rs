@@ -6,7 +6,7 @@ use tempfile::TempDir;
 use crate::one_host::{ingress_own_ports, listening, taken_own_ports};
 use crate::spec::{ClusterSpec, kept_for_examples};
 use crate::stubs::executable;
-use crate::up::outside_check;
+use crate::up::{outside_check, put_away_check};
 
 const SINGLE_NODE: &str = include_str!("../single-node.example.toml");
 
@@ -544,4 +544,150 @@ fn the_family_the_check_finds_decides_how_packages_are_installed() {
         "the first id it knows, as the check reads it"
     );
     assert_eq!(kind("ID=mixed\nID_LIKE=\"fedora debian\"\n"), "rpm");
+}
+
+/// Runs the preflight's check of the host's architecture for the release `manifest`, on a host whose uname -m says
+/// `machine` and whose getconf says glibc `glibc`: whether it passed, and what it said.
+fn carried_by(manifest: &str, machine: &str, glibc: &str) -> (bool, String) {
+    let manifest: crate::up::ReleaseManifest = serde_json::from_str(manifest).expect("a manifest");
+    let dir = TempDir::new().expect("a directory");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    executable(&bin.join("uname"), &format!("#!/bin/sh\necho {machine}\n"));
+    executable(
+        &bin.join("getconf"),
+        &format!("#!/bin/sh\necho 'glibc {glibc}'\n"),
+    );
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "set -eu\nexport PATH={}:$PATH\n{}",
+            bin.display(),
+            crate::up::host_check(&manifest.version, &manifest.carried())
+        ))
+        .output()
+        .expect("sh runs");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    )
+}
+
+#[test]
+fn a_host_of_an_architecture_the_release_does_not_carry_is_refused_in_words() {
+    let before = r#"{"version":"0.1.15","guest_library":"g","glibc":"2.34"}"#;
+    assert_eq!(carried_by(before, "x86_64", "2.39"), (true, String::new()));
+    assert_eq!(
+        carried_by(before, "aarch64", "2.39"),
+        (
+            false,
+            "this host is aarch64, and release 0.1.15 carries virtax's programs for x86-64 alone: install a release that carries this host's architecture".to_owned()
+        ),
+        "a release that says no architectures carries x86-64's alone"
+    );
+    let both = r#"{"version":"0.1.16","guest_library":"g","glibc":"2.34",
+        "architectures":{"x86-64":{"glibc":"2.34"},"arm64":{"glibc":"2.35"},"riscv64":{"glibc":"2.40"}}}"#;
+    assert_eq!(carried_by(both, "aarch64", "2.39"), (true, String::new()));
+    assert_eq!(
+        carried_by(both, "aarch64", "2.34"),
+        (
+            false,
+            "this host has glibc 2.34, and virtax's programs need 2.35 or later".to_owned()
+        ),
+        "each architecture's own floor"
+    );
+    assert_eq!(carried_by(both, "x86_64", "2.34"), (true, String::new()));
+    assert_eq!(
+        carried_by(both, "riscv64", "2.41").1,
+        "this host is riscv64, and release 0.1.16 carries virtax's programs for x86-64 and arm64 alone: install a release that carries this host's architecture",
+        "an architecture this installer does not know is none the release carries for it"
+    );
+}
+
+/// Runs the worker's check of its file to put memory away in, `file` under a directory of a test's own, on a host
+/// whose `stat -f` says `kind` (and fails when `kind` is empty), with a `sudo` that runs what it is given and says
+/// what that was: whether it passed, what it said on stderr, the directory `stat` was asked of, and what ran as root.
+fn put_away(file: &str, kind: &str) -> (bool, String, String, String) {
+    let dir = TempDir::new().expect("a directory");
+    let there = dir.path().join("var/lib");
+    std::fs::create_dir_all(&there).expect("var/lib");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let asked = dir.path().join("asked");
+    let root = dir.path().join("root");
+    let stat = match kind.is_empty() {
+        true => format!("#!/bin/sh\necho \"$4\" >{}\nexit 1\n", asked.display()),
+        false => format!("#!/bin/sh\necho \"$4\" >{}\necho {kind}\n", asked.display()),
+    };
+    executable(&bin.join("stat"), &stat);
+    executable(
+        &bin.join("sudo"),
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = -n ] || exit 9\nshift\necho \"$1 $2\" >>{}\nexec \"$@\"\n",
+            root.display()
+        ),
+    );
+    let file = format!("{}/{file}", dir.path().display());
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "set -eu\nexport PATH={}:$PATH\n{}",
+            bin.display(),
+            put_away_check("worker-0", &file)
+        ))
+        .output()
+        .expect("sh runs");
+    let ours = dir.path().display().to_string();
+    let read = |path: &std::path::Path| {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .trim()
+            .replace(&ours, "")
+    };
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .replace(&ours, ""),
+        read(&asked),
+        read(&root),
+    )
+}
+
+#[test]
+fn a_file_to_put_memory_away_in_on_a_file_system_in_memory_is_refused_before_anything_is_made() {
+    let as_root = "sh -c\nstat -f".to_owned();
+    for kind in ["tmpfs", "ramfs"] {
+        assert_eq!(
+            put_away("var/lib/virtax/away/memory", kind),
+            (
+                false,
+                format!(
+                    "worker 'worker-0' puts memory away in /var/lib/virtax/away/memory, which is on {kind} (/var/lib), a file system that keeps its files in memory: nothing put away into it would ever leave memory, so a machine would stand still for room; it must be on the worker's disk"
+                ),
+                "/var/lib".to_owned(),
+                as_root.clone(),
+            ),
+        );
+    }
+    for kind in ["ext2/ext3", "xfs", "btrfs"] {
+        assert_eq!(
+            put_away("var/lib/away", kind),
+            (true, String::new(), "/var/lib".to_owned(), as_root.clone()),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn a_file_to_put_memory_away_in_whose_file_system_cannot_be_told_is_refused() {
+    assert_eq!(
+        put_away("var/lib/virtax/away/memory", ""),
+        (
+            false,
+            "worker 'worker-0' puts memory away in /var/lib/virtax/away/memory, and the file system it would be on cannot be told (stat -f of /var/lib, as root, said nothing): it must be on the worker's disk, which this check could not see".to_owned(),
+            "/var/lib".to_owned(),
+            "sh -c\nstat -f".to_owned(),
+        ),
+    );
 }

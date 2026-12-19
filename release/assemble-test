@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# release/assemble on a made-up release: each architecture's part goes into manifest.json under "architectures", the
+# manifest's own fields stay as x86-64's, and SHA256SUMS lists every file; parts of another commit, of the same
+# architecture twice, naming a file the release lacks, or without x86-64 are refused, and nothing is written.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+release="$work/release"
+mkdir -p "$release" "$work/parts"
+for file in virtax-server-linux-x86_64.tar.gz virtax-guest-x86_64.tar.gz vx-linux-x86_64.tar.gz virtax-install-linux-x86_64 \
+    virtax-server-linux-aarch64.tar.gz virtax-guest-aarch64.tar.gz vx-linux-aarch64.tar.gz virtax-install-linux-aarch64; do
+    echo "$file" >"$release/$file"
+done
+cat >"$release/manifest.json" <<'JSON'
+{"version": "1.0", "commit": "c0ffee", "cluster": "build1", "applies": {"from": 1, "to": 7},
+ "guest_library": "lib-x86", "guest_source": "src-x86", "guest_files": "files-x86", "guest_change": "none", "glibc": "2.34"}
+JSON
+part() {
+    local arch=$1 architecture=$2 commit=$3 library=$4
+    cat >"$work/parts/$arch.json" <<JSON
+{"architecture": "$architecture", "cluster": "build1", "applies": {"from": 1, "to": 7}, "commit": "$commit",
+ "server": "virtax-server-linux-$arch.tar.gz", "guest": "virtax-guest-$arch.tar.gz", "guest_kernel": "k",
+ "guest_firmware": false, "guest_library": "$library", "guest_source": "src-$arch", "guest_files": "files-$arch",
+ "guest_change": "none", "glibc": "2.34", "vx": "vx-linux-$arch.tar.gz", "installer": "virtax-install-linux-$arch"}
+JSON
+}
+part x86_64 x86-64 c0ffee lib-x86
+python3 - "$work/parts/x86_64.json" <<'PYTHON'
+import json, sys
+part = json.load(open(sys.argv[1]))
+part.update(guest_source="src-x86", guest_files="files-x86")
+json.dump(part, open(sys.argv[1], "w"))
+PYTHON
+part aarch64 arm64 c0ffee lib-arm
+
+"$here/assemble" "$release" "$work/parts/x86_64.json" "$work/parts/aarch64.json" >/dev/null
+python3 - "$release/manifest.json" <<'PYTHON'
+import json, sys
+manifest = json.load(open(sys.argv[1]))
+assert sorted(manifest["architectures"]) == ["arm64", "x86-64"], manifest
+assert manifest["guest_library"] == "lib-x86", "the manifest's own fields stay x86-64's"
+assert manifest["architectures"]["arm64"]["guest_library"] == "lib-arm"
+assert manifest["architectures"]["arm64"]["server"] == "virtax-server-linux-aarch64.tar.gz"
+assert "commit" not in manifest["architectures"]["arm64"], "what is the release's is not said again"
+PYTHON
+(cd "$release" && sha256sum --check --strict --quiet SHA256SUMS)
+[ "$(wc -l <"$release/SHA256SUMS")" = 9 ] || { echo "assemble-test: SHA256SUMS does not list every file" >&2; exit 1; }
+echo "ok: both architectures go into manifest.json, and SHA256SUMS lists every file"
+
+refused() {
+    local name=$1 wanted=$2
+    shift 2
+    cp "$release/manifest.json" "$work/before.json"
+    if "$here/assemble" "$release" "$@" >"$work/out" 2>&1; then
+        echo "assemble-test: $name was not refused" >&2
+        exit 1
+    fi
+    grep -qF -- "$wanted" "$work/out" || { echo "assemble-test: $name: wanted '$wanted', said: $(cat "$work/out")" >&2; exit 1; }
+    cmp -s "$release/manifest.json" "$work/before.json" || { echo "assemble-test: $name wrote manifest.json" >&2; exit 1; }
+    echo "ok: $name is refused"
+}
+part aarch64 arm64 deadbeef lib-arm
+refused "a part of another commit" "every architecture is built from one commit" "$work/parts/x86_64.json" "$work/parts/aarch64.json"
+part aarch64 arm64 c0ffee lib-arm
+refused "two parts of one architecture" "two parts are of x86-64" "$work/parts/x86_64.json" "$work/parts/x86_64.json"
+refused "a release without x86-64" "no part is of x86-64" "$work/parts/aarch64.json"
+python3 - "$work/parts/aarch64.json" <<'PYTHON'
+import json, sys
+part = json.load(open(sys.argv[1]))
+part.update(glibc="2.35")
+json.dump(part, open(sys.argv[1], "w"))
+PYTHON
+refused "a part whose programs need a newer C library" "arm64's programs need glibc 2.35, newer than 2.34" "$work/parts/x86_64.json" "$work/parts/aarch64.json"
+part aarch64 arm64 c0ffee lib-arm
+rm "$release/virtax-guest-aarch64.tar.gz"
+refused "a part naming a file the release lacks" "has no virtax-guest-aarch64.tar.gz" "$work/parts/x86_64.json" "$work/parts/aarch64.json"
+echo "release/assemble: ok"

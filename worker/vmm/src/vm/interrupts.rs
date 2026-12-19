@@ -3,16 +3,15 @@ use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use kvm_bindings::{
-    KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI, KvmIrqRouting, kvm_irq_routing_entry,
-};
+use kvm_bindings::KvmIrqRouting;
 use kvm_ioctls::VmFd;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
+use super::arch;
 use super::bus::{lock, read_le, write_le};
 use crate::proto::saved;
 
-pub const PINS: u32 = 24;
+pub const PINS: u32 = arch::PINS;
 const ENTRY: u64 = 16;
 const VECTOR_MASKED: u32 = 1;
 
@@ -21,20 +20,26 @@ struct Msi {
     address_lo: u32,
     address_hi: u32,
     data: u32,
-    requester: u32,
+    device: u32,
 }
 
 pub struct Routes {
     vm: Arc<VmFd>,
+    messages: arch::Messages,
     next: AtomicU32,
+    held: Held,
     msi: Mutex<BTreeMap<u32, Msi>>,
 }
 
 impl Routes {
-    pub fn new(vm: Arc<VmFd>) -> io::Result<Self> {
+    /// The routes of a machine whose interrupt controller routes its message
+    /// interrupts as `messages` says.
+    pub fn new(vm: Arc<VmFd>, messages: arch::Messages) -> io::Result<Self> {
         let routes = Self {
             vm,
+            messages,
             next: AtomicU32::new(PINS),
+            held: Held::new(messages.most()),
             msi: Mutex::new(BTreeMap::new()),
         };
         routes.commit(&BTreeMap::new())?;
@@ -49,36 +54,24 @@ impl Routes {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
 
+    fn hold(&self, count: u32) -> io::Result<()> {
+        self.held.hold(count)
+    }
+
+    fn give_back(&self, count: u32) {
+        self.held.give_back(count);
+    }
+
     fn commit(&self, msi: &BTreeMap<u32, Msi>) -> io::Result<()> {
-        let pins = (0..PINS).map(|pin| {
-            let mut entry = kvm_irq_routing_entry {
-                gsi: pin,
-                type_: KVM_IRQ_ROUTING_IRQCHIP,
-                ..Default::default()
-            };
-            #[cfg(target_arch = "x86_64")]
-            {
-                entry.u.irqchip.irqchip = kvm_bindings::KVM_IRQCHIP_IOAPIC;
-            }
-            // ARM uses chip 0, with pins numbered from the first SPI.
-            entry.u.irqchip.pin = pin;
-            entry
-        });
-        let messages = msi.iter().map(|(gsi, route)| {
-            let mut entry = kvm_irq_routing_entry {
-                gsi: *gsi,
-                type_: KVM_IRQ_ROUTING_MSI,
-                ..Default::default()
-            };
-            entry.u.msi.address_lo = route.address_lo;
-            entry.u.msi.address_hi = route.address_hi;
-            entry.u.msi.data = route.data;
-            #[cfg(target_arch = "aarch64")]
-            {
-                entry.flags = kvm_bindings::KVM_MSI_VALID_DEVID;
-                entry.u.msi.__bindgen_anon_1.devid = route.requester;
-            }
-            entry
+        let pins = (0..PINS).map(arch::pin_route);
+        let messages = msi.iter().filter_map(|(gsi, route)| {
+            self.messages.route(
+                *gsi,
+                route.address_lo,
+                route.address_hi,
+                route.data,
+                route.device,
+            )
         });
         let entries: Vec<_> = pins.chain(messages).collect();
         let routing = KvmIrqRouting::from_entries(&entries)
@@ -102,6 +95,47 @@ impl Routes {
     }
 }
 
+/// The message interrupts a machine's devices hold now, where its interrupt
+/// controller bounds them: a device takes room for its vectors when it is
+/// made and gives it back when it goes, so a machine that plugs and unplugs
+/// devices is bounded by those it has, never by those it had.
+struct Held {
+    most: Option<u32>,
+    live: AtomicU32,
+}
+
+impl Held {
+    fn new(most: Option<u32>) -> Self {
+        Self {
+            most,
+            live: AtomicU32::new(0),
+        }
+    }
+
+    /// Room for `count` more: refused in words past the most.
+    fn hold(&self, count: u32) -> io::Result<()> {
+        let Some(most) = self.most else {
+            return Ok(());
+        };
+        self.live
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+                live.checked_add(count).filter(|held| *held <= most)
+            })
+            .map(|_| ())
+            .map_err(|_| {
+                io::Error::other(format!(
+                    "the machine's devices ask for more than the {most} message interrupts its interrupt controller gives them"
+                ))
+            })
+    }
+
+    fn give_back(&self, count: u32) {
+        if self.most.is_some() {
+            self.live.fetch_sub(count, Ordering::Relaxed);
+        }
+    }
+}
+
 struct Vector {
     gsi: u32,
     event: EventFd,
@@ -117,18 +151,17 @@ struct Entry {
 }
 
 impl Entry {
-    fn message(&self, requester: u32) -> Msi {
+    fn message(&self, device: u32) -> Msi {
         Msi {
             address_lo: self.address_lo,
             address_hi: self.address_hi,
             data: self.data,
-            requester,
+            device,
         }
     }
 }
 
 struct State {
-    requester: u32,
     enabled: bool,
     masked: bool,
     entries: Vec<Entry>,
@@ -137,12 +170,22 @@ struct State {
 
 pub struct Msix {
     routes: Arc<Routes>,
+    /// The device the messages are sent as (arm64's ITS translates by it):
+    /// its slot's, set again when a restore puts it in another slot.
+    device: AtomicU32,
     vectors: Vec<Vector>,
     state: Mutex<State>,
 }
 
 impl Msix {
-    pub fn new(routes: Arc<Routes>, count: u16, requester: u32) -> io::Result<Self> {
+    /// Sends the messages as `device` from now on: before a restore sets the
+    /// routes, for a device put back in another slot than it was made in.
+    pub fn set_device(&self, device: u32) {
+        self.device.store(device, Ordering::Relaxed);
+    }
+
+    pub fn new(routes: Arc<Routes>, count: u16, device: u32) -> io::Result<Self> {
+        routes.hold(u32::from(count))?;
         let vectors = (0..count)
             .map(|_| {
                 let vector = Vector {
@@ -155,13 +198,14 @@ impl Msix {
                     .map_err(io::Error::from)?;
                 Ok(vector)
             })
-            .collect::<io::Result<Vec<_>>>()?;
+            .collect::<io::Result<Vec<_>>>()
+            .inspect_err(|_| routes.give_back(u32::from(count)))?;
         let count = usize::from(count);
         Ok(Self {
             routes,
+            device: AtomicU32::new(device),
             vectors,
             state: Mutex::new(State {
-                requester,
                 enabled: false,
                 masked: false,
                 entries: vec![
@@ -298,7 +342,8 @@ impl Msix {
         let mut changes = Vec::new();
         for index in 0..state.entries.len() {
             let entry = state.entries[index];
-            let route = deliverable(state, &entry).then(|| entry.message(state.requester));
+            let route = deliverable(state, &entry)
+                .then(|| entry.message(self.device.load(Ordering::Relaxed)));
             if route != entry.msi {
                 state.entries[index].msi = route;
                 changes.push((self.vectors[index].gsi, route));
@@ -335,40 +380,21 @@ impl Msix {
         }
     }
 
-    pub fn restore(&self, saved: &saved::Msix, slot: u32) -> anyhow::Result<()> {
-        let mut state = lock(&self.state);
-        state.restore(saved, slot)?;
-        self.sync(&mut state);
-        Ok(())
-    }
-}
-
-impl State {
-    fn restore(&mut self, saved: &saved::Msix, slot: u32) -> anyhow::Result<()> {
-        // A prepared machine enumerates disks before nets. A hot-plugged
-        // disk can therefore change every later device's provisional slot.
-        // The ARM ITS routes by the saved PCI requester ID. Update it before
-        // publishing any routes or signaling pending vectors. A zero slot
-        // means an older image that restores devices in enumeration order.
+    pub fn restore(&self, saved: &saved::Msix) -> anyhow::Result<()> {
+        let mut guard = lock(&self.state);
+        let state = &mut *guard;
         anyhow::ensure!(
-            (slot as usize) < super::pci::SLOTS,
-            "invalid MSI-X slot {slot}"
-        );
-        if slot != 0 {
-            self.requester = slot << 3;
-        }
-        anyhow::ensure!(
-            saved.vectors.len() == self.entries.len(),
+            saved.vectors.len() == state.entries.len(),
             "the state has {} interrupt vectors for a device that has {}",
             saved.vectors.len(),
-            self.entries.len()
+            state.entries.len()
         );
-        self.enabled = saved.enabled;
-        self.masked = saved.masked;
-        for ((entry, pending), vector) in self
+        state.enabled = saved.enabled;
+        state.masked = saved.masked;
+        for ((entry, pending), vector) in state
             .entries
             .iter_mut()
-            .zip(self.pending.iter_mut())
+            .zip(state.pending.iter_mut())
             .zip(&saved.vectors)
         {
             *entry = Entry {
@@ -380,6 +406,7 @@ impl State {
             };
             *pending = vector.pending;
         }
+        self.sync(state);
         Ok(())
     }
 }
@@ -398,31 +425,38 @@ impl Drop for Msix {
         }
         self.routes
             .update(self.vectors.iter().map(|vector| (vector.gsi, None)));
+        self.routes
+            .give_back(u32::try_from(self.vectors.len()).unwrap_or(u32::MAX));
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod held_tests {
+    use super::Held;
 
     #[test]
-    fn interrupt_routes_follow_saved_slots_after_hotplug() {
-        let mut state = State {
-            requester: 4 << 3,
-            enabled: false,
-            masked: false,
-            entries: vec![Entry::default()],
-            pending: vec![false],
-        };
-        let saved = saved::Msix {
-            enabled: true,
-            masked: false,
-            vectors: vec![Default::default()],
-        };
-        state.restore(&saved, 0).unwrap();
-        assert_eq!(state.requester, 4 << 3);
-        state.restore(&saved, 3).unwrap();
-        assert_eq!(state.entries[0].message(state.requester).requester, 3 << 3);
-        assert!(state.restore(&saved, 32).is_err());
+    fn a_bound_counts_the_vectors_held_now_not_those_ever_held() {
+        let held = Held::new(Some(10));
+        for _ in 0..100 {
+            held.hold(6).unwrap();
+            held.give_back(6);
+        }
+        held.hold(6).unwrap();
+        held.hold(4).unwrap();
+        let refused = held.hold(1).unwrap_err().to_string();
+        assert!(
+            refused.contains("more than the 10 message interrupts"),
+            "{refused}"
+        );
+        held.give_back(4);
+        held.hold(4).unwrap();
+    }
+
+    #[test]
+    fn no_bound_refuses_nothing() {
+        let held = Held::new(None);
+        for _ in 0..10 {
+            held.hold(u32::MAX).unwrap();
+        }
     }
 }

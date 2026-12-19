@@ -4,7 +4,7 @@ use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 
-use crate::{Credentials, Sink};
+use crate::{Architecture, Credentials, Sink};
 
 type Write = unsafe extern "C" fn(
     context: *mut c_void,
@@ -19,6 +19,7 @@ unsafe extern "C" {
         username: *const c_char,
         password: *const c_char,
         reach: *const c_char,
+        architecture: *const c_char,
         stall_millis: u64,
         digest: *mut *mut c_char,
         reason: *mut *mut c_char,
@@ -29,6 +30,7 @@ unsafe extern "C" {
         username: *const c_char,
         password: *const c_char,
         reach: *const c_char,
+        architecture: *const c_char,
         stall_millis: u64,
         write: Write,
         context: *mut c_void,
@@ -42,6 +44,7 @@ unsafe extern "C" {
         username: *const c_char,
         password: *const c_char,
         reach: *const c_char,
+        architecture: *const c_char,
         stall_millis: u64,
         write: Write,
         context: *mut c_void,
@@ -187,12 +190,18 @@ pub(crate) enum Resolved {
     Unusable(String),
 }
 
-pub(crate) fn resolve(image: &str, credentials: Option<&Credentials>, reach: &str) -> Resolved {
+pub(crate) fn resolve(
+    image: &str,
+    credentials: Option<&Credentials>,
+    reach: &str,
+    architecture: Architecture,
+) -> Resolved {
     let (username, password) = secret(credentials);
-    let [image, username, password, reach] = match words([image, username, password, reach]) {
-        Ok(words) => words,
-        Err(reason) => return Resolved::Unusable(reason),
-    };
+    let [image, username, password, reach, architecture] =
+        match words([image, username, password, reach, architecture.oci()]) {
+            Ok(words) => words,
+            Err(reason) => return Resolved::Unusable(reason),
+        };
     let mut digest = GoText(ptr::null_mut());
     let mut reason = GoText(ptr::null_mut());
     // SAFETY: every pointer is alive for the call; Go reads the strings and writes
@@ -203,6 +212,7 @@ pub(crate) fn resolve(image: &str, credentials: Option<&Credentials>, reach: &st
             username.as_ptr(),
             password.as_ptr(),
             reach.as_ptr(),
+            architecture.as_ptr(),
             millis(STALL),
             &raw mut digest.0,
             &raw mut reason.0,
@@ -219,11 +229,12 @@ pub(crate) fn from_image(
     digest: &str,
     credentials: Option<&Credentials>,
     reach: &str,
+    architecture: Architecture,
     sink: &mut dyn Sink,
 ) -> Outcome {
     let (username, password) = secret(credentials);
-    let [image, digest, username, password, reach] =
-        match words([image, digest, username, password, reach]) {
+    let [image, digest, username, password, reach, architecture] =
+        match words([image, digest, username, password, reach, architecture.oci()]) {
             Ok(words) => words,
             Err(reason) => return Outcome::Unusable(reason),
         };
@@ -237,6 +248,7 @@ pub(crate) fn from_image(
                 username.as_ptr(),
                 password.as_ptr(),
                 reach.as_ptr(),
+                architecture.as_ptr(),
                 millis(STALL),
                 write,
                 context,
@@ -253,11 +265,12 @@ pub(crate) fn files(
     digest: &str,
     credentials: Option<&Credentials>,
     reach: &str,
+    architecture: Architecture,
     sink: &mut dyn Sink,
 ) -> Outcome {
     let (username, password) = secret(credentials);
-    let [image, digest, username, password, reach] =
-        match words([image, digest, username, password, reach]) {
+    let [image, digest, username, password, reach, architecture] =
+        match words([image, digest, username, password, reach, architecture.oci()]) {
             Ok(words) => words,
             Err(reason) => return Outcome::Unusable(reason),
         };
@@ -271,6 +284,7 @@ pub(crate) fn files(
                 username.as_ptr(),
                 password.as_ptr(),
                 reach.as_ptr(),
+                architecture.as_ptr(),
                 millis(STALL),
                 write,
                 context,

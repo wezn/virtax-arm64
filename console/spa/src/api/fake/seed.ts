@@ -35,9 +35,9 @@ export function says(image: string): ImageSays {
 }
 
 const controls: Control[] = [
-  { kind: "control", name: "ctl-0", at: "10.0.0.10" },
-  { kind: "control", name: "ctl-1", at: "10.0.0.11" },
-  { kind: "control", name: "ctl-2", at: "10.0.0.12" },
+  { kind: "control", name: "ctl-0", at: "10.0.0.10", architecture: "x86-64" },
+  { kind: "control", name: "ctl-1", at: "10.0.0.11", architecture: "x86-64" },
+  { kind: "control", name: "ctl-2", at: "10.0.0.12", architecture: "arm64" },
 ];
 
 export function seedEmpty(): World {
@@ -81,12 +81,13 @@ function seedWorld(): World {
   };
 
   const members: Member[] = [
-    { kind: "worker", name: "wrk-0", at: "10.0.1.10", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 61 * GiB, memoryReclaimable: 23 * GiB, memoryGiven: 180 * GiB, overcommit: 2, pool: 1.8 * 1024 * GiB, poolFree: 0.2 * 1024 * GiB, disk: 1.75 * 1024 * GiB, diskUsed: 610 * GiB, diskUnpushed: 12 * GiB, diskCached: 540 * GiB, memoryPutAway: 6 * GiB, putAwayRoom: 250 * GiB, endpoint: { as: 4200001021, endpoint: "10.255.0.10", links: [{ link: "ens6f0np0", up: true }, { link: "ens6f1np1", up: true }] } },
-    { kind: "worker", name: "wrk-1", at: "10.0.1.11", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 44 * GiB, memoryReclaimable: 31 * GiB, memoryGiven: 96 * GiB, overcommit: "disabled", pool: 1.8 * 1024 * GiB, poolFree: 0.3 * 1024 * GiB, disk: 1.75 * 1024 * GiB, diskUsed: 1.2 * 1024 * GiB, diskUnpushed: 140 * GiB, diskCached: 960 * GiB, memoryPutAway: 0, putAwayRoom: 256 * GiB, endpoint: { as: 4200001022, endpoint: "10.255.0.11", links: [{ link: "ens6f0np0", up: true }, { link: "ens6f1np1", up: false }] } },
-    { kind: "worker", name: "wrk-2", at: "10.0.1.12", membership: "serving", placement: "excluded", health: "alive", cpus: 16, memoryTotal: 64 * GiB, memoryInUse: 9 * GiB, memoryGiven: 12 * GiB, overcommit: 1.5, pool: 0.9 * 1024 * GiB, poolFree: 0.2 * 1024 * GiB, disk: 900 * GiB, diskUsed: 120 * GiB, diskUnpushed: 0, diskCached: 90 * GiB },
+    { kind: "worker", name: "wrk-0", at: "10.0.1.10", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 61 * GiB, memoryReclaimable: 23 * GiB, memoryGiven: 180 * GiB, overcommit: 2, pool: 1.8 * 1024 * GiB, poolFree: 0.2 * 1024 * GiB, disk: 1.75 * 1024 * GiB, diskUsed: 610 * GiB, diskUnpushed: 12 * GiB, diskCached: 540 * GiB, memoryPutAway: 6 * GiB, putAwayRoom: 250 * GiB, endpoint: { as: 4200001021, endpoint: "10.255.0.10", links: [{ link: "ens6f0np0", up: true }, { link: "ens6f1np1", up: true }] }, has: { architecture: "x86-64" } },
+    { kind: "worker", name: "wrk-1", at: "10.0.1.11", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 44 * GiB, memoryReclaimable: 31 * GiB, memoryGiven: 96 * GiB, overcommit: "disabled", pool: 1.8 * 1024 * GiB, poolFree: 0.3 * 1024 * GiB, disk: 1.75 * 1024 * GiB, diskUsed: 1.2 * 1024 * GiB, diskUnpushed: 140 * GiB, diskCached: 960 * GiB, memoryPutAway: 0, putAwayRoom: 256 * GiB, endpoint: { as: 4200001022, endpoint: "10.255.0.11", links: [{ link: "ens6f0np0", up: true }, { link: "ens6f1np1", up: false }] }, has: { architecture: "x86-64" } },
+    { kind: "worker", name: "wrk-2", at: "10.0.1.12", membership: "serving", placement: "excluded", health: "alive", cpus: 16, memoryTotal: 64 * GiB, memoryInUse: 9 * GiB, memoryGiven: 12 * GiB, overcommit: 1.5, pool: 0.9 * 1024 * GiB, poolFree: 0.2 * 1024 * GiB, disk: 900 * GiB, diskUsed: 120 * GiB, diskUnpushed: 0, diskCached: 90 * GiB, has: { architecture: "x86-64" } },
     { kind: "worker", name: "wrk-3", at: "10.0.1.13", membership: "draining", placement: "included", health: "alive" },
-    { kind: "ingress", name: "ing-0", at: "10.0.2.10", membership: "serving", health: "alive" },
-    { kind: "ingress", name: "ing-1", at: "10.0.2.11", membership: "serving", health: "alive" },
+    { kind: "ingress", name: "ing-0", at: "10.0.2.10", membership: "serving", health: "alive", architecture: "x86-64" },
+    { kind: "ingress", name: "ing-1", at: "10.0.2.11", membership: "serving", health: "alive", architecture: "arm64" },
+    { kind: "worker", name: "wrk-3", at: "10.0.1.13", membership: "serving", placement: "included", health: "alive", cpus: 64, memoryTotal: 256 * GiB, memoryInUse: 0, memoryGiven: 0, overcommit: 2, has: { architecture: "arm64", interruptControllers: ["gic-v3", "gic-v2"] } },
   ];
   world.members = members;
 
@@ -120,6 +121,7 @@ function seedWorld(): World {
   const disk = (made: Partial<Disk> & { size: number; age: number }): Disk => {
     const { age, ...rest } = made;
     const out: Disk = { id: id("dsk"), ready: true, frozen: false, made: ago(age), ...rest };
+    if (out.says && out.architecture === undefined) out.architecture = "x86-64";
     world.disks.push(out);
     return out;
   };
@@ -251,6 +253,7 @@ function seedWorld(): World {
     if (plan.labels) machine.labels = { ...plan.labels };
     if (plan.tags) machine.tags = [...plan.tags];
     if (plan.on) machine.on = plan.on;
+    machine.needs = { architecture: "x86-64" };
     if (plan.ended) machine.ended = plan.ended;
     if (!plan.efi) {
       const image = says(plan.image!);

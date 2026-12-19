@@ -46,6 +46,10 @@ fn change(n: u64) -> proto::Change {
                 at: format!("10.0.{}.{}", n / 200, n % 200),
                 kind: proto::NodeKind::Worker as i32,
                 applies: Some(crate::APPLIES),
+                has: Some(virtax_machine::proto::Has {
+                    architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                    interrupt_controllers: Vec::new(),
+                }),
             }),
             2 => {
                 let (segment, layer) = place(n);

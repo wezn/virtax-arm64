@@ -1247,15 +1247,14 @@ mod tests {
     /// that same region on every later session before any ring is set; the
     /// device reset by the machine has a new one.
     #[test]
-    #[cfg(target_arch = "x86_64")]
     #[ignore = "needs /dev/kvm"]
     fn a_block_s_requests_in_flight_are_kept_across_its_storage_server_s_sessions_until_it_resets()
     {
-        let kvm = kvm_ioctls::Kvm::new().expect("KVM");
-        let vm = kvm.create_vm().expect("a VM");
-        vm.create_irq_chip().expect("an interrupt chip");
-        let routes = Arc::new(crate::vm::interrupts::Routes::new(Arc::new(vm)).expect("routes"));
-        let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 2).expect("MSI-X"));
+        let vm = crate::vm::arch::machine_for_tests();
+        let routes = Arc::new(
+            crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default()).expect("routes"),
+        );
+        let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 2, 0).expect("MSI-X"));
         let backing = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
         backing.set_len(0x10000).unwrap();
         let memory = GuestMemoryMmap::from_ranges_with_files([(

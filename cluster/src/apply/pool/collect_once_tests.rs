@@ -306,6 +306,7 @@ fn made(n: u64) -> [Change; 4] {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk,
                     size: Some(model::Size {
                         cpus: 1,
@@ -330,6 +331,10 @@ fn joined(state: &mut State, seen: &mut Seen) {
             at: String::from("10.9.0.1"),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         }),
         seen,
         "join",

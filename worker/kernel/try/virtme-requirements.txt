@@ -1,5 +1,6 @@
 # virtme-ng and what it needs, each pinned by the sha256 of the wheel ./setup installs for in-stock-vm
-# (pip install --require-hashes --no-deps --only-binary :all:, Python 3.12 on x86-64 or ARM64 Linux).
+# (pip install --require-hashes --no-deps --only-binary :all:, Python 3.12 on x86-64 or arm64 Linux: charset-normalizer
+# has a wheel of each).
 virtme-ng==1.42 --hash=sha256:99589f1f5d74249038fe3c52aad9d3c33cb82a2d9617997511d4489fc709a707
 argcomplete==3.9.1 --hash=sha256:5bb5a4babbc5d57d2a5a935a3fd2f544f81085ef0102ef47be573f88b5ac2b21
 requests==2.34.2 --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0

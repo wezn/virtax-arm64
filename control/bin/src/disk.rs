@@ -54,6 +54,14 @@ impl Service for Api {
                 "a disk from an image signs in with a credential or with a user name and a password, not both",
             ));
         }
+        let state = self.state();
+        if request.architecture.is_some_and(|architecture| {
+            architecture != virtax_machine::proto::Architecture::X8664 as i32
+        }) && !virtax_cluster::rules::eighth(&state)
+        {
+            return Err(self.rules_not_agreed(&state, virtax_cluster::rules::EIGHTH));
+        }
+        drop(state);
         let credential = request.credential.unwrap_or_default();
         let credentials = request
             .credentials
@@ -74,6 +82,7 @@ impl Service for Api {
             })
             .transpose()?;
         self.propose(Change::DiskFromImage(DiskFromImage {
+            architecture: request.architecture,
             id: new_id(Kind::Disk)?,
             made: Some(now()),
             image: request.image,

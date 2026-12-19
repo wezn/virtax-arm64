@@ -10,31 +10,44 @@ bun_version=1.4.4
 node_version=24.22.2
 pebble_version=2.10.3
 
-arch=$(uname -m)
-case "$arch" in
+# Each tool for the machine's own architecture, under the name its project gives that architecture.
+case "$(uname -m)" in
 x86_64)
-    bun_arch=x64
-    node_arch=x64
-    go_arch=amd64
-    qemu='qemu-system-x86'
+    zig_arch=x86_64
     zig_sha256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+    bpf_linker_arch=x86_64
     bpf_linker_sha256=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
+    bun_arch=x64
     bun_sha256=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
+    node_arch=x64
     node_sha256=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
+    go_arch=amd64
     pebble_sha256=7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2
+    qemu=qemu-system-x86
+    # What the check cross-builds the workspace for arm64 with: the C and C++ compilers and the C library of Ubuntu's
+    # cross toolchain (qemu-user, under which its tests run, comes with the arm64 guest's below).
+    other=(gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross)
+    other_target=aarch64-unknown-linux-gnu
     ;;
 aarch64)
-    bun_arch=aarch64
-    node_arch=arm64
-    go_arch=arm64
-    qemu='qemu-system-arm'
+    zig_arch=aarch64
     zig_sha256=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+    bpf_linker_arch=aarch64
     bpf_linker_sha256=248e25f5c6a7242b054bd8f705470abb7a5a79b2b7c07df347c5d7049b783452
+    bun_arch=aarch64
     bun_sha256=baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e
+    node_arch=arm64
     node_sha256=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8
+    go_arch=arm64
     pebble_sha256=1dc8fa9b1dd68529eb62fe685d3a40d5929cea8a17fefbff0940aed0901a1a47
+    qemu=qemu-system-arm
+    other=()
+    other_target=
     ;;
-*) echo "setup: unsupported architecture $arch" >&2; exit 1 ;;
+*)
+    echo "setup: this machine is $(uname -m); virtax builds on x86_64 and aarch64" >&2
+    exit 1
+    ;;
 esac
 
 as_root() {
@@ -74,28 +87,47 @@ go_modules() {
     (cd worker/images && env "${auth[@]}" GOTOOLCHAIN=local GOPRIVATE='github.com/boxd-sh/*' go mod download)
 }
 
+# `./setup --release` sets up what a release's build needs alone (release/build), and none of what only ./check runs:
+# the machine emulators and virtme-ng that boot stock kernels, the hosts' kernel headers and nftables of the root tests,
+# pebble, the kinds of link.
 go_modules=yes
-case "${1:-}" in
-'') ;;
---without-go-modules) go_modules=no ;;
---go-modules)
-    go_modules
-    exit 0
-    ;;
-*)
-    echo "usage: ./setup [--without-go-modules | --go-modules]" >&2
-    exit 2
-    ;;
-esac
+release=no
+for argument in "$@"; do
+    case "$argument" in
+    --without-go-modules) go_modules=no ;;
+    --release) release=yes ;;
+    --go-modules)
+        go_modules
+        exit 0
+        ;;
+    *)
+        echo "usage: ./setup [--release] [--without-go-modules | --go-modules]" >&2
+        exit 2
+        ;;
+    esac
+done
 
 
-say "packages from Ubuntu"
+# Installs the packages given, asking apt first what it would do (-s): what it refuses is said in its own words, the
+# packages it names, and nothing is installed.
+apt_install() {
+    local said
+    if ! said=$(apt-get install -s --no-install-recommends "$@" 2>&1); then
+        say "apt refuses to install what setup asks ($*); it says:"
+        printf '%s\n' "$said" | grep -E '^E: |^ [^ ].* : |but it is not|but .* is to be installed|held' >&2 || true
+        say "and its resolver, step by step:"
+        apt-get install -s --no-install-recommends -o Debug::pkgProblemResolver=yes "$@" 2>&1 | tail -n 60 >&2 || true
+        exit 1
+    fi
+    as_root apt-get install -y -qq --no-install-recommends "$@" >/dev/null
+}
+
+say "packages from Ubuntu$([ "$release" = no ] || echo ", what a release's build needs")"
 as_root apt-get update -qq
-as_root apt-get install -y -qq --no-install-recommends \
-    bc bison build-essential ca-certificates cpio curl e2fsprogs erofs-utils flex genisoimage git gnupg golang-go libelf-dev libssl-dev \
-    iproute2 linux-headers-generic nftables "$qemu" rpm unzip xz-utils zstd \
-    util-linux python3-venv busybox-static file \
-    >/dev/null
+packages=(bc bison build-essential ca-certificates cpio curl e2fsprogs erofs-utils flex git gnupg golang-go libelf-dev
+    libssl-dev rpm unzip xz-utils zstd iproute2 util-linux busybox-static file "${other[@]}")
+[ "$release" = yes ] || packages+=(linux-headers-generic "$qemu" nftables python3-venv)
+apt_install "${packages[@]}"
 
 say "clang, lld and llvm $llvm_major from apt.llvm.org"
 keyring=/usr/share/keyrings/llvm.gpg
@@ -109,11 +141,11 @@ if [ "$(cat "$source_file" 2>/dev/null)" != "$source_line" ]; then
     echo "$source_line" | as_root tee "$source_file" >/dev/null
     as_root apt-get update -qq
 fi
-as_root apt-get install -y -qq --no-install-recommends "clang-$llvm_major" "lld-$llvm_major" "llvm-$llvm_major" >/dev/null
+apt_install "clang-$llvm_major" "lld-$llvm_major" "llvm-$llvm_major"
 
 say "zig $zig_version"
 if [ "$(zig version 2>/dev/null || true)" != "$zig_version" ]; then
-    archive=zig-$arch-linux-$zig_version
+    archive=zig-$zig_arch-linux-$zig_version
     verified_download "https://ziglang.org/download/$zig_version/$archive.tar.xz" "$scratch/zig.tar.xz" "$zig_sha256"
     as_root rm -rf "/usr/local/lib/$archive"
     as_root tar -xJf "$scratch/zig.tar.xz" -C /usr/local/lib
@@ -140,6 +172,19 @@ if [ "$(node --version 2>/dev/null || true)" != "v$node_version" ]; then
     as_root tar -xJf "$scratch/node.tar.xz" -C /usr/local/lib
     as_root ln -sfn "/usr/local/lib/$archive/bin/node" /usr/local/bin/node
 fi
+# npm and npx of the same archive, which release/published-files packs the TypeScript SDK with, where the archive is
+# here (unpacked by this setup, now or before). A node of the same version from elsewhere (nvm's, a distribution's)
+# brings its own npm and npx, which are left as they are; one that brings none is refused.
+node_bin=/usr/local/lib/node-v$node_version-linux-$node_arch/bin
+for program in npm npx; do
+    if [ -x "$node_bin/$program" ] && [ "$(readlink "/usr/local/bin/$program" 2>/dev/null)" != "$node_bin/$program" ]; then
+        as_root ln -sfn "$node_bin/$program" "/usr/local/bin/$program"
+    fi
+done
+if ! npm --version >/dev/null 2>&1; then
+    echo "setup: node $(node --version 2>/dev/null) is here from elsewhere ($(command -v node)) and brings no npm that answers: install that node's npm, or remove it so that setup unpacks node v$node_version with its own" >&2
+    exit 1
+fi
 
 say "rustup and the Rust toolchains"
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -147,17 +192,28 @@ if ! command -v rustup >/dev/null; then
     curl -fsSL --retry 3 https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
 fi
 rustup toolchain install "$(channel_of rust-toolchain.toml)" --profile minimal --component clippy,rustfmt
+[ -z "$other_target" ] || rustup target add --toolchain "$(channel_of rust-toolchain.toml)" "$other_target"
 rustup toolchain install "$(channel_of worker/ebpf/rust-toolchain.toml)" --profile minimal --component rust-src,clippy,rustfmt
+
+# On an x86-64 machine the arm64 guest is built across: the cross compiler for its kernel, qemu-user and the aarch64
+# toolchain for its init. An arm64 machine builds it with its own: its gcc is aarch64-linux-gnu-gcc by that very name,
+# and its toolchain is the aarch64 one.
+if [ "$(uname -m)" = x86_64 ]; then
+    say "what builds the arm64 guest here: the cross compiler for its kernel, qemu-user and the aarch64 toolchain for its init"
+    apt_install gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-user-static binfmt-support
+    rustup toolchain install "$(channel_of rust-toolchain.toml)-aarch64-unknown-linux-gnu" --force-non-host --profile minimal
+fi
 
 say "bpf-linker $bpf_linker_version"
 if [ "$(bpf-linker --version 2>/dev/null || true)" != "bpf-linker $bpf_linker_version" ]; then
     verified_download \
-        "https://github.com/aya-rs/bpf-linker/releases/download/v$bpf_linker_version/bpf-linker-$arch-unknown-linux-musl.tar.zst" \
+        "https://github.com/aya-rs/bpf-linker/releases/download/v$bpf_linker_version/bpf-linker-$bpf_linker_arch-unknown-linux-musl.tar.zst" \
         "$scratch/bpf-linker.tar.zst" "$bpf_linker_sha256"
     tar --zstd -xf "$scratch/bpf-linker.tar.zst" -C "$scratch"
     install -m 755 "$scratch/bpf-linker" "$HOME/.cargo/bin/bpf-linker"
 fi
 
+if [ "$release" = no ]; then
 say "pebble $pebble_version"
 if ! pebble -version 2>/dev/null | grep -qF "$pebble_version"; then
     verified_download \
@@ -165,6 +221,7 @@ if ! pebble -version 2>/dev/null | grep -qF "$pebble_version"; then
         "$scratch/pebble.tar.gz" "$pebble_sha256"
     tar -xzf "$scratch/pebble.tar.gz" -C "$scratch"
     as_root install -m 755 "$scratch/pebble-linux-$go_arch/linux/$go_arch/pebble" /usr/local/bin/pebble
+fi
 fi
 
 [ "$go_modules" = no ] || go_modules
@@ -177,6 +234,11 @@ if ! grep -qxF "$profile_line" "$HOME/.profile" 2>/dev/null; then
     echo "$profile_line" >>"$HOME/.profile"
 fi
 
+if [ "$release" = yes ]; then
+    say "done: what a release's build needs"
+    exit 0
+fi
+
 say "virtme-ng $virtme_version, which boots a stock kernel for worker/kernel/try/in-stock-vm, pinned by hash"
 virtme_venv=$HOME/.local/share/virtax-virtme
 if [ "$("$virtme_venv/bin/vng" --version 2>/dev/null || true)" != "virtme-ng $virtme_version" ] ||
@@ -185,6 +247,21 @@ if [ "$("$virtme_venv/bin/vng" --version 2>/dev/null || true)" != "virtme-ng $vi
     "$virtme_venv/bin/pip" install --quiet --require-hashes --no-deps --only-binary :all: \
         -r worker/kernel/try/virtme-requirements.txt
     cp worker/kernel/try/virtme-requirements.txt "$virtme_venv/requirements.txt"
+fi
+# virtme-ng's wheel carries its init built for x86-64 alone: on arm64 the same release's init is built from its source,
+# pinned by its commit, and put in the wheel's place.
+if [ "$(uname -m)" = aarch64 ]; then
+    virtme_commit=a89f3d39428720e953843900edcdd0246c272856
+    init=$("$virtme_venv/bin/python" -c 'import os, virtme; print(os.path.dirname(virtme.__file__))')/guest/bin/virtme-ng-init
+    if ! file "$init" | grep -q aarch64; then
+        git -c advice.detachedHead=false clone -q --branch "v$virtme_version" --depth 1 https://github.com/arighi/virtme-ng.git "$scratch/virtme-ng"
+        [ "$(git -C "$scratch/virtme-ng" rev-parse HEAD)" = "$virtme_commit" ] || {
+            say "virtme-ng v$virtme_version is not the commit $virtme_commit"
+            exit 1
+        }
+        (cd "$scratch/virtme-ng/virtme_ng_init" && CARGO_TARGET_DIR="$scratch/virtme-init" cargo build --release --locked --quiet)
+        install -m 755 "$scratch/virtme-init/release/virtme-ng-init" "$init"
+    fi
 fi
 mkdir -p "$HOME/.local/bin"
 ln -sfn "$virtme_venv/bin/vng" "$HOME/.local/bin/vng"

@@ -41,6 +41,14 @@ enum Architecture {
   ARCHITECTURE_ARM64 = 1;
 }
 
+// From rules 8: an arm64 machine's interrupt controller. GIC_V3 is a GICv3
+// with its ITS, GIC_V2 a GICv2 with no ITS, for a machine of at most 8
+// processors.
+enum InterruptController {
+  INTERRUPT_CONTROLLER_GIC_V3 = 0;
+  INTERRUPT_CONTROLLER_GIC_V2 = 1;
+}
+
 enum Phase {
   PHASE_STOPPED = 0;
   PHASE_RUNNING = 1;

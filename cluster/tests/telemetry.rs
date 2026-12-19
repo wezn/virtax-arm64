@@ -239,6 +239,10 @@ async fn raft_metrics_follow_the_log_and_only_the_leader_says_how_far_behind_oth
                 at: address(21).to_string(),
                 kind: virtax_cluster::proto::NodeKind::Worker as i32,
                 applies: Some(virtax_cluster::APPLIES),
+                has: Some(virtax_machine::proto::Has {
+                    architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                    interrupt_controllers: Vec::new(),
+                }),
             })),
         },
         None,

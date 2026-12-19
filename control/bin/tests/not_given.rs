@@ -109,6 +109,7 @@ fn size(cpus: u32, memory: u64) -> Option<model::Size> {
 fn oci(size: Option<model::Size>, inside: Option<model::Inside>) -> Option<model::Start> {
     Some(model::Start {
         from: Some(model::start::From::Oci(Box::new(model::FromOci {
+            interrupt_controller: None,
             disk: s("dsk_x"),
             size,
             inside,
@@ -289,6 +290,7 @@ async fn machine_requests_name_what_they_leave_out() {
         "start.oci.disk",
         m.create(create(Some(model::Start {
             from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                interrupt_controller: None,
                 disk: s(""),
                 size: size(1, 1 << 30),
                 inside: None,
@@ -367,6 +369,7 @@ async fn machine_requests_name_what_they_leave_out() {
     let efi = |disk: &str, size: Option<model::Size>| {
         create(Some(model::Start {
             from: Some(model::start::From::Efi(model::FromEfi {
+                architecture: None,
                 disk: s(disk),
                 size,
             })),
@@ -1263,6 +1266,7 @@ async fn certificate_network_point_and_disk_requests_name_what_they_leave_out() 
     case!("size", d.create(disk::CreateRequest::default()));
     let image =
         |credentials: Option<disk::Credentials>, credential: Option<&str>| disk::FromImageRequest {
+            architecture: None,
             image: s("docker.io/library/alpine:3"),
             credentials,
             credential: credential.map(s),
@@ -2079,4 +2083,38 @@ async fn a_join_under_a_name_longer_than_a_name_in_dns_is_refused_in_words() {
         virtax_program::failure_detail(&refused, "virtax.cluster.NodeNameTooLong")
             .expect("the refusal says the length");
     assert_eq!((detail.length, detail.most), (254, 253));
+}
+
+#[tokio::test]
+async fn a_join_under_a_control_node_s_name_is_refused_in_words() {
+    use cluster::cluster_client::ClusterClient;
+    let bench = bench().await;
+    let mut cs = ClusterClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    for kind in [
+        cl::learner::Kind::Worker(cl::Worker {
+            name: s("ctl-0"),
+            at: s("10.0.0.9"),
+        }),
+        cl::learner::Kind::Ingress(cl::Ingress {
+            name: s("ctl-0"),
+            at: s("10.0.0.9"),
+        }),
+    ] {
+        let refused = cs
+            .join(cluster::JoinRequest {
+                node: Some(cl::Learner { kind: Some(kind) }),
+                applies: None,
+            })
+            .await
+            .expect_err("a control node's name is refused");
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+        assert_eq!(
+            refused.message(),
+            "a control node of the cluster has this name"
+        );
+        let detail: cl::NodeNameTaken =
+            virtax_program::failure_detail(&refused, "virtax.cluster.NodeNameTaken")
+                .expect("the refusal names the node");
+        assert_eq!(detail.node, "ctl-0");
+    }
 }

@@ -130,16 +130,22 @@ unpack() {
     mktemp -d "$scratch/unpacked.XXXXXX"
 }
 
-arch=$("$here/linux-arch" "$release")
 archives=()
 for archive in "$release"/*.tar.gz; do
     [ "$(basename "$archive")" = LICENSES.tar.gz ] || archives+=("$archive")
 done
-[ -e "$release/virtax-server-linux-$arch.tar.gz" ] || fault "there is no virtax-server-linux-$arch.tar.gz"
-[ -e "$release/virtax-guest-$arch.tar.gz" ] || fault "there is no virtax-guest-$arch.tar.gz"
+[ -e "$release/virtax-server-linux-x86_64.tar.gz" ] || fault "there is no virtax-server-linux-x86_64.tar.gz"
+[ -e "$release/virtax-guest-x86_64.tar.gz" ] || fault "there is no virtax-guest-x86_64.tar.gz"
+# Every other architecture a release carries has its server and its guest both.
+for server in "$release"/virtax-server-linux-*.tar.gz; do
+    [ -e "$server" ] || continue
+    arch=${server##*/virtax-server-linux-}
+    arch=${arch%.tar.gz}
+    [ -e "$release/virtax-guest-$arch.tar.gz" ] || fault "there is virtax-server-linux-$arch.tar.gz but no virtax-guest-$arch.tar.gz"
+done
 vx=("$release"/vx-*.tar.gz)
 [ "${#vx[@]}" -gt 0 ] || fault "there is no vx-<os>-<arch>.tar.gz"
-guest=""
+declare -A guests=()
 for archive in "${archives[@]}"; do
     name=$(basename "$archive")
     dir=$(unpack)
@@ -149,7 +155,12 @@ for archive in "${archives[@]}"; do
     fi
     links "$name" "$dir"
     holds "$name" repository "$dir"
-    [ "$name" != "virtax-guest-$arch.tar.gz" ] || guest=$dir
+    case "$name" in
+    virtax-guest-*.tar.gz)
+        arch=${name#virtax-guest-}
+        guests[${arch%.tar.gz}]=$dir
+        ;;
+    esac
 done
 
 debs=("$release"/virtax-host-dkms_*_all.deb)
@@ -350,7 +361,9 @@ if [ -n "$dir" ]; then
     elif [ "$(sha256sum <"$tarball" | cut -d' ' -f1)" != "$pinned" ]; then
         fault "$source_file's linux-$version.tar.xz is not the one guest/linux/build pins (sha256 $pinned)"
     fi
-    for file in guest/linux/config guest/linux/config.x86_64 guest/linux/config.aarch64 guest/linux/build; do
+    configs=(guest/linux/config guest/linux/build)
+    ! git -C "$repo" cat-file -e HEAD:guest/linux/config-arm64 2>/dev/null || configs+=(guest/linux/config-arm64)
+    for file in "${configs[@]}"; do
         if linked "$dir" "$file" || [ ! -f "$dir/$file" ]; then
             fault "$source_file has no $file"
         elif ! git -C "$repo" show "HEAD:$file" | cmp -s - "$dir/$file"; then
@@ -363,7 +376,7 @@ fi
 # libraries in the guest's archive (assets/init/lib) each the file of a binary package it pins, and none other.
 libraries_file=virtax-guest-libraries-source.tar
 pins="$scratch/guest-libraries"
-git -C "$repo" show HEAD:release/guest-libraries | "$here/guest-libraries-for" "$arch" >"$pins"
+git -C "$repo" show HEAD:release/guest-libraries >"$pins"
 unpack_tar "$libraries_file"
 dir=$unpacked
 if [ -n "$dir" ]; then
@@ -381,10 +394,23 @@ if [ -n "$dir" ]; then
             fault "$libraries_file holds $file, which release/guest-libraries does not pin"
     done < <(cd "$dir" && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
 fi
-if [ -n "$guest" ]; then
-    binaries="$scratch/binaries"
-    if ! "$here/guest-libraries-fetch" "$pins" "${VIRTAX_GUEST_LIBRARIES_CACHE:-$scratch/guest-libraries-cache}" binary >"$scratch/fetched" 2>"$scratch/err"; then
-        fault "the binary packages release/guest-libraries pins cannot be had: $(head -n 1 "$scratch/err")"
+# Each architecture's guest against its own pins: x86_64's in release/guest-libraries, every other's in
+# release/guest-libraries-<arch>, whose source is the one release/guest-libraries pins.
+for arch in "${!guests[@]}"; do
+    guest=${guests[$arch]}
+    archive=virtax-guest-$arch.tar.gz
+    arch_pins=$pins pins_name=release/guest-libraries
+    if [ "$arch" != x86_64 ]; then
+        pins_name=release/guest-libraries-$arch
+        arch_pins="$scratch/guest-libraries-$arch"
+        if ! git -C "$repo" show "HEAD:release/guest-libraries-$arch" >"$arch_pins" 2>/dev/null; then
+            fault "$archive has no pins: the commit has no release/guest-libraries-$arch"
+            continue
+        fi
+    fi
+    binaries="$scratch/binaries-$arch"
+    if ! "$here/guest-libraries-fetch" "$arch_pins" "${VIRTAX_GUEST_LIBRARIES_CACHE:-$scratch/guest-libraries-cache}" binary >"$scratch/fetched" 2>"$scratch/err"; then
+        fault "the binary packages $pins_name pins cannot be had: $(head -n 1 "$scratch/err")"
     else
         while IFS= read -r deb; do
             mkdir -p "$binaries/$(basename "$deb")"
@@ -394,21 +420,21 @@ if [ -n "$guest" ]; then
         while read -r what name deb file; do
             [ "$what" = library ] || continue
             if linked "$guest" "assets/init/lib/$name" || [ ! -f "$lib/$name" ]; then
-                fault "virtax-guest-$arch.tar.gz has no assets/init/lib/$name"
+                fault "$archive has no assets/init/lib/$name"
             elif [ -L "$binaries/$deb/$file" ] || [ ! -f "$binaries/$deb/$file" ]; then
-                fault "release/guest-libraries names $file of $deb, which that package does not hold as a file"
+                fault "$pins_name names $file of $deb, which that package does not hold as a file"
             elif ! cmp -s "$binaries/$deb/$file" "$lib/$name"; then
-                fault "virtax-guest-$arch.tar.gz's assets/init/lib/$name is not $deb's $file: its source is not the one published"
+                fault "$archive's assets/init/lib/$name is not $deb's $file: its source is not the one published"
             fi
-        done < <(grep -v '^#' "$pins")
+        done < <(grep -v '^#' "$arch_pins")
         if [ -d "$lib" ] && [ ! -L "$lib" ]; then
             while IFS= read -r name; do
-                awk -v name="$name" '$1 == "library" && $2 == name { found = 1 } END { exit !found }' "$pins" ||
-                    fault "virtax-guest-$arch.tar.gz has assets/init/lib/$name, which release/guest-libraries does not pin"
+                awk -v name="$name" '$1 == "library" && $2 == name { found = 1 } END { exit !found }' "$arch_pins" ||
+                    fault "$archive has assets/init/lib/$name, which $pins_name does not pin"
             done < <(cd "$lib" && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
         fi
     fi
-fi
+done
 
 # The release's own files that say the terms and the source are listed in SHA256SUMS, by their sums, as the rest.
 if [ ! -f "$release/SHA256SUMS" ]; then
