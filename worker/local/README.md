@@ -172,9 +172,27 @@ A snapshot on a VirGL network holds the CUDA state and the VirGL state. If eithe
 | --- | --- |
 | Without GPU state (format 1) | Any network without VirGL |
 | With CUDA state (format 2) | `--vgpu` without `--virgl` |
-| With CUDA and VirGL state (format 3) | `--vgpu --virgl` |
+| With CUDA and headless VirGL (format 3) | `--vgpu --virgl` without `--display` |
+| With CUDA, VirGL and a monitor (format 4) | `--vgpu --virgl --display` |
 
 Networks from before this option have no VirGL device. The option cannot be changed on an existing network, so create a new one. Workers from before this option refuse format 3.
+
+### Watch a guest on the virtual monitor
+
+With the VirGL installation above, create a network with a connected monitor.
+
+```sh
+vx-gpu network create --name screen --vgpu --virgl --display
+vx-gpu open
+```
+
+Create a machine on `screen` and run a guest program that sets a display mode and presents frames. The [fork demo](../gpu/tests/display.md) does this with Mesa and DRM at 1280 × 720. An offscreen render alone leaves the monitor blank. The console shows the current frame and lets you pause updates without pausing the VM. To save a frame from a machine named `scene`, use a new file path.
+
+```sh
+vx-gpu display scene --output frame.png
+```
+
+The monitor is view-only. Keep the dashboard token private since it also grants access to the guest screen. Capture a fresh snapshot after upgrading the renderer. Older snapshots with a different VirGL capability set cannot be replayed.
 
 ## Optional matrix gateway
 
@@ -189,15 +207,16 @@ The service uses cuBLAS SGEMM for row-major matrices. Each dimension must be bet
 
 ## Local API
 
-Use an `Authorization` header with a Bearer token read from the private `token` file. Requests and responses are JSON. The default guest command timeout is 20 seconds. Command output is bounded to 2 MiB. The following routes are relative to `/api/v1`.
+Use an `Authorization` header with a Bearer token read from the private `token` file. Requests and responses use JSON except for binary transfers and monitor images. The default guest command timeout is 20 seconds. Command output is bounded to 2 MiB. The following routes are relative to `/api/v1`.
 
 | Method and path | Operation |
 | --- | --- |
 | `GET /inventory` | Host, machine, network, disk and snapshot inventory |
-| `POST /networks` | `{"name":"team","gpu":false,"vgpu":false,"virgl":false,"internet":false}`. `virgl` and the optional `vgpu_memory_mib` require `vgpu` |
+| `POST /networks` | `{"name":"team","gpu":false,"vgpu":false,"virgl":false,"display":false,"internet":false}`. `virgl` and the optional `vgpu_memory_mib` require `vgpu`. The `display` option requires `virgl` |
 | `POST /disks` | `{"name":"work","size_mib":512}` with optional `image` |
 | `POST /machines` | `{"name":"test","image":"docker.io/library/alpine:3.22","network":"team","data":"work","command":["/bin/sleep","3600"]}` |
 | `POST /machines/ID/exec` | `{"command":["uname","-m"],"timeout":10}` |
+| `GET /machines/ID/display` | Current monitor frame as `image/png` |
 | `GET /machines/ID/logs` | Last 100 lines of the main process |
 | `POST /machines/ID/ACTION` | `start`, `pause`, `resume`, `stop` or `force-stop` |
 | `POST /machines/ID/capture` | `{"name":"snap"}` |
