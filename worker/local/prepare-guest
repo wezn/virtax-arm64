@@ -11,6 +11,10 @@ mkdir -p "$root"/{bin,dev,sys,proc,init/lib,kernel,tmp}
 cp /usr/bin/busybox "$root/bin/"
 ln -s busybox "$root/bin/sh"
 cp "$here/start" "$root/start"
+if [[ ${3:-} == virtax-gpu ]]; then
+    make -j2 -C "$here/../gpu" .build/virtax-gpu-owner
+    cp "$here/../gpu/.build/virtax-gpu-owner" "$root/init/"
+fi
 cp "$bin"/{virtax-init,libvirtax_init.so} "$root/init/"
 strip "$root"/init/{virtax-init,libvirtax_init.so}
 for lib in /lib/ld-linux-aarch64.so.1 /lib/aarch64-linux-gnu/{libgcc_s.so.1,libc.so.6,libm.so.6}; do

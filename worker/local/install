@@ -90,7 +90,7 @@ else
     mv "$stage/kernel" "$stage/guest/Image"
 fi
 [[ $(dd if="$stage/guest/Image" bs=1 skip=56 count=4 status=none) == ARMd ]] || fail "Expected a gzip or uncompressed ARM64 Linux Image."
-"$here/prepare-guest" "$out" "$stage/guest/initramfs.cpio"
+"$here/prepare-guest" "$out" "$stage/guest/initramfs.cpio" "$profile"
 uname -r > "$stage/guest/version"
 cp -r "$spa/assets" "$stage/console/"
 cp "$spa/local.html" "$stage/console/index.html"

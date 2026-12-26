@@ -7,4 +7,7 @@ for module in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport
         /bin/busybox insmod "/kernel/$module.ko"
     fi
 done
+if [ -x /init/virtax-gpu-owner ]; then
+    /init/virtax-gpu-owner --background
+fi
 exec /init/virtax-init --library libvirtax_init.so
