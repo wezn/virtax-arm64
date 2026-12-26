@@ -11,7 +11,7 @@ struct MemoryStats {
   u64 mapped = 0;    // Bytes of 2 MiB pages backing them, shared or not.
   u64 shared = 0;    // The part of mapped that is held in the page pool, read-only here.
   u64 cow = 0;       // Total bytes copied since construction to make shared pages writable.
-  u64 imported = 0;  // The part of shared that another process or an earlier restore allocated.
+  u64 imported = 0;  // The part of shared that was mapped from the pool instead of allocated here.
 };
 
 // Device memory of one guest session at addresses that survive checkpoints.
@@ -26,7 +26,8 @@ struct MemoryStats {
 class Memory {
 public:
   // poolFd is a borrowed keeper.py PagePool channel, or -1 to never share pages. Several Memory
-  // objects of a process may use the same one. If the channel fails, pages simply stop being shared.
+  // objects of a process may use the same one. If the channel fails, pages simply stop being
+  // shared.
   Memory(u32 slot, int poolFd, u64 limitBytes);
   ~Memory();
   Memory(const Memory &) = delete;
@@ -41,8 +42,8 @@ public:
   bool contains(u64 ptr, u64 bytes) const;
 
   // Call before the host writes to a range, and before launching a kernel whose writes are unknown.
-  // These replace shared pages with private copies at the same address. A failure leaves the contents
-  // intact and the call can be repeated.
+  // These replace shared pages with private copies at the same address. A failure leaves the
+  // contents intact and the call can be repeated.
   void writable(u64 ptr, u64 bytes);
   void writableAll();
 
