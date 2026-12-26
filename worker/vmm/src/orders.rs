@@ -1465,7 +1465,7 @@ impl vmm_server::Vmm for Orders {
             // state is never taken, and it runs on as before until its end
             // stops or restarts it.
             if vm.pause() == crate::vm::vcpu::Paused::Ended {
-                tracing::info!(machine = %held.machine.id, "the machine is not paused: one of its processors ended, and the machine with it");
+                tracing::info!(machine = %held.machine.id, "the machine is not paused: the machine is ending");
                 let _ = vm.resume();
                 return Err(ending());
             }
@@ -1493,8 +1493,13 @@ impl vmm_server::Vmm for Orders {
                 return Err(wrong_phase(held.phase));
             };
             if let Err(lost) = vm.resume() {
+                let error = if vm.gpu_lost() {
+                    cannot_start("the virgl renderer cannot resume".into())
+                } else {
+                    blocks_lost(&lost)
+                };
                 shared.publish(&holding);
-                return Err(blocks_lost(&lost));
+                return Err(error);
             }
             held.phase = Phase::Running;
             let reply = busy(held);

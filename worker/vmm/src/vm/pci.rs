@@ -192,8 +192,8 @@ pub struct Root {
     /// its eject comes late. No device goes there until it does, and that
     /// eject takes nothing away.
     owed: u32,
-    /// The block the machine boots from: with its vsock, assets, memory and
-    /// balloon, a device the machine never lets go of.
+    /// The block the machine boots from: with its vsock, assets, memory,
+    /// balloon and GPU, a device the machine never lets go of.
     boot: Option<String>,
 }
 
@@ -277,8 +277,8 @@ impl Root {
     }
 
     /// Whether the device in `slot` is one the machine never lets go of: its
-    /// boot block, vsock, assets, memory or balloon. Only its other blocks
-    /// and its nets come and go.
+    /// boot block, vsock, assets, memory, balloon or GPU. Only its other
+    /// blocks and its nets come and go.
     fn kept(&self, slot: usize) -> bool {
         let Some(Some(function)) = self.functions.get(slot) else {
             return false;
@@ -290,7 +290,8 @@ impl Root {
             saved::Kind::Vsock
             | saved::Kind::Assets
             | saved::Kind::Memory
-            | saved::Kind::Balloon => true,
+            | saved::Kind::Balloon
+            | saved::Kind::Gpu => true,
         }
     }
 
@@ -425,10 +426,9 @@ impl Root {
 
     /// Tries again each function whose backend was lost.
     pub fn repair_lost(&mut self) {
-        for function in self
-            .functions()
-            .filter(|function| function.lost() || function.unjoined())
-        {
+        for function in self.functions().filter(|function| {
+            function.label().kind != saved::Kind::Gpu && (function.lost() || function.unjoined())
+        }) {
             function.repair();
         }
     }
@@ -481,8 +481,33 @@ impl Root {
         self.functions().try_for_each(|function| function.quiesce())
     }
 
+    pub fn gpu(&mut self) -> Option<&mut Box<dyn Function>> {
+        self.functions()
+            .find(|function| function.label().kind == saved::Kind::Gpu)
+    }
+
     pub fn thaw(&mut self) {
         self.functions().for_each(|function| function.thaw());
+    }
+
+    /// Leave the renderer checkpointable if a missing disk prevents resume.
+    pub fn resume(&mut self) -> Vec<String> {
+        if self.gpu().is_none() {
+            self.thaw();
+            self.repair_lost();
+            return self.lost();
+        }
+        self.functions()
+            .filter(|f| f.label().kind != saved::Kind::Gpu)
+            .for_each(|f| f.thaw());
+        self.repair_lost();
+        let blocked = self
+            .functions()
+            .any(|f| f.label().kind != saved::Kind::Gpu && f.lost());
+        if !blocked && let Some(gpu) = self.gpu() {
+            gpu.thaw();
+        }
+        self.lost()
     }
 
     pub fn save(&mut self) -> anyhow::Result<Vec<saved::Device>> {
@@ -791,6 +816,7 @@ mod tests {
     struct Fake {
         label: Label,
         restored: Option<u32>,
+        lost: bool,
     }
 
     impl Fake {
@@ -801,6 +827,7 @@ mod tests {
                     name: name.to_owned(),
                 },
                 restored: None,
+                lost: false,
             })
         }
     }
@@ -824,7 +851,17 @@ mod tests {
         fn quiesce(&mut self) -> anyhow::Result<()> {
             Ok(())
         }
-        fn thaw(&mut self) {}
+        fn lose(&mut self) {
+            self.lost = true;
+        }
+        fn lost(&self) -> bool {
+            self.lost
+        }
+        fn thaw(&mut self) {
+            if self.label.kind == saved::Kind::Gpu {
+                self.lost = false;
+            }
+        }
         fn save(&mut self) -> anyhow::Result<saved::Device> {
             Ok(saved::Device {
                 kind: self.label.kind.into(),
@@ -930,6 +967,35 @@ mod tests {
         assert_eq!(root.slot_of(saved::Kind::Net, "eth0"), None);
         assert_eq!(root.free(), Some(2));
         assert_eq!(root.free_but(2), Some(3));
+    }
+
+    #[test]
+    fn a_failed_resume_leaves_the_gpu_stopped() {
+        let mut root = Root::new();
+        assert!(root.place(1, Fake::boxed(saved::Kind::Block, "disk")));
+        assert!(root.place(2, Fake::boxed(saved::Kind::Gpu, "gpu")));
+        root.lose(1);
+        root.lose(2);
+        assert_eq!(root.resume(), ["disk", "gpu"]);
+        root.remove(1);
+        assert!(root.resume().is_empty());
+    }
+
+    #[test]
+    fn a_gpu_stays_in_its_slot_and_is_required_on_restore() {
+        let mut root = Root::new();
+        assert!(root.place(4, Fake::boxed(saved::Kind::Gpu, "gpu")));
+        assert!(root.ejected(4).is_none());
+        assert_eq!(root.slot_of(saved::Kind::Gpu, "gpu"), Some(4));
+        let saved = root.save().unwrap();
+        assert_eq!(saved[0].kind(), saved::Kind::Gpu);
+        assert!(Root::new().restore(&saved).is_err());
+        assert!(root.restore(&[]).is_err());
+
+        let mut fresh = Root::new();
+        assert!(fresh.place(1, Fake::boxed(saved::Kind::Gpu, "gpu")));
+        fresh.restore(&saved).unwrap();
+        assert_eq!(fresh.slot_of(saved::Kind::Gpu, "gpu"), Some(4));
     }
 
     #[test]

@@ -110,6 +110,7 @@ enum Kind {
   ASSETS = 3;
   MEMORY = 4;
   BALLOON = 5;
+  GPU = 6;
 }
 
 message Device {

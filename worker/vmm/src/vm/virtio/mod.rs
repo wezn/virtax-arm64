@@ -1,5 +1,6 @@
 pub mod balloon;
 pub mod block;
+pub mod gpu;
 #[cfg(test)]
 mod loop_bench;
 pub mod mem;
@@ -176,6 +177,10 @@ pub trait Backend: Send {
     /// Tells the device's threads to stop and lets go of its queues: what
     /// is left to end (each thread, joined) is ended where no lock is held.
     fn reset(&mut self) -> Ending;
+    /// Ends the backend on removal, without requiring a driver reset.
+    fn shutdown(&mut self) -> Ending {
+        self.reset()
+    }
     fn watch(&mut self, _changes: Changes) {}
     /// Has what joins it again after its link broke try, off this thread:
     /// its driver's start found it out of reach.
@@ -216,6 +221,7 @@ impl Label {
             saved::Kind::Assets => "assets",
             saved::Kind::Memory => "memory",
             saved::Kind::Balloon => "balloon",
+            saved::Kind::Gpu => "gpu",
         };
         if self.name == kind {
             self.name.clone()
@@ -793,12 +799,20 @@ impl Transport {
                 }
                 Err(error) => return Err(error),
             }
+        } else if self.label.kind == saved::Kind::Gpu {
+            // Even a GPU with no active queues needs its live renderer to
+            // checkpoint. Keep any positions recorded at pause unchanged.
+            self.backend.quiesce()?;
         }
         Ok(())
     }
 
     pub fn thaw(&mut self) {
         let Some(positions) = self.held.take() else {
+            if self.label.kind == saved::Kind::Gpu && !self.running() {
+                // A paused guest may not have loaded its GPU driver yet.
+                self.lost = self.backend.quiesce().is_err();
+            }
             return;
         };
         match self.start(Activated::AfterPause, &positions) {
@@ -808,8 +822,10 @@ impl Transport {
                     self.announce();
                 }
             }
-            Err(Unstarted::Queues(error)) => self.needs_reset(&error),
-            Err(Unstarted::Backend(error)) => {
+            Err(Unstarted::Queues(error)) if self.label.kind != saved::Kind::Gpu => {
+                self.needs_reset(&error)
+            }
+            Err(Unstarted::Backend(error) | Unstarted::Queues(error)) => {
                 tracing::error!(error = format!("{error:#}"), device = %self.label.name, "a device cannot go on; it is lost until it can be had back");
                 self.held = Some(positions);
                 self.lost = true;
@@ -975,6 +991,12 @@ impl Transport {
             "the state has the device {} where the machine has {name}",
             device.name
         );
+        if self.label.kind == saved::Kind::Gpu {
+            anyhow::ensure!(
+                device.config.starts_with(&self.config.bytes()[..4]),
+                "incompatible saved GPU PCI identity"
+            );
+        }
         self.stale = self.backend.adopt(&device.device_config);
         self.backend
             .restore_more(device)
@@ -1045,7 +1067,15 @@ impl Transport {
         }
         self.unusable = self.status & (DRIVER_OK | NEEDS_RESET) == DRIVER_OK | NEEDS_RESET
             && self.queues_from(Activated::FromState, &positions).is_err();
-        if self.running() {
+        if self.running() && self.label.kind == saved::Kind::Gpu {
+            // A restored machine may stay paused. Validate the rings now,
+            // but leave pending commands untouched until it actually runs.
+            let queues = self.queues_from(Activated::FromState, &positions)?;
+            for (active, position) in queues.iter().zip(&positions) {
+                gpu::validate(&self.memory, active.as_ref().map(|a| &a.queue), *position)?;
+            }
+            self.held = Some(positions);
+        } else if self.running() {
             match self.start(Activated::FromState, &positions) {
                 Ok(()) => {}
                 // Queues the driver set that cannot be taken up (as a driver
@@ -1214,7 +1244,7 @@ impl Function for Transport {
 
 impl Drop for Transport {
     fn drop(&mut self) {
-        let _ended = self.backend.reset();
+        let _ended = self.backend.shutdown();
         let wanted = self.registered;
         if let Some(old) = wanted {
             for (index, event) in self.notify.iter().enumerate() {
