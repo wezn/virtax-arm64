@@ -1,66 +1,90 @@
-# Eager PyTorch CUDA smoke test
+# Eager PyTorch CUDA and a fork during training
 
-Run from `worker/gpu` on Linux ARM64. Tested with guest libraries built
-against CUDA 13.0, Python 3.12, PyTorch 2.15.0+cu132 and an NVIDIA GB10.
-Use a CUDA wheel with its normal dependencies, including cuBLASLt. The
-Virtax guest bundle does not supply those dependencies.
+The test covers eager FP32 on Linux ARM64 with Python 3.12, PyTorch
+2.15.0+cu132, the CUDA 13.0 guest ABI and an NVIDIA GB10. Use a CUDA wheel
+with all its normal dependencies, including cuBLASLt. The guest bundle does
+not include Python, PyTorch or those dependencies.
 
-## Build
+## Check the build on the host
 
-Link `guest/runtime_optional.cpp` into `libcudart.so.13` and
-`guest/blas_optional.cpp` into `libcublas.so.13`. The wildcard builds in
-[runtime.md](runtime.md) include both. For a combined backend and guest
-build, use the commands below. Set `python` to the CUDA wheel's interpreter.
+Run these commands in `worker/gpu`. Set `python` to a CUDA wheel's interpreter.
+The backend tests include `torch_abi`, which checks optional symbols, stream
+priorities, capture modes and error handling without a Python environment.
+`test-torch` starts a private GPU daemon and uses the guest libraries over
+a Unix socket. The final command checks the same arithmetic on native CUDA.
 
-```bash
-lib="$PWD/.build/lib"
+```sh
 python=/path/to/venv/bin/python
-preload="$lib/libcuda.so.1:$lib/libcudart.so.13:$lib/libcublas.so.13"
-
-g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -pthread \
-    -I/usr/local/cuda/include tests/torch_abi.cpp -L"$lib" -Wl,-rpath,"$lib" \
-    -l:libcublas.so.13 -l:libcudart.so.13 -o .build/torch_abi
-python3 tests/run_backend.py .build/virtax-gpud .build/torch_abi
+make -j4 test-backend
+make test-torch TORCH_PYTHON="$python"
+"$python" -B tests/torch_cuda.py
 ```
 
-The ABI test needs no Python packages. It checks the runtime priority
-range, capture-mode isolation, last-error reporting and rejected operations.
+The program creates CUDA tensors with `arange`, computes a matrix product,
+applies ReLU and sums the outputs. It checks the scores, a loss of 124 and
+both gradients against exact integer values. It also checks the global
+driver, launch and GEMM bindings when passed `--guest`.
 
-## Run with a private backend
+## Fork after the forward pass in a VM
 
-```bash
-python3 tests/run_backend.py .build/virtax-gpud env \
-    LD_PRELOAD="$preload" CUBLAS_WORKSPACE_CONFIG=:0:0 \
-    "$python" -B tests/torch_cuda.py --guest "$lib"
+Use a running Ubuntu 24.04 ARM64 guest named `train` on a trusted
+`--vgpu` network. Install the CUDA wheel in that guest first and set the
+interpreter path below. Allow several GiB of disk for the wheel. This
+example expects a root shell with coreutils and a new `/tmp/graph` directory
+created by the program. Run the commands on the host. The machine's main
+process must stay alive, as in the [guest setup](../BUILD.md).
+
+```sh
+vx-gpu guest install train --test
+vx-gpu machine fs write train /tmp/torch_cuda.py --input tests/torch_cuda.py
+vx-gpu exec --no-terminal train -- /bin/sh -ec '
+  nohup /opt/virtax-gpu/bin/virtax-gpu-run --torch /opt/venv/bin/python \
+    -Bu /tmp/torch_cuda.py --guest /opt/virtax-gpu/lib --branch /tmp/graph \
+    </dev/null >/tmp/train.log 2>&1 &
+  pid=$!
+  until test -f /tmp/graph/ready.json; do
+    kill -0 "$pid" || { cat /tmp/train.log; exit 1; }
+    sleep .1
+  done
+  cat /tmp/graph/ready.json'
+vx-gpu machine capture train --name forward
+vx-gpu clone forward other
+vx-gpu device other
 ```
 
-Set the preload on the Python workload only. The wheel uses DT_RPATH and
-may also open its own copies of the runtime and cuBLAS by absolute path.
-The test checks the global driver, launch and GEMM bindings before importing
-PyTorch. Use `LD_DEBUG=bindings` on the workload to inspect libtorch's own
-bindings. Keep the NVIDIA driver on the backend.
+Both copies now have a live Python interpreter, the autograd graph, the
+input tensors and the product on the GPU. Neither branch has run backward.
+Choose different multipliers for the loss. Supply one of -1, 1 or 2 within
+15 minutes. Use rename to publish each file atomically.
 
-For a VM with the bundle installed, use `lib=/opt/virtax-gpu/lib`, recompute
-`preload` and run the same command starting at `env`, leaving
-`VIRTAX_GPU_SOCKET` unset for vsock. For a native reference run on a CUDA
-host, use `"$python" -B tests/torch_cuda.py` without the preload.
+```sh
+vx-gpu exec --no-terminal train -- /bin/sh -ec 'cd /tmp/graph; echo 2 > next; mv next scale'
+vx-gpu exec --no-terminal other -- /bin/sh -ec 'cd /tmp/graph; echo -1 > next; mv next scale'
+for vm in train other; do
+  vx-gpu exec --no-terminal "$vm" -- /bin/sh -ec '
+    for i in $(seq 1 300); do
+      if test -s /tmp/graph/done.json; then cat /tmp/graph/done.json; exit 0; fi
+      sleep .1
+    done
+    cat /tmp/train.log; exit 1'
+done
+```
 
-The test creates CUDA tensors with `arange`, runs elementwise math, a
-matrix product, ReLU, sum and backward. It checks the full product, loss
-of 124 and both gradients exactly. On the tested wheel the backend's
-`launches` counter increased by nine. Three additional `BlasGemm` requests
-carry the forward and backward matrix products. These are visible in a wire
-trace and excluded from `launches`.
+The JSON results must have the same PID, process nonce, device pointers and
+loss. Each branch checks both gradients and updates the weights with a step
+size of 1/16. The first row becomes `[0, 0.5, 1]` with scale 2 and
+`[-3, -1.75, -0.5]` with scale -1. The example leaves the original machine,
+snapshot and clone in the catalog.
 
 ## Limits
 
-* `CUBLAS_WORKSPACE_CONFIG=:0:0` stops PyTorch from assigning a guest
-  workspace to the BLAS handle. The backend manages its own scratch memory.
-* The runtime exposes only default-priority streams because the protocol
-  cannot report the backend priority range. The direct driver API still
-  forwards requested priorities.
-* This tests eager FP32 with default math. TF32, mixed precision, complex
-  and double BLAS, batched solvers, graph capture, cross-process handles
-  and runtime library loading are outside this path. Optional imports
-  return explicit unsupported errors. Other wheels may need different
-  imports or kernel images.
+* `virtax-gpu-run --torch` preloads the guest driver, runtime and cuBLAS in
+  the target process. A wheel's DT_RPATH can otherwise select its own
+  libraries. The wrapper sets `CUBLAS_WORKSPACE_CONFIG=:0:0` because the
+  host backend manages its own cuBLAS scratch space.
+* The runtime advertises default-priority streams. Direct driver stream
+  creation still passes the requested priority to the GPU.
+* This check covers eager FP32 with default math. It does not exercise
+  cuDNN, TF32, mixed precision, graph capture, cross-process handles or
+  runtime library loading. Optional unsupported imports return errors.
+  Other wheels may require additional APIs or kernel images.

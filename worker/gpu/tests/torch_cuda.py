@@ -2,7 +2,10 @@
 
 import argparse
 import ctypes
+import json
 import os
+import secrets
+import time
 from pathlib import Path
 
 
@@ -26,7 +29,13 @@ def check_guest(directory):
             raise RuntimeError(f"{symbol} did not resolve to {directory / library}")
 
 
-def run():
+def publish(path, data):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data) + "\n")
+    temporary.replace(path)
+
+
+def run(branch=None):
     import torch
 
     def check(tensor, expected):
@@ -44,13 +53,48 @@ def run():
     w = (w - 2).requires_grad_()
     scores = x @ w.T
     loss = torch.relu(scores).sum()
-    loss.backward()
-    torch.cuda.synchronize()
-
     check(scores, [[31, -50], [13, -14], [-5, 22], [-23, 58]])
     check(loss, 124)
-    check(x.grad, [[-2, -1, 0], [-2, -1, 0], [1, 2, 3], [1, 2, 3]])
-    check(w.grad, [[-16, -12, -8], [8, 12, 16]])
+    scale = 1
+    if branch:
+        # The guest retains the autograd graph. A clone must continue it
+        # without constructing a new model or uploading its tensors again.
+        branch.mkdir()
+        tensors = (x, w, scores, loss)
+        point = {
+            "pid": os.getpid(),
+            "nonce": secrets.token_hex(16),
+            "pointers": [t.data_ptr() for t in tensors],
+            "loss": loss.item(),
+        }
+        publish(branch / "ready.json", point)
+        deadline = time.monotonic() + 900
+        while not (branch / "scale").is_file():
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"no scale provided in {branch}")
+            time.sleep(0.05)
+        scale = int((branch / "scale").read_text())
+        if scale not in (-1, 1, 2):
+            raise ValueError("choose a scale of -1, 1 or 2")
+        if point["pointers"] != [t.data_ptr() for t in tensors]:
+            raise AssertionError("device pointers changed")
+        check(scores, [[31, -50], [13, -14], [-5, 22], [-23, 58]])
+
+    (loss if scale == 1 else loss * scale).backward()
+    torch.cuda.synchronize()
+    dx = [[-2, -1, 0], [-2, -1, 0], [1, 2, 3], [1, 2, 3]]
+    dw = [[-16, -12, -8], [8, 12, 16]]
+    check(x.grad, [[value * scale for value in row] for row in dx])
+    check(w.grad, [[value * scale for value in row] for row in dw])
+    if branch:
+        with torch.no_grad():
+            w.add_(w.grad, alpha=-1 / 16)
+        expected = [
+            [3 * i + j - 2 - scale * grad / 16 for j, grad in enumerate(row)]
+            for i, row in enumerate(dw)
+        ]
+        check(w, expected)
+        publish(branch / "done.json", dict(point, scale=scale, weights=w.tolist()))
     print(f"PyTorch {torch.__version__} on {torch.cuda.get_device_name()}")
     print("Verified FP32 matrix product, ReLU sum 124 and both gradients")
 
@@ -60,7 +104,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--guest", type=Path, help="require preloaded Virtax libraries from this directory"
     )
+    parser.add_argument(
+        "--branch", type=Path, help="create a new directory and wait for a scale before backward"
+    )
     args = parser.parse_args()
     if args.guest:
         check_guest(args.guest)
-    run()
+    run(args.branch)
