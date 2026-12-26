@@ -3,6 +3,8 @@
 @import "@fontsource-variable/inter";
 @import "@fontsource-variable/jetbrains-mono";
 @import "@xterm/xterm/css/xterm.css";
+/* The standalone worker console imports this theme with its own stylesheet. */
+@source not "./local";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
