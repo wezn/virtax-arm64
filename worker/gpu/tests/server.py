@@ -59,6 +59,10 @@ class Server(unittest.TestCase):
             try:
                 self.assertTrue(select.select([p.stdout], [], [], 15)[0], "startup timeout")
                 self.assertEqual(p.stdout.readline(), b"READY\n")
+                # No writer may keep the one-shot readiness pipe open. In
+                # particular, device printf must never block on this pipe.
+                self.assertTrue(select.select([p.stdout], [], [], 3)[0], "readiness pipe still open")
+                self.assertEqual(p.stdout.read(1), b"")
                 yield
             finally:
                 p.terminate()

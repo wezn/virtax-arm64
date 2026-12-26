@@ -174,6 +174,10 @@ template <class Backend> void serve(Backend &backend, int stop) {
   events[1] = {admin.fd.n, POLLIN, 0};
   events[2] = {data.fd.n, POLLIN, 0};
   valid(puts("READY") >= 0 && !fflush(stdout), "keeper disconnected");
+  // The keeper reads exactly one line from the readiness pipe. CUDA flushes
+  // device printf to stdout during synchronization. Route it to gpu.log so
+  // kernels cannot stall the VM when the unread pipe fills.
+  valid(dup2(STDERR_FILENO, STDOUT_FILENO) >= 0, "cannot redirect GPU output");
   for (;;) {
     for (size_t i = 0; i < Slots; ++i) {
       auto &p = peers[i];
