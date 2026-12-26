@@ -77,10 +77,12 @@ hidden, so the guest needs only glibc 2.38 or later. Ubuntu 24.04 has 2.39. Inst
 
 ## Build
 
-On Ubuntu 24.04 ARM64 you need GCC 13, make, CUDA 13 in `/usr/local/cuda`, OpenSSL and zstd
-development files, and the NVIDIA driver with its EGL and GLES libraries. If the Khronos headers are missing, the build
-downloads three Ubuntu packages with `apt-get download` and extracts them below `graphics/.build`.
-It does not install them.
+On Ubuntu 24.04 ARM64 you need GCC 13, make, Python 3.11 or later, the CUDA 13 toolkit
+in `/usr/local/cuda`, OpenSSL and zstd development files, and the NVIDIA driver with its
+EGL and GLES libraries. The host uses cuBLAS and the toolkit's static PTX compiler
+(`libnvptxcompiler_static.a`). If the Khronos headers are missing, the build downloads
+three Ubuntu packages with `apt-get download` and extracts them below `graphics/.build`
+without installing them.
 
 ```sh
 make -C worker/gpu -j4

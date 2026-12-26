@@ -59,7 +59,7 @@ $(BUILD)/khronos:
 # NVIDIA's cuBLAS by itself.
 $(BUILD)/virtax-gpud: $(HOST_SOURCES:%.cpp=$(BUILD)/obj/%.o)
 	$(CXX) -pthread $^ -o $@ -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(CUDA_HOME)/lib64 \
-		-lcrypto -lzstd -lcuda -lcublas -l:libEGL.so.1 -l:libGLESv2.so.2 -ldl
+		-lcrypto -lzstd -lnvptxcompiler_static -lcuda -lcublas -l:libEGL.so.1 -l:libGLESv2.so.2 -ldl
 
 # NVIDIA versions the runtime and cuBLAS symbols with their SONAMEs.
 $(BUILD)/libcuda.so.1.map: EXPORTS = { global: cu*; vxGpuCall; local: *; };
