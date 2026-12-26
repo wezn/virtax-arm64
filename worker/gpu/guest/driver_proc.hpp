@@ -53,6 +53,7 @@ inline CUdriverProcAddressQueryResult lookupProcedure(std::string_view name, voi
       API(cuCtxGetApiVersion, 3020),
       API(cuCtxGetDevice, 2000), V2(cuCtxGetDevice, 13000),
       API(cuCtxGetFlags, 7000),
+      API(cuCtxGetStreamPriorityRange, 5050),
       API(cuCtxSetFlags, 12010),
       API(cuCtxGetId, 12000),
       API(cuCtxSynchronize, 2000), V2(cuCtxSynchronize, 13000),

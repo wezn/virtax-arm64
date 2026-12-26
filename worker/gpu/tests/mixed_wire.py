@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from keeper import Backend, PagePool  # noqa: E402
 from server import DOWNLOAD, INVALID, MIB, NEW, OPEN, REPLY, UPLOAD, exactly, frame, words  # noqa: E402
 
-GEMM, GEMM_EX, GEMM_STRIDED_EX, UNASSIGNED = 29, 37, 38, 40
+GEMM, GEMM_EX, GEMM_STRIDED_EX, UNASSIGNED = 29, 37, 38, 0xffff
 F32, F64, F16, BF16 = 0, 1, 2, 14
 STRICT = 16
 UNSUPPORTED = 801
