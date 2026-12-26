@@ -227,8 +227,5 @@ test-graphs: host $(BUILD)/tests/graphs $(BUILD)/tests/torch_abi
 	VGPU_TEST_MIB=1024 $(BACKEND) $(BUILD)/tests/graphs
 	VGPU_TEST_MIB=1024 $(BACKEND) $(BUILD)/tests/torch_abi
 
-$(BUILD)/bin/virtax-gpu-run: guest-install/virtax-gpu-run
-	install -Dm755 $< $@
-
-test-torch-graphs: host $(LIB)/libcublasLt.so.13 $(BUILD)/bin/virtax-gpu-run
-	VGPU_TEST_MIB=1024 $(BACKEND) $(BUILD)/bin/virtax-gpu-run --torch "$(TORCH_PYTHON)" -B tests/torch_graphs.py
+test-torch-graphs: host bundle
+	VGPU_TEST_MIB=1024 $(BACKEND) $(VGPU)/bin/virtax-gpu-run --torch "$(TORCH_PYTHON)" -B tests/torch_graphs.py --guest "$(abspath $(VGPU)/lib)"

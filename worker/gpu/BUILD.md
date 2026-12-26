@@ -107,6 +107,8 @@ builds only the guest side in `.build/vgpu`. Set `CUDA_HOME`, `CUDA_ARCH` (defau
 | `test-lt` | Host GPU and CUDA PyTorch wheel | Check cuBLASLt bias, layout and replay behavior with [ordinary PyTorch layers](tests/mixed.md) |
 | `test-torch` | Host GPU and CUDA PyTorch wheel | Run [FP32 training](tests/torch.md) and a [mixed-precision transformer](tests/mixed.md) through the guest ABI. Set `TORCH_PYTHON` to the wheel’s Python interpreter |
 | `test-conv` | Host GPU and CUDA PyTorch wheel | Check [convolutions and a small CNN](tests/conv.md), and restore the backend between forward and backward |
+| `test-graphs` | Host GPU | Check deferred capture, replay, invalidation and ABI behavior |
+| `test-torch-graphs` | Host GPU and CUDA PyTorch wheel | Capture and replay a matrix product using the installed bundle layout |
 | `test-graphics` | Host GPU | The core targets in [graphics](graphics/README.md) |
 
 To run any program on the host through a private backend, without a VM, use the following.
@@ -152,3 +154,26 @@ Run these from worker/gpu. Each process uses a private Unix backend with a
 make -j2 test-graphs
 make -j2 test-torch-graphs TORCH_PYTHON=/path/to/torch/python
 ```
+
+### Fork a captured PyTorch graph
+
+Follow the [training fork procedure](tests/torch.md) with both
+`torch_cuda.py` and `torch_graphs.py` in the same guest directory. Run
+`torch_graphs.py` in place of `torch_cuda.py` with the same `--guest` and
+`--branch` arguments. The process writes `ready.json` after graph capture
+and waits for the VM to be forked before replay. Supply a different
+`scale` file in each VM as in the training example.
+
+After two replays each element must equal `16 * (scale + 2)**2 + 3`.
+Inputs of -1, 1 and 2 produce 19, 147 and 259 respectively. Compare
+the process nonce, PID and tensor addresses across the two copies of
+`done.json`. The outputs should differ while these three fields match.
+
+### Vulkan host diagnostic
+
+[tests/venus.c](tests/venus.c) includes standalone build instructions.
+It queries the Venus capability set and checks a Vulkan GPU fill through
+an opaque file descriptor shared between two logical devices on the host.
+This probe does not enable guest Vulkan or implement Vulkan snapshots.
+On the GB10 with driver 580.173.02 the coherent buffer check passed.
+The driver did not advertise DMA-BUF or sync FD support in this test.
