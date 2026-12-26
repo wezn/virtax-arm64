@@ -75,3 +75,18 @@ preview: demo harness
 		ffmpeg -v error -y -f rawvideo -pix_fmt rgba -s 960x640 -r 30 -i pipe:0 \
 		-vf vflip -c:v libx264 -preset fast -threads 4 -crf 16 -pix_fmt yuv420p \
 		-movflags +faststart $(BUILD)/orrery.mp4'
+
+.PHONY: test-state
+$(BUILD)/state: tests/state.cpp examples/pbuffer.hpp | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@ $(NATIVE_LIBS)
+test-state: $(BUILD)/state harness
+	$(BUILD)/state > $(BUILD)/native-state.bin
+	$(BUILD)/run $(BUILD) replay $(BUILD)/state > $(BUILD)/guest-state.bin
+	cmp $(BUILD)/native-state.bin $(BUILD)/guest-state.bin
+
+CUDA_HOME ?= /usr/local/cuda
+.PHONY: test-cuda
+$(BUILD)/cuda: tests/cuda.cpp $(BUILD)/host.o
+	$(CXX) $(CPPFLAGS) -I$(CUDA_HOME)/include $(CXXFLAGS) $^ -o $@ $(HOST_LIBS) -l:libcuda.so.1
+test-cuda: $(BUILD)/cuda
+	$(BUILD)/cuda $(BUILD)/cuda.point

@@ -6,9 +6,14 @@ libs="$build/deps/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
 export LD_LIBRARY_PATH="$libs:$libs/piglit/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PIGLIT_SOURCE_DIR="$libs/piglit" PIGLIT_PLATFORM=surfaceless_egl
 bin="$PIGLIT_SOURCE_DIR/bin"
+# Force native EGL to use NVIDIA even on machines with Mesa installed.
+export __EGL_VENDOR_LIBRARY_FILENAMES=${NVIDIA_EGL_JSON:-/usr/share/glvnd/egl_vendor.d/10_nvidia.json}
+test -r "$__EGL_VENDOR_LIBRARY_FILENAMES"
 run() {
     mode=$1
     shift
+    native=$("$@" -auto -fbo)
+    printf '%s\n' "$native" | grep -q '"result": "pass"'
     result=$("$build/run" "$build" "$mode" "$@" -auto -fbo)
     printf '%s\n' "$result"
     printf '%s\n' "$result" | grep -q '"result": "pass"'
