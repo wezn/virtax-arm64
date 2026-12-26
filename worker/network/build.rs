@@ -24,6 +24,7 @@ const OBJECTS: [Programs; 3] = [
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = PathBuf::from(std::env::var("OUT_DIR")?);
     println!("cargo::rerun-if-changed=maps/src");
+    println!("cargo::rerun-if-env-changed=VIRTAX_NO_HOST_MODULE");
     for programs in OBJECTS {
         build(&programs, &out)?;
     }
@@ -62,6 +63,19 @@ fn build(programs: &Programs, out: &Path) -> Result<(), Box<dyn std::error::Erro
         "CARGO_TARGET_DIR",
     ] {
         cargo.env_remove(inherited);
+    }
+    // Local builds split the host binaries into more codegen units. Keep
+    // the BPF crates' own profile: splitting BPF programs can emit calls
+    // with stack arguments that the BPF calling convention cannot pass.
+    if std::env::var_os("VIRTAX_NO_HOST_MODULE").is_some_and(|set| set == "1") {
+        for setting in [
+            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+            "CARGO_PROFILE_RELEASE_LTO",
+            "CARGO_PROFILE_RELEASE_OPT_LEVEL",
+            "CARGO_PROFILE_RELEASE_PANIC",
+        ] {
+            cargo.env_remove(setting);
+        }
     }
     let status = cargo.status()?;
     if !status.success() {

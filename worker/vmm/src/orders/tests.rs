@@ -48,6 +48,44 @@ fn orders_in(cache: &Path) -> Orders {
     Orders::new(storage, cache.to_path_buf(), CancellationToken::new())
 }
 
+#[tokio::test]
+async fn local_ram_is_exclusive_and_does_not_replace_module_memory() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = dir.path();
+    let path = cache.join("ram.raw");
+    let file = fs::File::create_new(&path)?;
+    file.set_len(1 << 20)?;
+    let storage = Storage::new(
+        &cache.join("no-storage.sock"),
+        tokio::runtime::Handle::current(),
+    );
+    let local = Orders::configured(
+        storage,
+        cache.into(),
+        CancellationToken::new(),
+        None,
+        Some(path),
+    );
+    let cluster = orders_in(cache);
+    let mut fittings = Fittings::try_from(taking(cache, None, None).fittings.expect("fittings"))?;
+    assert!(matches!(cluster.shared.backing(&fittings)?, Backing::Plain));
+    let memory = local.shared.backing(&fittings)?;
+    assert!(matches!(memory, Backing::File(_)));
+    assert!(local.shared.backing(&fittings).is_err());
+    assert!(file.try_lock().is_err());
+    drop(memory);
+    file.try_lock()?;
+    file.unlock()?;
+
+    fittings.memory = Some("module-memory".try_into()?);
+    assert!(matches!(
+        cluster.shared.backing(&fittings)?,
+        Backing::Module(_)
+    ));
+    assert!(local.shared.backing(&fittings).is_err());
+    Ok(())
+}
+
 fn state(assets: &str) -> proto::Saved {
     proto::Saved {
         bytes: crate::saved::encode(&crate::proto::saved::State {

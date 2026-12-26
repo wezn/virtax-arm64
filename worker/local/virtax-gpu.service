@@ -1,0 +1,15 @@
+[Unit]
+Description=Virtax GPU ARM64 worker and console
+Documentation=file:%h/infrastructure/virtax-gpu/README.md
+
+[Service]
+Type=exec
+ExecStart=%h/infrastructure/virtax-gpu/bin/virtax-worker local --home %h/infrastructure/virtax-gpu --port 17412
+ExecStop=%h/infrastructure/virtax-gpu/bin/vx-gpu _stop-guests
+WorkingDirectory=%h/infrastructure/virtax-gpu
+UMask=0077
+TimeoutStopSec=180
+Environment=TOKIO_WORKER_THREADS=4
+
+[Install]
+WantedBy=default.target

@@ -11,7 +11,10 @@ ctl-0 and is never printed). Every machine, disk, network and point it makes car
 virtax.test=nightly-RUN; it removes exactly what it made, by id, from its own list (DIR/made.tsv), and --cleanup
 removes what a stopped run of RUN left, found by that label and nothing else.
 
-It writes DIR/result.json (status, checks, figures, left_behind, notes) and its logs into DIR.
+It writes DIR/result.json (status, checks, figures, left_behind, inherited, notes) and its logs into DIR. What a
+stage could not remove is its own fault, its left_behind, and is noted in left-behind.tsv beside DIR (the run's
+results); a later stage whose sweep finds it tries it once more and, still there, says it as inherited, which does
+not make that stage fail: the run says it once, of the stage that left it.
 """
 
 import argparse
@@ -26,6 +29,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Beside a stage's directory, among the run's results: what each stage could not remove, an id and the stage a line.
+LEFT_BEHIND = "left-behind.tsv"
 CONTROL = os.environ.get("NIGHTLY_CONTROL", "ctl-0")
 WORKERS = os.environ.get("NIGHTLY_WORKERS", "worker-0 worker-1").split()
 SSH = [
@@ -122,6 +127,8 @@ class Stage:
         self.checks = []
         self.figures = {}
         self.left_behind = []
+        # What an earlier stage of the run left behind, which this one's sweep found still there.
+        self.inherited = []
         self.notes = []
         self.made = []
         self.removed = set()
@@ -299,9 +306,23 @@ exec {ssh_words} -n {shlex.quote(CONTROL)} "source ~/virtax-env && exec {shlex.q
                 self.left_behind.append(ident)
         self.left_behind.extend(self.sweep_label(self.label))
 
+    def left_earlier(self):
+        """What earlier stages of the run left behind, as {id: stage}, from left-behind.tsv beside this stage's
+        directory: none for a stage with no directory."""
+        if not self.out:
+            return {}
+        try:
+            lines = (self.out.parent / LEFT_BEHIND).read_text().splitlines()
+        except OSError:
+            return {}
+        return {ident: stage for ident, _, stage in (line.partition("\t") for line in lines)
+                if ident and stage and stage != self.name}
+
     def sweep_label(self, label):
-        """Removes every thing that carries LABEL (key=value, the label exactly): the ids it could not remove."""
+        """Removes every thing that carries LABEL (key=value, the label exactly): the ids it could not remove. What
+        an earlier stage left behind is tried once, and when it is still there it is inherited, not this stage's."""
         key, value = label.split("=", 1)
+        earlier = self.left_earlier()
         left = []
         for kind in KINDS:
             try:
@@ -314,6 +335,13 @@ exec {ssh_words} -n {shlex.quote(CONTROL)} "source ~/virtax-env && exec {shlex.q
                     continue
                 ident = thing.get("id")
                 if not ident or (kind, ident) in self.removed:
+                    continue
+                if ident in earlier:
+                    self.say(f"found by {label}: the {kind} {ident} ({thing.get('name', '')}), which {earlier[ident]} "
+                             f"left behind; it is tried once more")
+                    # Once: no waiting out a worker that has not let it go (a machine still has its stop's time).
+                    if not self.remove(kind, ident, patience=120 if kind == "machine" else 0):
+                        self.inherited.append(ident)
                     continue
                 self.say(f"found by {label}: the {kind} {ident} ({thing.get('name', '')}); it is removed")
                 if not self.remove(kind, ident):
@@ -337,10 +365,16 @@ exec {ssh_words} -n {shlex.quote(CONTROL)} "source ~/virtax-env && exec {shlex.q
             "checks": self.checks,
             "figures": self.figures,
             "left_behind": sorted(set(self.left_behind)),
+            "inherited": sorted(set(self.inherited) - set(self.left_behind)),
             "notes": " ".join(self.notes)[:1000],
         }
         if extra:
             result.update(extra)
+        if self.out and result["left_behind"]:
+            with open(self.out.parent / LEFT_BEHIND, "a") as left:
+                left.writelines(f"{ident}\t{self.name}\n" for ident in result["left_behind"])
+        if result["inherited"]:
+            self.say(f"still here of what earlier stages left behind, not this stage's: {' '.join(result['inherited'])}")
         self.write("result.json", json.dumps(result, indent=2) + "\n")
         self.say(f"{self.name}: {result['status']} after {self.elapsed():.0f} s")
         return result

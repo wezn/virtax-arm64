@@ -53,6 +53,7 @@ enum Holding {
 }
 
 struct Shared {
+    ram_file: Option<PathBuf>,
     storage: Storage,
     assets: PathBuf,
     holding: Mutex<Holding>,
@@ -578,6 +579,16 @@ impl Orders {
         stopping: CancellationToken,
         telemetry: Option<virtax_program::telemetry::VmmSink>,
     ) -> Self {
+        Self::configured(storage, assets, stopping, telemetry, None)
+    }
+
+    pub fn configured(
+        storage: Storage,
+        assets: PathBuf,
+        stopping: CancellationToken,
+        telemetry: Option<virtax_program::telemetry::VmmSink>,
+        ram_file: Option<PathBuf>,
+    ) -> Self {
         let (out, mut written) = crate::vm::serial::output();
         let (console, _) = broadcast::channel(CONSOLE_BACKLOG);
         let forwarding = console.clone();
@@ -590,6 +601,7 @@ impl Orders {
         let (changes, _) = watch::channel(answer(&holding));
         Self {
             shared: Arc::new(Shared {
+                ram_file,
                 storage,
                 assets,
                 holding: Mutex::new(holding),
@@ -697,6 +709,34 @@ impl Shared {
         });
     }
 
+    /// A local RAM file is chosen by the VMM's operator, never by a
+    /// machine request. The mapping keeps this exclusive lock for its
+    /// entire lifetime, even if the orders socket disappears.
+    fn backing(&self, fittings: &Fittings) -> anyhow::Result<Backing> {
+        let Some(path) = &self.ram_file else {
+            return Ok(fittings
+                .memory
+                .clone()
+                .map_or(Backing::Plain, Backing::Module));
+        };
+        anyhow::ensure!(
+            fittings.memory.is_none(),
+            "cannot combine a local RAM file with module memory"
+        );
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("opening local RAM file {}", path.display()))?;
+        anyhow::ensure!(
+            file.metadata()?.is_file(),
+            "RAM backing must be a regular file"
+        );
+        file.try_lock()
+            .context("local RAM file is already in use")?;
+        Ok(Backing::File(Arc::new(file)))
+    }
+
     fn boot(
         self: &Arc<Self>,
         held: &mut Held,
@@ -717,11 +757,7 @@ impl Shared {
             .context("cannot make the machine's assets")?
             .map(|shown| shown.mapping());
         let shown_us = began.elapsed().as_micros();
-        let memory = held
-            .fittings
-            .memory
-            .clone()
-            .map_or(Backing::Plain, Backing::Module);
+        let memory = self.backing(&held.fittings)?;
         let storage = self.storage.for_machine(&held.machine.id);
         self.out.serves(&held.machine.id);
         let setup = Setup {
@@ -772,11 +808,7 @@ impl Shared {
             .shown(&self.assets)
             .context("cannot make the machine's assets")?
             .map(|shown| shown.mapping());
-        let memory = held
-            .fittings
-            .memory
-            .clone()
-            .map_or(Backing::Plain, Backing::Module);
+        let memory = self.backing(&held.fittings)?;
         let storage = self.storage.for_machine(&held.machine.id);
         self.out.serves(&held.machine.id);
         let setup = Setup {

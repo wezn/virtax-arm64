@@ -44,6 +44,15 @@ fn zig_as_c(arch: Arch) -> impl Iterator<Item = &'static str> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Virtax Local uses the VMM's file-backed memory and disks. Keep the
+    // module's Rust ABI available to the worker without requiring kernel
+    // headers or Zig to build a .ko for this host.
+    println!("cargo::rustc-check-cfg=cfg(host_module_built)");
+    println!("cargo::rerun-if-env-changed=VIRTAX_NO_HOST_MODULE");
+    if std::env::var_os("VIRTAX_NO_HOST_MODULE").is_some_and(|set| set == "1") {
+        return Ok(());
+    }
+    println!("cargo::rustc-cfg=host_module_built");
     println!("cargo::rerun-if-env-changed={HEADERS}");
     println!("cargo::rerun-if-env-changed={TEST_HOOKS}");
     let hooks = match std::env::var_os(TEST_HOOKS) {

@@ -8,6 +8,7 @@ mod ending;
 mod gic;
 mod inside;
 mod link;
+mod local;
 #[cfg(test)]
 mod machines_held;
 mod maker;
@@ -76,6 +77,8 @@ struct Flags {
 
 #[derive(Subcommand)]
 enum Started {
+    /// Serve a single ARM64 host with file-backed machines and private networks.
+    Local(local::Flags),
     Storage(StorageFlags),
     /// Speak for this host's endpoint in a fabric, as a process of its own beside the worker
     Speaker(SpeakerFlags),
@@ -610,6 +613,10 @@ async fn serving(flags: &ServingFlags) -> ExitCode {
 async fn main() -> ExitCode {
     let flags = Flags::parse();
     let ran = match (flags.started, flags.node) {
+        (Some(Started::Local(flags)), _) => {
+            virtax_program::logs();
+            local::serve(flags).await
+        }
         (Some(Started::Storage(storage)), _) => return storage_server(storage).await,
         (Some(Started::Speaker(flags)), _) => return speaker(flags).await,
         (Some(Started::CheckConfig(flags)), _) => return check_config(&flags),
