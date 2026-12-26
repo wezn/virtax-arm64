@@ -23,6 +23,7 @@ struct Global {
 
 struct Module {
   CUmodule handle{};
+  unsigned long long contextId{};
   std::map<const void *, CUfunction> functions;
   std::map<const void *, Global> globals;
 };
@@ -67,6 +68,9 @@ cudaError_t resolve(const void *host, bool kernel, Resolve action) try {
   CUcontext ctx;
   if (auto status = context(&ctx))
     return finish(status);
+  unsigned long long contextId;
+  if (auto status = cuCtxGetId(ctx, &contextId))
+    return finish(status);
   std::lock_guard guard(registryLock);
   for (auto &[_, binary] : binaries) {
     auto &names = kernel ? binary.kernels : binary.variables;
@@ -76,11 +80,25 @@ cudaError_t resolve(const void *host, bool kernel, Resolve action) try {
     if (binary.error)
       return finish(binary.error);
     auto &module = binary.modules[ctx];
+    // A driver user may have destroyed the context behind our back and
+    // received the very same pointer for the next context.
+    if (module.handle && module.contextId != contextId)
+      module = {};
     if (!module.handle) {
+      // Reap bookkeeping for other retired contexts on cache misses only.
+      std::erase_if(binary.modules, [ctx](const auto &entry) {
+        if (entry.first == ctx)
+          return false;
+        unsigned long long id;
+        auto status = cuCtxGetId(entry.first, &id);
+        return status == CUDA_ERROR_INVALID_CONTEXT || status == CUDA_ERROR_CONTEXT_IS_DESTROYED ||
+               (status == CUDA_SUCCESS && id != entry.second.contextId);
+      });
       CUmodule loaded;
       if (auto status = cuModuleLoadData(&loaded, binary.image))
         return finish(status);
       module.handle = loaded;
+      module.contextId = contextId;
     }
     auto status = action(module, it->second);
     if (status != CUDA_ERROR_NOT_FOUND)
@@ -222,7 +240,9 @@ void __cudaUnregisterFatBinary(void **handle) {
   if (it == binaries.end())
     return;
   for (auto &[ctx, module] : it->second.modules) {
-    if (!module.handle || cuCtxPushCurrent(ctx) != CUDA_SUCCESS)
+    unsigned long long id;
+    if (!module.handle || cuCtxGetId(ctx, &id) != CUDA_SUCCESS || id != module.contextId ||
+        cuCtxPushCurrent(ctx) != CUDA_SUCCESS)
       continue;
     cuModuleUnload(module.handle);
     CUcontext previous;

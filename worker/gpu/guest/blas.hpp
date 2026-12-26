@@ -42,6 +42,7 @@ inline int dimension(int64_t n) {
 
 struct State {
   CUcontext context;
+  unsigned long long contextId{};
   cudaStream_t stream{};
   cublasPointerMode_t mode{CUBLAS_POINTER_MODE_HOST};
 

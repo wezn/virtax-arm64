@@ -78,16 +78,18 @@ static void launches() {
   CUDA(cudaDeviceSynchronize());
   EXPECT(readValue() == 13 + 6 * cooperative);
 
-  // A caller may install a driver context and later restore the primary.
+  // Driver context addresses can be reused. Each must get fresh globals.
   CUcontext primary, other;
   EXPECT(cuCtxGetCurrent(&primary) == CUDA_SUCCESS && primary);
-  EXPECT(cuCtxCreate(&other, nullptr, 0, 0) == CUDA_SUCCESS);
-  add<<<1, 1>>>(a, b, c);
-  CUDA(cudaGetLastError());
-  EXPECT(readValue() == 6);
-  EXPECT(cuCtxDestroy(other) == CUDA_SUCCESS);
-  CUcontext restored;
-  EXPECT(cuCtxGetCurrent(&restored) == CUDA_SUCCESS && restored == primary);
+  for (int i = 1; i <= 6; ++i) {
+    EXPECT(cuCtxCreate(&other, nullptr, 0, 0) == CUDA_SUCCESS);
+    add<<<1, i>>>(a, b, c);
+    CUDA(cudaGetLastError());
+    EXPECT(readValue() == 6 * i);
+    EXPECT(cuCtxDestroy(other) == CUDA_SUCCESS);
+    CUcontext restored;
+    EXPECT(cuCtxGetCurrent(&restored) == CUDA_SUCCESS && restored == primary);
+  }
   EXPECT(readValue() == 13 + 6 * cooperative);
 
   CUDA(cudaDeviceReset());

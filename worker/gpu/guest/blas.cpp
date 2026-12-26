@@ -85,6 +85,9 @@ State state(cublasHandle_t h) {
     s = lookup(h);
   }
   require(current() == s.context, CUBLAS_STATUS_NOT_INITIALIZED);
+  unsigned long long id;
+  check(cuCtxGetId(s.context, &id));
+  require(id == s.contextId, CUBLAS_STATUS_NOT_INITIALIZED);
   s.validateStream(s.stream);
   return s;
 }
@@ -153,6 +156,7 @@ cublasStatus_t cublasCreate(cublasHandle_t *out) {
     require(out);
     *out = nullptr;
     State s{current()};
+    check(cuCtxGetId(s.context, &s.contextId));
     std::lock_guard guard(mutex);
     auto handle = reinterpret_cast<cublasHandle_t>(nextHandle++);
     handles.emplace(handle, s);
