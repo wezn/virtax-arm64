@@ -23,7 +23,12 @@ struct Product {
   Matrix c;
   Batch batch = Batch::Single;
   int64_t count = 1;
+  cudaDataType in = CUDA_R_32F, out = CUDA_R_32F; // A and B share a type
+
+  bool mixed() const { return in != CUDA_R_32F; }
 };
+
+size_t width(cudaDataType type) { return type == CUDA_R_32F ? 4 : 2; }
 
 cublasOperation_t transpose(cublasOperation_t op) {
   // For real numbers conjugate transpose and ordinary transpose coincide.
@@ -35,27 +40,34 @@ cublasOperation_t transpose(cublasOperation_t op) {
 
 // Strides and leading dimensions are in elements. Bounds include the last
 // active row of the final column, without requiring trailing column padding.
-void validate(const Matrix &mat, int64_t rows, int64_t cols, int64_t count) {
+void validate(const Matrix &mat, int64_t rows, int64_t cols, int64_t count,
+              cudaDataType type) {
   require(mat.stride >= 0, CUBLAS_STATUS_NOT_SUPPORTED);
   u64 elements = (cols - 1) * mat.ld + rows;
   u64 extra, bytes;
   require(!__builtin_mul_overflow(count - 1, mat.stride, &extra));
   require(!__builtin_add_overflow(elements, extra, &elements));
-  require(!__builtin_mul_overflow(elements, sizeof(float), &bytes));
+  require(!__builtin_mul_overflow(elements, width(type), &bytes));
   deviceRange(mat.ptr, bytes);
 }
 
 void validate(const Product &p, bool multiply) {
   if (multiply) {
-    validate(p.a, p.ta == CUBLAS_OP_N ? p.m : p.k, p.ta == CUBLAS_OP_N ? p.k : p.m, p.count);
-    validate(p.b, p.tb == CUBLAS_OP_N ? p.k : p.n, p.tb == CUBLAS_OP_N ? p.n : p.k, p.count);
+    const bool a = p.ta == CUBLAS_OP_N, b = p.tb == CUBLAS_OP_N;
+    validate(p.a, a ? p.m : p.k, a ? p.k : p.m, p.count, p.in);
+    validate(p.b, b ? p.k : p.n, b ? p.n : p.k, p.count, p.in);
   }
   require(p.count == 1 || p.c.stride != 0);
-  validate(p.c, p.m, p.n, p.count);
+  validate(p.c, p.m, p.n, p.count, p.out);
 }
 
-void execute(const State &s, const Product &p, float alpha, float beta) {
-  if (!alpha) {
+void execute(const State &s, Product p, float alpha, float beta) {
+  if (!alpha && p.mixed()) {
+    // There is no 16-bit scale operation. The host scales C as a product with
+    // an empty inner dimension, for which A and B need not be valid.
+    p.k = 0;
+    p.a.ptr = p.b.ptr = nullptr;
+  } else if (!alpha) {
     // BLAS does not read A or B when alpha or k is zero. In particular,
     // clearing C for beta == 0 must not propagate an old NaN from C.
     for (int64_t i = 0; i < p.count; ++i) {
@@ -76,11 +88,14 @@ void execute(const State &s, const Product &p, float alpha, float beta) {
   packet.u(p.ta).u(p.tb).u(p.m).u(p.n).u(p.k).f(alpha)
       .put(address(p.a.ptr)).u(p.a.ld).put(address(p.b.ptr)).u(p.b.ld)
       .f(beta).put(address(p.c.ptr)).u(p.c.ld).put(s.streamId());
-  if (p.batch == Batch::Strided) {
+  const bool strided = p.batch == Batch::Strided;
+  if (strided)
     packet.put(p.a.stride).put(p.b.stride).put(p.c.stride).u(p.count);
-    send(Op::BlasGemmBatched, packet);
+  if (p.mixed()) {
+    packet.u(p.in).u(p.out).u(s.math);
+    send(strided ? Op::BlasGemmStridedBatchedEx : Op::BlasGemmEx, packet);
   } else {
-    send(Op::BlasGemm, packet);
+    send(strided ? Op::BlasGemmBatched : Op::BlasGemm, packet);
   }
 }
 
@@ -142,12 +157,16 @@ cublasStatus_t gemm(cublasHandle_t h, Product p) {
 
 cublasStatus_t gemmEx(cublasHandle_t h, Product p, cudaDataType at, cudaDataType bt,
                       cudaDataType ct, cublasComputeType_t compute, cublasGemmAlgo_t algo) {
-  // The tensor-op default permits algorithm selection. Keep FP32 inputs
-  // and compute mandatory, including for this hint from PyTorch.
-  if (at != CUDA_R_32F || bt != CUDA_R_32F || ct != CUDA_R_32F ||
-      compute != CUBLAS_COMPUTE_32F ||
+  // The tensor-op default permits algorithm selection. Keep FP32 compute
+  // mandatory, including for this hint from PyTorch. Its scalars are FP32 for
+  // every matrix type. FP16 and BF16 inputs allow outputs of their own type
+  // or FP32, as in cuBLAS.
+  if ((at != CUDA_R_32F && at != CUDA_R_16F && at != CUDA_R_16BF) || bt != at ||
+      (ct != at && ct != CUDA_R_32F) || compute != CUBLAS_COMPUTE_32F ||
       (algo != CUBLAS_GEMM_DEFAULT && algo != CUBLAS_GEMM_DEFAULT_TENSOR_OP))
     return CUBLAS_STATUS_NOT_SUPPORTED;
+  p.in = at;
+  p.out = ct;
   return gemm(h, p);
 }
 

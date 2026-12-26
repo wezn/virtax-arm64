@@ -45,6 +45,7 @@ struct State {
   unsigned long long contextId{};
   cudaStream_t stream{};
   cublasPointerMode_t mode{CUBLAS_POINTER_MODE_HOST};
+  cublasMath_t math{CUBLAS_DEFAULT_MATH};
 
   void validateStream(cudaStream_t s) const;
   u64 streamId() const;

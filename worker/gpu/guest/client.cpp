@@ -203,7 +203,7 @@ void prepare() {
 }
 
 Bytes request(Op op, View data) {
-  require(data.size() <= MaxMessage && op >= Op::Open && op <= Op::Gl);
+  require(data.size() <= MaxMessage && op >= Op::Open && op <= LastOp);
   require((op != Op::Open && op != Op::Close) || data.empty());
   if (!session.id)
     session.initialize();

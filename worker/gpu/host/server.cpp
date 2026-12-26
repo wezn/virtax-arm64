@@ -161,7 +161,7 @@ struct Last {
       valid(op == Op::Open && hash == fingerprint({}) && !response.status && packet->data.empty(),
             "invalid GPU open record");
     else if (!response.status)
-      valid(op > Op::Close && op <= Op::Gl, "invalid GPU replay operation");
+      valid(op > Op::Close && op <= LastOp, "invalid GPU replay operation");
     response.body = std::move(packet);
   }
 };
@@ -308,7 +308,7 @@ struct Backend {
   }
 
   void dispatch(Session &s, Op op, Reader &in, Packet &out) {
-    valid(op > Op::Close && op <= Op::Gl);
+    valid(op > Op::Close && op <= LastOp);
     if (op == Op::Gl) {
       s.gl.dispatch(in, out);
     } else {
