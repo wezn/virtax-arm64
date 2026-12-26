@@ -19,13 +19,25 @@ constexpr u64 memoryLimit = 8ULL << 30;
 constexpr char uuid[] = "0123456789abcdef";
 constexpr u64 streamId = 41, startId = 42, endId = 43;
 constexpr u64 address = Base + 256;
+constexpr u64 global = Base + (1ULL << 28), moduleId = 128, functionId = 129;
+constexpr char ptx[] =
+    ".version 8.0\n.target sm_80\n.address_size 64\n"
+    ".visible .global .align 8 .u64 state = 7;\n"
+    ".visible .entry test(.param .u32 a, .param .u64 b, .param .u16 c) {ret;}\n";
 
 struct Server {
   unsigned streams = 0, events = 0;
   unsigned uploads = 0, downloads = 0, copies = 0;
+  unsigned launches = 0, cooperatives = 0;
+  bool loaded = false;
+  std::array<Byte, 8> state{};
   Bytes memory;
   bool synced = false;
   Byte *at(u64 ptr, size_t n) {
+    if (ptr >= global) {
+      assert(loaded && n <= state.size() && ptr - global <= state.size() - n);
+      return state.data() + (ptr - global);
+    }
     assert(ptr >= address && n <= memory.size() && ptr - address <= memory.size() - n);
     return memory.data() + (ptr - address);
   }
@@ -101,6 +113,55 @@ struct Server {
       memmove(at(dst, n), at(src, n), n);
       break;
     }
+    case Op::Load:
+      assert(!loaded && r.data.size() == sizeof ptx && !memcmp(r.take(sizeof ptx).data(), ptx, sizeof ptx));
+      loaded = true;
+      out.put(moduleId);
+      break;
+    case Op::Unload:
+      assert(loaded && r.get() == moduleId);
+      loaded = false;
+      break;
+    case Op::Global:
+      assert(loaded && r.get() == moduleId && r.text() == "state");
+      out.put(global).put(state.size());
+      break;
+    case Op::Function: {
+      assert(loaded && r.get() == moduleId);
+      auto name = r.text();
+      if (name == "test")
+        out.put(functionId).u(3).u(0).u(4).u(8).u(8).u(16).u(2);
+      else if (name == "bad")
+        out.put(functionId + 1).u(1).u(MaxParams - 1).u(2);
+      else if (name == "overlap")
+        out.put(functionId + 2).u(2).u(0).u(4).u(3).u(2);
+      else
+        throw CUDA_ERROR_NOT_FOUND;
+      break;
+    }
+    case Op::FuncAttribute:
+      assert(r.get() == functionId && r.u() == CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK);
+      out.u(1024);
+      break;
+    case Op::Occupancy: {
+      assert(r.get() == functionId);
+      unsigned n = r.u();
+      assert(n && n <= 1024 && r.get() == 2 * n);
+      out.u(1536 / n);
+      break;
+    }
+    case Op::Launch:
+    case Op::Cooperative:
+      if (op == Op::Launch)
+        ++launches;
+      else
+        ++cooperatives;
+      assert(loaded && r.get() == functionId);
+      for (u32 value : {2, 3, 4, 16, 2, 1, 64})
+        assert(r.u() == value);
+      assert(r.get() == streamId);
+      assert(r.u() == 9 && !r.u() && r.get() == global && r.value<uint16_t>() == 2);
+      break;
     case Op::StreamNew:
       assert(!streams && r.u() == CU_STREAM_NON_BLOCKING && r.u() == u32(-2));
       ++streams;
@@ -177,6 +238,7 @@ struct Server {
     }
     assert(!streams && !events && synced && memory.empty());
     assert(uploads >= 2 && downloads >= 2 && copies == 2);
+    assert(!loaded && launches == 2 && cooperatives == 2);
     close(fd);
   }
 };
@@ -315,10 +377,75 @@ void transfers() {
   assert(cuMemFreeAsync(ptr, nullptr) == 0);
 }
 
+void modules(CUstream stream) {
+  CUmodule mod{}, owner{};
+  CUfunction fn{}, duplicate{};
+  CUdeviceptr ptr{};
+  size_t offset = 0, bytes = 0;
+  CUjit_option option = CU_JIT_MAX_REGISTERS;
+  void *value = nullptr;
+  assert(cuModuleLoadDataEx(&mod, ptx, 1, &option, &value) == CUDA_ERROR_NOT_SUPPORTED);
+  assert(cuModuleLoadData(&mod, ptx) == 0);
+  assert(cuModuleGetGlobal(&ptr, &bytes, mod, "state") == 0 && ptr == global && bytes == 8);
+  assert(cuModuleGetGlobal(nullptr, &bytes, mod, "state") == 0 && bytes == 8);
+  assert(cuMemFree(ptr) == CUDA_ERROR_INVALID_VALUE);
+  int data = 23, result = 0;
+  assert(cuMemcpyHtoD(ptr + 4, &data, 4) == 0 && cuMemcpyDtoH(&result, ptr + 4, 4) == 0);
+  assert(data == result);
+  assert(cuModuleGetFunction(&fn, mod, "bad") == CUDA_ERROR_INVALID_IMAGE);
+  assert(cuModuleGetFunction(&fn, mod, "overlap") == CUDA_ERROR_INVALID_IMAGE);
+  assert(cuModuleGetFunction(&fn, mod, "missing") == CUDA_ERROR_NOT_FOUND);
+  assert(cuModuleGetFunction(&fn, mod, "test") == 0 && fn);
+  assert(cuModuleGetFunction(&duplicate, mod, "test") == 0 && duplicate == fn);
+  const char *name;
+  assert(cuFuncGetModule(&owner, fn) == 0 && owner == mod);
+  assert(cuFuncGetName(&name, fn) == 0 && !strcmp(name, "test"));
+  assert(cuFuncGetParamInfo(fn, 1, &offset, &bytes) == 0 && offset == 8 && bytes == 8);
+  assert(cuFuncGetParamInfo(fn, 2, &offset, nullptr) == 0 && offset == 16);
+  assert(cuFuncGetParamInfo(fn, 3, &offset, &bytes) == CUDA_ERROR_INVALID_VALUE);
+  int block = 0, grid = 0;
+  assert(cuFuncGetAttribute(&block, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fn) == 0);
+  assert(block == 1024);
+  auto shared = [](int n) -> size_t {
+    CUcontext current;
+    assert(cuCtxGetCurrent(&current) == 0 && current);
+    return n * 2;
+  };
+  assert(cuOccupancyMaxPotentialBlockSize(&grid, &block, fn, shared, 0, 0) == 0);
+  assert(grid == 96 && block == 768);
+  int a = 9;
+  short b = 2;
+  void *params[] = {&a, &ptr, &b};
+  assert(cuLaunchKernel(fn, 2, 3, 4, 16, 2, 1, 64, stream, params, nullptr) == 0);
+  assert(cuLaunchCooperativeKernel(fn, 2, 3, 4, 16, 2, 1, 64, stream, params) == 0);
+  Byte packed[18]{};
+  memcpy(packed, &a, 4);
+  memcpy(packed + 8, &ptr, 8);
+  memcpy(packed + 16, &b, 2);
+  bytes = sizeof packed;
+  void *extra[] = {CU_LAUNCH_PARAM_BUFFER_SIZE, &bytes, CU_LAUNCH_PARAM_BUFFER_POINTER, packed,
+                   CU_LAUNCH_PARAM_END};
+  assert(cuLaunchKernel(fn, 2, 3, 4, 16, 2, 1, 64, stream, nullptr, extra) == 0);
+  CUlaunchAttribute attr{};
+  attr.id = CU_LAUNCH_ATTRIBUTE_COOPERATIVE;
+  attr.value.cooperative = 1;
+  CUlaunchConfig cfg{2, 3, 4, 16, 2, 1, 64, stream, &attr, 1};
+  assert(cuLaunchKernelEx(&cfg, fn, nullptr, extra) == 0);
+  assert(cuLaunchKernelEx(&cfg, fn, params, extra) == CUDA_ERROR_INVALID_VALUE);
+  --bytes;
+  assert(cuLaunchKernelEx(&cfg, fn, nullptr, extra) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuLaunchKernelEx(&cfg, fn, nullptr, nullptr) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuModuleUnload(mod) == 0);
+  assert(cuLaunchKernelEx(&cfg, fn, params, nullptr) == CUDA_ERROR_INVALID_HANDLE);
+  assert(cuMemcpyDtoH(&result, ptr, 4) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuModuleUnload(mod) == CUDA_ERROR_INVALID_HANDLE);
+}
+
 void events(CUcontext primary) {
   CUstream stream;
   CUevent start, end;
   assert(cuStreamCreateWithPriority(&stream, CU_STREAM_NON_BLOCKING, -2) == 0);
+  modules(stream);
   assert(cuEventCreate(&start, 0) == 0 && cuEventCreate(&end, 0) == 0);
   unsigned flags = 0;
   int priority = 0;

@@ -6,13 +6,14 @@
 #pragma GCC visibility pop
 #include "driver_internal.hpp"
 #include <algorithm>
+#include <bitset>
 #include <charconv>
 #include <climits>
 #include <cstdio>
 #include <map>
 #include <optional>
 #include <set>
-#include <sys/uio.h>
+#include "driver_images.hpp"
 #include <unistd.h>
 
 using namespace vx;
@@ -748,18 +749,6 @@ CUdeviceptr allocate(Context &ctx, size_t bytes) {
   return ptr;
 }
 
-// The guest kernel enables CROSS_MEMORY_ATTACH. Copying from our own address
-// space lets the kernel report inaccessible host memory as EFAULT instead of
-// turning a bad unified address into a guest process crash.
-void copyHost(void *dst, const void *src, size_t bytes, CUresult error = CUDA_ERROR_INVALID_VALUE) {
-  iovec local{dst, bytes}, remote{const_cast<void *>(src), bytes};
-  ssize_t n;
-  do {
-    n = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
-  } while (n < 0 && errno == EINTR);
-  require(n >= 0 && static_cast<size_t>(n) == bytes, error);
-}
-
 struct Address {
   CUdeviceptr ptr;
   CUmemorytype type;
@@ -1041,4 +1030,318 @@ DEFINE_MEMSET(8, unsigned char)
 DEFINE_MEMSET(16, unsigned short)
 DEFINE_MEMSET(32, unsigned int)
 #undef DEFINE_MEMSET
+} // extern "C"
+
+namespace {
+void load(Context &ctx, CUmodule *out, View image) {
+  Bytes data = request(Op::Load, image);
+  require(data.size() == sizeof(u64), CUDA_ERROR_UNKNOWN);
+  auto module = reinterpret_cast<CUmodule>(Reader(data).get());
+  require(module, CUDA_ERROR_UNKNOWN);
+  remember(Op::Unload, id(module), [&] { return ctx.modules.insert(module).second; });
+  *out = module;
+}
+
+std::string_view symbol(const Context &ctx, CUmodule module, const char *name) {
+  require(ctx.modules.contains(module), CUDA_ERROR_INVALID_HANDLE);
+  require(name && *name);
+  size_t size = strnlen(name, 65536);
+  require(size <= 65535);
+  return {name, size};
+}
+
+CUfunction lookup(Context &ctx, CUmodule module, std::string_view name) {
+  for (auto &[f, known] : ctx.functions)
+    if (known.module == module && known.name == name)
+      return f;
+  auto data = request(Op::Function, Packet{}.put(id(module)).text(name).data);
+  Reader r(data);
+  auto f = reinterpret_cast<CUfunction>(r.get());
+  u32 count = r.u();
+  require(f && count <= MaxParams && r.data.size() == count * 2 * sizeof(u32),
+          CUDA_ERROR_INVALID_IMAGE);
+  Function fn{module, std::string(name), {}};
+  fn.params.reserve(count);
+  std::bitset<MaxParams> used;
+  for (u32 i = 0; i < count; ++i) {
+    u32 offset = r.u(), size = r.u();
+    require(size && offset < MaxParams && size <= MaxParams - offset, CUDA_ERROR_INVALID_IMAGE);
+    for (u32 j = offset; j < offset + size; ++j) {
+      require(!used[j], CUDA_ERROR_INVALID_IMAGE);
+      used.set(j);
+    }
+    fn.params.push_back({offset, size});
+    fn.bytes = std::max<size_t>(fn.bytes, offset + size);
+  }
+  r.end();
+  require(ctx.functions.emplace(f, std::move(fn)).second, CUDA_ERROR_UNKNOWN);
+  return f;
+}
+
+void parameters(const Function &fn, void **args, void **extra, Packet &packet) {
+  require(!args || !extra);
+  size_t start = packet.data.size();
+  packet.data.resize(start + fn.bytes); // zero all inter-parameter padding
+  Byte *dst = packet.data.data() + start;
+  if (!extra) {
+    require(args || fn.params.empty());
+    for (size_t i = 0; i < fn.params.size(); ++i) {
+      auto [offset, size] = fn.params[i];
+      require(args[i]);
+      copyHost(dst + offset, args[i], size);
+    }
+    return;
+  }
+
+  const void *buffer = nullptr;
+  size_t bytes = 0;
+  bool gotPointer = false, gotSize = false;
+  for (size_t i = 0;; i += 2) {
+    void *key = extra[i];
+    if (key == CU_LAUNCH_PARAM_END)
+      break;
+    // There are exactly two legal settings. Reject duplicates and unknown
+    // tokens before touching their associated values.
+    if (key == CU_LAUNCH_PARAM_BUFFER_POINTER && !gotPointer) {
+      buffer = extra[i + 1];
+      gotPointer = true;
+    } else if (key == CU_LAUNCH_PARAM_BUFFER_SIZE && !gotSize) {
+      copyHost(&bytes, extra[i + 1], sizeof bytes);
+      gotSize = true;
+    } else {
+      throw CUDA_ERROR_INVALID_VALUE;
+    }
+  }
+  require(bytes <= fn.bytes, CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES);
+  require(bytes == fn.bytes && (!bytes || buffer));
+  if (bytes)
+    copyHost(dst, buffer, bytes);
+}
+
+CUresult launch(const CUlaunchConfig *config, CUfunction f, void **args, void **extra,
+                bool cooperative) {
+  return guarded([&] {
+    auto &ctx = context();
+    const auto &fn = ctx.function(f);
+    require(config && (!config->numAttrs || config->attrs));
+    auto &c = *config;
+    require(c.gridDimX && c.gridDimY && c.gridDimZ && c.blockDimX && c.blockDimY && c.blockDimZ);
+    for (unsigned i = 0; i < c.numAttrs; ++i) {
+      const auto &attr = c.attrs[i];
+      if (attr.id == CU_LAUNCH_ATTRIBUTE_COOPERATIVE)
+        cooperative = attr.value.cooperative;
+      else
+        require(attr.id == CU_LAUNCH_ATTRIBUTE_IGNORE, CUDA_ERROR_NOT_SUPPORTED);
+    }
+    Packet packet;
+    packet.put(id(f)).u(c.gridDimX).u(c.gridDimY).u(c.gridDimZ)
+        .u(c.blockDimX).u(c.blockDimY).u(c.blockDimZ)
+        .u(c.sharedMemBytes).put(ctx.streamId(c.hStream));
+    parameters(fn, args, extra, packet);
+    command(cooperative ? Op::Cooperative : Op::Launch, packet);
+  });
+}
+} // namespace
+
+extern "C" {
+CUresult cuModuleLoad(CUmodule *module, const char *path) {
+  return guarded([&] {
+    auto &ctx = context();
+    require(module);
+    load(ctx, module, ModuleImage::file(path));
+  });
+}
+
+CUresult cuModuleLoadDataEx(CUmodule *module, const void *image, unsigned n,
+                            CUjit_option *options, void **values) {
+  return guarded([&] {
+    auto &ctx = context();
+    require(module && (!n || (options && values)));
+    // The v1 server compiles for its own device using default options.
+    for (unsigned i = 0; i < n; ++i)
+      require(options[i] == CU_JIT_TARGET_FROM_CUCONTEXT, CUDA_ERROR_NOT_SUPPORTED);
+    load(ctx, module, ModuleImage::memory(image));
+  });
+}
+
+CUresult cuModuleLoadData(CUmodule *module, const void *image) {
+  return cuModuleLoadDataEx(module, image, 0, nullptr, nullptr);
+}
+
+CUresult cuModuleLoadFatBinary(CUmodule *module, const void *image) {
+  return guarded([&] {
+    auto &ctx = context();
+    require(module);
+    load(ctx, module, ModuleImage::memory(image, true));
+  });
+}
+
+CUresult cuModuleGetLoadingMode(CUmoduleLoadingMode *mode) {
+  return guarded([&] {
+    initialized();
+    require(mode);
+    *mode = CU_MODULE_EAGER_LOADING;
+  });
+}
+
+CUresult cuModuleUnload(CUmodule module) {
+  return guarded([&] { context().unload(module); });
+}
+
+CUresult cuModuleGetFunction(CUfunction *out, CUmodule module, const char *name) {
+  return guarded([&] {
+    auto &ctx = context();
+    require(out);
+    *out = lookup(ctx, module, symbol(ctx, module, name));
+  });
+}
+
+CUresult cuModuleGetGlobal_v2(CUdeviceptr *ptr, size_t *bytes, CUmodule module,
+                              const char *name) {
+  return guarded([&] {
+    auto &ctx = context();
+    require(ptr || bytes);
+    Packet p;
+    p.put(id(module)).text(symbol(ctx, module, name));
+    auto data = request(Op::Global, p.data);
+    Reader r(data);
+    u64 address = r.get(), size = r.get();
+    r.end();
+    require(address && size && size <= UINT64_MAX - address, CUDA_ERROR_UNKNOWN);
+    auto [it, inserted] = ctx.memory.try_emplace(address, Range{size, module, driver().nextBuffer});
+    if (inserted)
+      ++driver().nextBuffer;
+    else
+      require(it->second.module == module && it->second.bytes == size, CUDA_ERROR_UNKNOWN);
+    if (ptr)
+      *ptr = address;
+    if (bytes)
+      *bytes = size;
+  });
+}
+
+CUresult cuFuncGetParamInfo(CUfunction f, size_t index, size_t *offset, size_t *size) {
+  return guarded([&] {
+    const auto &fn = context().function(f);
+    require(offset && index < fn.params.size());
+    *offset = fn.params[index].offset;
+    if (size)
+      *size = fn.params[index].size;
+  });
+}
+
+CUresult cuFuncGetAttribute(int *value, CUfunction_attribute attr, CUfunction f) {
+  return guarded([&] {
+    context().function(f);
+    require(value);
+    *value = scalar<int>(Op::FuncAttribute, Packet{}.put(id(f)).u(attr));
+  });
+}
+
+CUresult cuFuncGetName(const char **name, CUfunction f) {
+  return guarded([&] {
+    require(name);
+    *name = context().function(f).name.c_str();
+  });
+}
+
+CUresult cuFuncGetModule(CUmodule *module, CUfunction f) {
+  return guarded([&] {
+    require(module);
+    *module = context().function(f).module;
+  });
+}
+
+CUresult cuFuncLoad(CUfunction f) {
+  return guarded([&] { context().function(f); });
+}
+
+CUresult cuFuncIsLoaded(CUfunctionLoadingState *state, CUfunction f) {
+  return guarded([&] {
+    context().function(f);
+    require(state);
+    *state = CU_FUNCTION_LOADING_STATE_LOADED;
+  });
+}
+
+CUresult cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz,
+                        unsigned bx, unsigned by, unsigned bz, unsigned shared,
+                        CUstream stream, void **args, void **extra) {
+  CUlaunchConfig c{gx, gy, gz, bx, by, bz, shared, stream, nullptr, 0};
+  return launch(&c, f, args, extra, false);
+}
+
+CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **args, void **extra) {
+  return launch(config, f, args, extra, false);
+}
+
+CUresult cuLaunchCooperativeKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz,
+                                   unsigned bx, unsigned by, unsigned bz, unsigned shared,
+                                   CUstream stream, void **args) {
+  CUlaunchConfig c{gx, gy, gz, bx, by, bz, shared, stream, nullptr, 0};
+  return launch(&c, f, args, nullptr, true);
+}
+
+CUresult cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+    int *blocks, CUfunction f, int blockSize, size_t shared, unsigned flags) {
+  return guarded([&] {
+    context().function(f);
+    require(blocks && blockSize > 0);
+    require(!flags, CUDA_ERROR_NOT_SUPPORTED);
+    *blocks = scalar<int>(Op::Occupancy, Packet{}.put(id(f)).u(blockSize).put(shared));
+  });
+}
+
+CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int *blocks, CUfunction f,
+                                                    int blockSize, size_t shared) {
+  return cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(blocks, f, blockSize, shared, 0);
+}
+
+CUresult cuOccupancyMaxPotentialBlockSizeWithFlags(int *minGrid, int *blockSize, CUfunction f,
+                                                  CUoccupancyB2DSize dynamic, size_t shared,
+                                                  int limit, unsigned flags) {
+  int maximum = 0, sms = 0, warp = 0, threads = 0;
+  CUresult result = guarded([&] {
+    context().function(f);
+    require(minGrid && blockSize && limit >= 0);
+    require(!flags, CUDA_ERROR_NOT_SUPPORTED);
+    const auto &d = info();
+    sms = d.sms;
+    warp = d.warp;
+    threads = d.threadsPerSM;
+    maximum = scalar<int>(Op::FuncAttribute,
+                          Packet{}.put(id(f)).u(CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK));
+    require(maximum > 0 && maximum <= d.threads && sms > 0 && warp > 0 && threads > 0,
+            CUDA_ERROR_UNKNOWN);
+  });
+  if (result != CUDA_SUCCESS)
+    return result;
+
+  // Test larger blocks first on ties. User callbacks must run outside the
+  // transport lock and may themselves call the driver.
+  int best = 0, grid = 0, block = 0;
+  for (int n = limit ? std::min(limit, maximum) : maximum; n > 0; n = (n - 1) / warp * warp) {
+    int active;
+    result = cuOccupancyMaxActiveBlocksPerMultiprocessor(&active, f, n, dynamic ? dynamic(n) : shared);
+    if (result != CUDA_SUCCESS)
+      return result;
+    if (active < 0 || active > INT_MAX / std::max(n, sms))
+      return CUDA_ERROR_UNKNOWN;
+    if (active * n > best) {
+      best = active * n;
+      grid = active * sms;
+      block = n;
+      if (best >= threads)
+        break;
+    }
+  }
+  *minGrid = grid;
+  *blockSize = block;
+  return CUDA_SUCCESS;
+}
+
+CUresult cuOccupancyMaxPotentialBlockSize(int *minGrid, int *blockSize, CUfunction f,
+                                         CUoccupancyB2DSize dynamic, size_t shared, int limit) {
+  return cuOccupancyMaxPotentialBlockSizeWithFlags(minGrid, blockSize, f, dynamic, shared, limit, 0);
+}
 } // extern "C"
