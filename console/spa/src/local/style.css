@@ -179,3 +179,9 @@
 @media (max-width:460px) {
   .vx-table.networks :is(td,th):nth-child(2) { display:none; }
 }
+
+.vx-monitor canvas { margin-top:12px; width:100%; max-height:75vh; object-fit:contain; background:var(--canvas); border-radius:7px; }
+.vx-monitor a { display:flex; align-items:center; gap:8px; }
+.vx-monitor a:focus-visible { outline:3px solid var(--focus); outline-offset:2px; }
+.vx-monitor, .gpu-warning { overflow-wrap:anywhere; }
+.vx-detail > .gpu-warning { margin:12px 16px; }

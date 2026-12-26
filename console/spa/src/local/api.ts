@@ -12,6 +12,24 @@ export type Device = {
   launches: number;
   sessions: number;
 };
+export type Graphics = {
+  ok: true;
+  renderer: string;
+  version: string;
+  contexts: number;
+  resources: number;
+  resource_bytes: number;
+  commands: number;
+  submissions: number;
+  fences: number;
+  errors: number;
+  journal_bytes: number;
+  journal_limit: number;
+  journal_records: number;
+  checkpointable: boolean;
+  reason?: string;
+  display: { enabled: boolean; width: number; height: number; flushes: number };
+};
 export type Machine = Resource & {
   phase: string;
   address: string;
@@ -19,6 +37,8 @@ export type Machine = Resource & {
   network: string;
   vgpu: boolean;
   virgl: boolean;
+  display?: boolean;
+  graphics?: Graphics | null;
   device?: Device | null;
   cpus: number;
   memory_mib: number;
@@ -38,6 +58,7 @@ export type Network = Resource & {
   gpu: boolean;
   vgpu: boolean;
   virgl: boolean;
+  display?: boolean;
   /** Bounds each machine's mapped CUDA allocations. Null without vGPU. */
   vgpu_memory_mib: number | null;
   internet: boolean;
@@ -51,6 +72,7 @@ export type Point = Resource & {
   allocated: number;
   vgpu: boolean;
   virgl: boolean;
+  display?: boolean;
   vgpu_memory_mib: number | null;
   gpu_bytes: number;
   virgl_bytes: number;
@@ -74,6 +96,7 @@ export type Inventory = {
     gpu_bridge: boolean;
     vgpu: boolean;
     virgl: boolean;
+    display?: boolean;
     egress: boolean;
   };
 };
@@ -99,9 +122,10 @@ export function token() {
   return sessionStorage.getItem(key) ?? "";
 }
 export class AccessDenied extends Error {}
-export async function api<T>(path: string, body?: object, method = body ? "POST" : "GET"): Promise<T> {
+async function request(path: string, method: string, body?: object, signal?: AbortSignal) {
   const response = await fetch(`/api/v1/${path}`, {
     method,
+    signal,
     cache: "no-store",
     redirect: "error",
     credentials: "omit",
@@ -109,8 +133,8 @@ export async function api<T>(path: string, body?: object, method = body ? "POST"
     body: body && JSON.stringify(body),
   });
   if (response.status === 401) throw new AccessDenied("Check the worker access token.");
-  const raw = await response.text();
   if (!response.ok) {
+    const raw = await response.text();
     let error;
     try {
       error = JSON.parse(raw).error;
@@ -119,7 +143,17 @@ export async function api<T>(path: string, body?: object, method = body ? "POST"
     }
     throw new Error(error || `Request failed (${response.status})`);
   }
-  return JSON.parse(raw);
+  return response;
+}
+export async function api<T>(path: string, body?: object, method = body ? "POST" : "GET"): Promise<T> {
+  return (await request(path, method, body)).json();
+}
+export async function displayFrame(machine: string, signal: AbortSignal) {
+  const response = await request(`machines/${encodeURIComponent(machine)}/display`, "GET", undefined, signal);
+  if (response.headers.get("Content-Type")?.split(";")[0] !== "image/png") {
+    throw new Error((await response.json().catch(() => null))?.error || "Expected a PNG frame.");
+  }
+  return response.blob();
 }
 export function bytes(n: number) {
   const exp = n > 0 ? Math.min(4, Math.floor(Math.log(n) / Math.log(1024))) : 0;
