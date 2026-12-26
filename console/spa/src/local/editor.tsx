@@ -1,6 +1,6 @@
 import { LoaderCircle, TriangleAlert, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { alive, single, type Inventory, type Kind, type Network, type Point } from "./api";
+import { alive, memory, single, type Inventory, type Kind, type Network, type Point } from "./api";
 
 export type Edit = {
   kind: Kind;
@@ -54,16 +54,19 @@ export function GpuWarning({ network }: { network?: Network }) {
 
 function useNetwork(data: Inventory, point?: Point) {
   // A snapshot fits only a machine with the same PCI devices, so it needs a
-  // VirGL network exactly if it has VirGL state.
+  // VirGL network exactly if it has VirGL state. The vGPU backend refuses a
+  // checkpoint saved with a larger CUDA limit than that of the network.
+  const needed = (point?.vgpu && point.vgpu_memory_mib) || 0;
   const networks = data.networks.filter(
     (n) =>
-      (!point?.vgpu || n.vgpu) &&
+      (!point?.vgpu || (n.vgpu && (n.vgpu_memory_mib ?? 0) >= needed)) &&
       (!point || n.virgl === point.virgl) &&
       (!n.vgpu || data.node.vgpu) &&
       (!n.virgl || data.node.virgl),
   );
   const missing = !point ? "" : point.virgl ? " with VirGL" : data.networks.some((n) => n.virgl) ? " without VirGL" : "";
-  const compatible = `${point?.vgpu ? "a vGPU network" : "a network"}${missing}`;
+  const limit = needed ? ` (CUDA limit ${memory(needed)} or more)` : "";
+  const compatible = `${point?.vgpu ? "a vGPU network" : "a network"}${missing}${limit}`;
   const [chosen, choose] = useState(() =>
     networks.find((n) =>
       point
@@ -90,6 +93,7 @@ function useNetwork(data: Inventory, point?: Point) {
             <option key={n.name} value={n.name}>
               {n.name} · {n.cidr}
               {n.vgpu ? " · vGPU" : ""}
+              {n.vgpu_memory_mib ? ` ${memory(n.vgpu_memory_mib)}` : ""}
               {n.virgl ? " · VirGL" : ""}
               {n.gpu ? " · Matrix gateway" : ""}
               {n.internet ? " · Internet" : ""}
@@ -209,6 +213,22 @@ function NewNetwork({ node }: { node: Inventory["node"] }) {
           ? "Guests can run CUDA kernels on the host GPU."
           : "The vGPU backend is unavailable on this host."}
       </p>
+      <Field label="CUDA memory limit per machine in MiB">
+        <input
+          type="number"
+          name="vgpu_memory_mib"
+          disabled={!node.vgpu || !vgpu}
+          required
+          min={2}
+          max={8192}
+          step={2}
+          defaultValue={8192}
+        />
+      </Field>
+      <p className="hint">
+        Bounds the mapped CUDA allocations of each machine. VirGL graphics and other GPU memory are not included.
+        It cannot be changed later.
+      </p>
       <label className="vx-check">
         <input
           type="checkbox"
@@ -308,6 +328,7 @@ export function Editor({
         gpu: f.has("gpu"),
         vgpu: f.has("vgpu"),
         virgl: f.has("vgpu") && f.has("virgl"),
+        vgpu_memory_mib: f.has("vgpu") && value("vgpu_memory_mib") ? +value("vgpu_memory_mib") : undefined,
         internet: f.has("internet"),
       },
       disks: { name, size_mib: +value("size"), image },
@@ -395,7 +416,9 @@ export function Editor({
               Start an independent copy of <b>{id}</b> with its own disks and IP address. Saved processes, files and
               credentials are copied too.
               {point?.vgpu &&
-                ` Restoring the saved vGPU state requires a vGPU network${point.virgl ? " with VirGL" : ""}.`}
+                ` Restoring the saved vGPU state requires a vGPU network${point.virgl ? " with VirGL" : ""}${
+                  point.vgpu_memory_mib ? ` and a CUDA limit of at least ${memory(point.vgpu_memory_mib)}` : ""
+                }.`}
             </p>
           )}
           {naming && (

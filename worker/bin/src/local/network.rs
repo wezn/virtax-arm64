@@ -61,6 +61,7 @@ impl Catalog {
     pub async fn ensure_net(&self, net: &Network) -> Result<()> {
         // Also when its keeper is already up: the machine needs all of them.
         ensure!(!net.virgl || net.vgpu, "a VirGL network requires vGPU");
+        super::gpu::limit(net.vgpu, net.vgpu_memory_mib)?;
         ensure!(
             !net.virgl || self.has_virgl(),
             "VirGL support is not installed, run worker/local/install --gpu --virgl"

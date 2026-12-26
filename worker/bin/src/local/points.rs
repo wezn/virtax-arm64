@@ -47,7 +47,7 @@ impl Catalog {
             // request in transit at this boundary can therefore be retried.
             let network = self.network(&machine.network)?;
             let format = gpu::format(&network);
-            gpu::capture(&source, format).await?;
+            let vgpu_memory_mib = gpu::capture(&source, format).await?;
             let meta = Point {
                 name: point.to_owned(),
                 network_serial: network.serial,
@@ -61,6 +61,7 @@ impl Catalog {
                 created: now(),
                 kernel: kernel()?,
                 format,
+                vgpu_memory_mib,
                 serial: getrandom::u64().map_err(|e| anyhow::anyhow!("{e}"))?,
             };
             let store = self.clone();
@@ -139,7 +140,12 @@ impl Catalog {
             Some(ref chosen) => self.attachment(Some(chosen), network_serial.as_deref())?,
             None => self.attachment(Some(&m.network), Some(&meta.network_serial))?,
         };
-        gpu::validate_point(&parent, meta.format, &self.network(&m.network)?)?;
+        gpu::validate_point(
+            &parent,
+            meta.format,
+            meta.vgpu_memory_mib,
+            &self.network(&m.network)?,
+        )?;
         let boot = if let Some(disk) = boot_copy {
             self.unused(&disk)?;
             let existing = self.disk(&disk)?;
@@ -209,6 +215,7 @@ mod tests {
                 gpu: false,
                 vgpu,
                 virgl,
+                vgpu_memory_mib: None,
                 internet: false,
                 created: 0,
             };
@@ -249,6 +256,7 @@ mod tests {
             created: 0,
             kernel: kernel()?,
             format: gpu::format(&net),
+            vgpu_memory_mib: net.vgpu_memory_mib,
             serial: 1,
         };
         let dir = store.dir("points", name)?;
@@ -315,6 +323,21 @@ mod tests {
                 }
             }
         }
+
+        // The network's own limit decides, and a refused clone leaves nothing.
+        let mut small = store.network("cuda")?;
+        small.vgpu_memory_mib = Some(4096);
+        write(&store.dir("networks", "cuda")?, &small)?;
+        let error = clone("compute", "fifth", "cuda").unwrap_err();
+        assert!(error.to_string().contains("at least 8192 MiB"), "{error}");
+        assert!(!store.dir("machines", "fifth")?.exists());
+        assert!(!store.dir("disks", "fifth")?.exists());
+        let compute = store.dir("points", "compute")?;
+        let mut fits: Point = read(&compute)?;
+        fits.vgpu_memory_mib = Some(4096);
+        write(&compute, &fits)?;
+        clone("compute", "fifth", "cuda")?;
+
         let fourth = store.dir("machines", "fourth")?;
         assert_eq!(fs::read(fourth.join("virgl.restore"))?, b"virgl");
         assert_eq!(fs::read(graphics.join("virgl.bin"))?, b"virgl");

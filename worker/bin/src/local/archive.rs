@@ -336,7 +336,12 @@ impl Incoming {
             net.serial == self.network.serial,
             "destination network changed during transfer"
         );
-        gpu::validate_point(self.temp.path(), self.point.format, &net)?;
+        gpu::validate_point(
+            self.temp.path(),
+            self.point.format,
+            self.point.vgpu_memory_mib,
+            &net,
+        )?;
         self.point.name = id;
         self.point.machine.network = net.name;
         self.point.network_serial = net.serial;

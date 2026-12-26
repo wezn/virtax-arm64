@@ -72,9 +72,13 @@ def main(args):
   point export SNAPSHOT --output FILE
   point import SNAPSHOT --input FILE --network NETWORK
                                   Use - for a pipe. Trusted snapshots only.
-  network create --name NAME [--internet] [--gpu] [--vgpu [--virgl]]
+  network create --name NAME [--internet] [--gpu]
+                 [--vgpu [--virgl] [--vgpu-memory-mib MIB]]
                                   --vgpu runs host CUDA kernels. Trusted code only.
                                   --virgl adds a PCI graphics device for Mesa.
+                                  --vgpu-memory-mib bounds each machine's mapped
+                                  CUDA allocations, 8192 by default. It does not
+                                  bound VirGL or other GPU memory.
   inventory                       Print JSON from the local worker
 
 Native vx commands use the private Unix socket. Run each with --help for options.
@@ -129,7 +133,11 @@ Use systemctl --user start virtax-local to start the local worker.""")
     elif (
         command == "network"
         and rest[:1] == ["create"]
-        and any(flag in rest for flag in ("--internet", "--gpu", "--vgpu", "--virgl", "--help", "-h"))
+        and any(
+            arg.split("=")[0]
+            in ("--internet", "--gpu", "--vgpu", "--virgl", "--vgpu-memory-mib", "--help", "-h")
+            for arg in rest
+        )
     ):
         parser = argparse.ArgumentParser(prog="vx-local network create")
         parser.add_argument("--name", required=True)
@@ -145,10 +153,24 @@ Use systemctl --user start virtax-local to start the local worker.""")
             action="store_true",
             help="add a virtio-gpu device rendering on the host GPU, requires --vgpu",
         )
+        parser.add_argument(
+            "--vgpu-memory-mib",
+            type=int,
+            metavar="MIB",
+            help="bound the mapped CUDA allocations of each machine, 2 to 8192 in steps of 2 "
+            "(default 8192), requires --vgpu. VirGL and other GPU memory are not included",
+        )
         options = parser.parse_args(rest[1:])
         if options.virgl and not options.vgpu:
             parser.error("--virgl requires --vgpu")
-        print(api("networks", vars(options))["name"])
+        mib = options.vgpu_memory_mib
+        if mib is not None:
+            if not options.vgpu:
+                parser.error("--vgpu-memory-mib requires --vgpu")
+            if not 2 <= mib <= 8192 or mib % 2:
+                parser.error("--vgpu-memory-mib must be 2 to 8192 in steps of 2")
+        body = {key: value for key, value in vars(options).items() if value is not None}
+        print(api("networks", body)["name"])
     elif command == "device":
         parser = argparse.ArgumentParser(prog="vx-local device")
         parser.add_argument("machine")

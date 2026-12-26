@@ -38,6 +38,8 @@ export type Network = Resource & {
   gpu: boolean;
   vgpu: boolean;
   virgl: boolean;
+  /** Bounds each machine's mapped CUDA allocations. Null without vGPU. */
+  vgpu_memory_mib: number | null;
   internet: boolean;
   info: null | { device: string | null; jobs: number; internet: boolean; machines: string[] };
 };
@@ -49,6 +51,7 @@ export type Point = Resource & {
   allocated: number;
   vgpu: boolean;
   virgl: boolean;
+  vgpu_memory_mib: number | null;
   gpu_bytes: number;
   virgl_bytes: number;
   disk_mib: number;
