@@ -3,7 +3,7 @@
 This directory builds two things for Linux ARM64.
 
 * `virtax-gpud`, the backend that runs on the NVIDIA host, one process per machine.
-* A guest bundle with Virtax's own `libcuda`, `libcudart`, `libcublas`, `libEGL` and
+* A guest bundle with Virtax's own `libcuda`, `libcudart`, `libcublas`, `libcublasLt`, `libEGL` and
   `libGLESv2`. They forward calls to the backend over vsock. The bundle contains no NVIDIA
   driver or library files.
 
@@ -70,7 +70,7 @@ The staged directory and the guest directory have the same layout.
 | `SHA256SUMS` | Digests of the files above. The symlinks are not listed |
 
 Each library has NVIDIA's SONAME, and the runtime and cuBLAS have its symbol versions. Each uses
-an `$ORIGIN` RPATH. This makes all five share the one session in the `libcuda.so.1` beside them,
+an `$ORIGIN` RPATH. This makes all six share the one session in the `libcuda.so.1` beside them,
 even if another `libcuda` is on the search path. libstdc++ and libgcc are linked statically and
 hidden, so the guest needs only glibc 2.38 or later. Ubuntu 24.04 has 2.39. Installing also uses
 `sha256sum`, `realpath` and `mktemp`, which are in its base image.
@@ -103,6 +103,7 @@ builds only the guest side in `.build/vgpu`. Set `CUDA_HOME`, `CUDA_ARCH` (defau
 | `test-native` | Host GPU | The examples on NVIDIA's libraries, then the guest runtime and cuBLAS on NVIDIA's driver |
 | `test-backend` | Host GPU | The backend tests, then the bundle and the driver, runtime, cuBLAS and Thrust tests through a private `virtax-gpud`. Compares the final orrery image with a native render |
 | `test-mixed` | Host GPU | Compare FP16 and BF16 products with native cuBLAS, check rejected requests and forked writes |
+| `test-lt` | Host GPU and CUDA PyTorch wheel | Check cuBLASLt bias, layout and replay behavior with [ordinary PyTorch layers](tests/mixed.md) |
 | `test-torch` | Host GPU and CUDA PyTorch wheel | Run [FP32 training](tests/torch.md) and a [mixed-precision transformer](tests/mixed.md) through the guest ABI. Set `TORCH_PYTHON` to the wheel’s Python interpreter |
 | `test-graphics` | Host GPU | The core targets in [graphics](graphics/README.md) |
 
