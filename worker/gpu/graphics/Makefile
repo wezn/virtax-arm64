@@ -3,7 +3,8 @@ BUILD ?= .build
 CPPFLAGS += -I$(BUILD)/deps/usr/include
 CXXFLAGS ?= -O2 -g
 CXXFLAGS += -std=c++20 -Wall -Wextra -Wpedantic -fPIC -pthread
-HOST_LIBS = -lEGL -l:libGLESv2.so.2 -lcrypto -pthread
+NATIVE_LIBS = -l:libEGL.so.1 -l:libGLESv2.so.2
+HOST_LIBS = $(NATIVE_LIBS) -lcrypto -pthread
 
 .PHONY: all headers clean
 all: $(BUILD)/host.o guest
@@ -58,20 +59,22 @@ piglit-deps: | $(BUILD)
 test-piglit: harness
 	sh tests/piglit.sh $(BUILD)
 
-NATIVE_LIBS = -lEGL -l:libGLESv2.so.2
+DEMO_FRAMES ?= 5
+REPLAY_EVERY ?= 1
 .PHONY: demo test-demo
 demo: $(BUILD)/orrery
 $(BUILD)/orrery: examples/orrery.cpp examples/pbuffer.hpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@ $(NATIVE_LIBS)
 test-demo: demo harness
-	$(BUILD)/orrery - 5 > $(BUILD)/native.rgba
-	$(BUILD)/run $(BUILD) replay $(BUILD)/orrery - 5 > $(BUILD)/guest.rgba
+	$(BUILD)/orrery - $(DEMO_FRAMES) > $(BUILD)/native.rgba
+	VX_TEST_REPLAY_EVERY=$(REPLAY_EVERY) $(BUILD)/run $(BUILD) replay \
+		$(BUILD)/orrery - $(DEMO_FRAMES) > $(BUILD)/guest.rgba
 	cmp $(BUILD)/native.rgba $(BUILD)/guest.rgba
-	test "$$(wc -c < $(BUILD)/guest.rgba)" -eq $$((960 * 640 * 4 * 5))
+	test "$$(wc -c < $(BUILD)/guest.rgba)" -eq $$((960 * 640 * 4 * $(DEMO_FRAMES)))
 
 .PHONY: preview
 preview: demo harness
-	bash -o pipefail -c '$(BUILD)/run $(BUILD) draw $(BUILD)/orrery - 180 | \
+	bash -o pipefail -c 'VX_TEST_REPLAY_EVERY=60 $(BUILD)/run $(BUILD) replay $(BUILD)/orrery - 180 | \
 		ffmpeg -v error -y -f rawvideo -pix_fmt rgba -s 960x640 -r 30 -i pipe:0 \
 		-vf vflip -c:v libx264 -preset fast -threads 4 -crf 16 -pix_fmt yuv420p \
 		-movflags +faststart $(BUILD)/orrery.mp4'
@@ -108,3 +111,7 @@ test-egl: $(BUILD)/egl harness
 .PHONY: test-piglit-parity
 test-piglit-parity: harness
 	sh tests/piglit.sh $(BUILD) parity
+
+.PHONY: test test-all
+test: test-host test-egl test-state test-transfers test-demo
+test-all: test test-cuda test-piglit test-piglit-parity

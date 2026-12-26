@@ -15,6 +15,11 @@ int main(int argc, char **argv) {
   bool afterDraw = mode == "draw";
   bool afterCompile = mode == "compile", afterLink = mode == "link";
   valid(replay || afterDraw || afterCompile || afterLink || mode == "direct");
+  u64 presents = 0, interval = 1;
+  if (auto every = std::getenv("VX_TEST_REPLAY_EVERY")) {
+    interval = std::strtoull(every, nullptr, 10);
+    valid(interval > 0);
+  }
   int sockets[2];
   valid(!socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), "socketpair");
   pid_t child = fork();
@@ -55,7 +60,8 @@ int main(int argc, char **argv) {
       bool boundary = (afterDraw && (cmd == Cmd::DrawArrays || cmd == Cmd::DrawElements)) ||
                       (afterCompile && cmd == Cmd::CompileShader) ||
                       (afterLink && cmd == Cmd::LinkProgram);
-      if ((replay && cmd == Cmd::Present) || (!restores && boundary)) {
+      if ((replay && cmd == Cmd::Present && ++presents % interval == 0) ||
+          (!restores && boundary)) {
         {
           Out file(point.c_str());
           context->save(file);
