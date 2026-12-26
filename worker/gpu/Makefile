@@ -71,8 +71,8 @@ $(BUILD)/%.map: Makefile
 
 objects = $(patsubst %,$(BUILD)/obj/guest/%.o,$(1))
 $(LIB)/libcuda.so.1: $(call objects,client driver)
-$(LIB)/libcudart.so.13: $(call objects,runtime runtime_kernels runtime_memory) $(LIB)/libcuda.so.1
-$(LIB)/libcublas.so.13: $(call objects,blas blas_vector blas_gemm) $(LIB)/libcudart.so.13
+$(LIB)/libcudart.so.13: $(call objects,runtime runtime_kernels runtime_memory runtime_optional) $(LIB)/libcuda.so.1
+$(LIB)/libcublas.so.13: $(call objects,blas blas_vector blas_gemm blas_optional) $(LIB)/libcudart.so.13
 $(LIB)/libcuda.so.1: USES =
 $(LIB)/libcudart.so.13: USES = -l:libcuda.so.1
 $(LIB)/libcublas.so.13: USES = -l:libcudart.so.13 -l:libcuda.so.1
@@ -162,20 +162,28 @@ $(IMAGES): $(BUILD)/tests/kernel.%: tests/driver_kernel.cu
 $(BUILD)/tests/driver_native: $(BUILD)/obj/tests/driver_native.o $(LIB)/libcuda.so.1
 	@mkdir -p $(@D)
 	$(CXX) $(PROGRAM) $< -o $@ -l:libcuda.so.1
-$(CUDA_TESTS:%=$(BUILD)/tests/%): $(BUILD)/tests/%: $(BUILD)/obj/tests/%.o $(LIB)/libcublas.so.13
+$(CUDA_TESTS:%=$(BUILD)/tests/%) $(BUILD)/tests/torch_abi: $(BUILD)/tests/%: $(BUILD)/obj/tests/%.o $(LIB)/libcublas.so.13
 	@mkdir -p $(@D)
 	$(CXX) $(PROGRAM) $< -o $@ $(CUDA_USES)
 BACKEND = $(PYTHON) tests/run_backend.py $(BUILD)/virtax-gpud
-test-backend: host bundle $(IMAGES) $(BUILD)/tests/driver_native $(CUDA_TESTS:%=$(BUILD)/tests/%)
+test-backend: host bundle $(IMAGES) $(BUILD)/tests/driver_native $(CUDA_TESTS:%=$(BUILD)/tests/%) $(BUILD)/tests/torch_abi
 	$(PYTHON) tests/server.py $(abspath $(BUILD)/virtax-gpud)
 	$(BACKEND) $(VGPU)/bin/virtax-gpu-test
 	$(BACKEND) $(BUILD)/tests/driver_native $(IMAGES)
 	$(BACKEND) $(BUILD)/tests/runtime --guest
 	$(BACKEND) $(BUILD)/tests/blas --guest
 	$(BACKEND) $(BUILD)/tests/blas_thrust
+	$(BACKEND) $(BUILD)/tests/torch_abi
 	LD_LIBRARY_PATH=$(NATIVE) $(VGPU)/bin/orrery $(BUILD)/native.ppm 5
 	$(BACKEND) $(VGPU)/bin/orrery $(BUILD)/forwarded.ppm 5
 	cmp $(BUILD)/native.ppm $(BUILD)/forwarded.ppm
+
+# Preload only in the guest process. The backend uses the native driver.
+.PHONY: test-torch
+TORCH_PYTHON ?= $(PYTHON)
+test-torch: host bundle
+	$(BACKEND) $(VGPU)/bin/virtax-gpu-run --torch "$(TORCH_PYTHON)" -B tests/torch_cuda.py --guest "$(abspath $(VGPU)/lib)"
+
 test-graphics: $(BUILD)/khronos
 	$(MAKE) -C graphics test
 

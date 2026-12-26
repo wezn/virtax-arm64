@@ -1,11 +1,23 @@
 #!/bin/sh
 # Run a program with the Virtax GPU libraries ahead of any others.
 set -eu
+torch=0
+if [ "${1-}" = --torch ]; then
+    torch=1
+    shift
+fi
 if [ $# = 0 ]; then
-    echo "Usage: virtax-gpu-run COMMAND [ARGUMENT ...]" >&2
+    echo "Usage: virtax-gpu-run [--torch] COMMAND [ARGUMENT ...]" >&2
     exit 2
 fi
 root=$(dirname "$(dirname "$(realpath "$0")")")
 LD_LIBRARY_PATH=$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export LD_LIBRARY_PATH
+if [ "$torch" = 1 ]; then
+    # Some wheels use DT_RPATH to load their own CUDA runtime and cuBLAS.
+    # Resolve those symbols through our guest libraries from process start.
+    LD_PRELOAD=$root/lib/libcuda.so.1:$root/lib/libcudart.so.13:$root/lib/libcublas.so.13${LD_PRELOAD:+:$LD_PRELOAD}
+    # The host cuBLAS handle manages its own workspace.
+    export LD_PRELOAD CUBLAS_WORKSPACE_CONFIG=:0:0
+fi
 exec "$@"

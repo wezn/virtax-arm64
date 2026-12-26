@@ -63,7 +63,7 @@ The staged directory and the guest directory have the same layout.
 | Path | Contents |
 | --- | --- |
 | `lib/` | `libcuda.so.1`, `libcudart.so.13`, `libcublas.so.13`, `libEGL.so.1`, `libGLESv2.so.2` and a relative `.so` symlink for each |
-| `bin/virtax-gpu-run` | Run a command with the libraries |
+| `bin/virtax-gpu-run` | Run a command with the libraries. Add `--torch` before Python for the [PyTorch test](tests/torch.md) |
 | `bin/virtax-gpu-info` | Show the GPU. `--load-only` checks the libraries without a backend |
 | `bin/virtax-gpu-test` | Run the three examples and check their results |
 | `bin/runtime`, `bin/blas`, `bin/orrery` | CUDA runtime, cuBLAS and GLES2 examples |
@@ -102,6 +102,7 @@ builds only the guest side in `.build/vgpu`. Set `CUDA_HOME`, `CUDA_ARCH` (defau
 | `test-python` | Python 3.11 | The keeper and installation tests only |
 | `test-native` | Host GPU | The examples on NVIDIA's libraries, then the guest runtime and cuBLAS on NVIDIA's driver |
 | `test-backend` | Host GPU | The backend tests, then the bundle and the driver, runtime, cuBLAS and Thrust tests through a private `virtax-gpud`. Compares the final orrery image with a native render |
+| `test-torch` | Host GPU and CUDA PyTorch wheel | Run [FP32 training](tests/torch.md) through the guest ABI. Set `TORCH_PYTHON` to the wheel’s Python interpreter |
 | `test-graphics` | Host GPU | The core targets in [graphics](graphics/README.md) |
 
 To run any program on the host through a private backend, without a VM, use the following.
