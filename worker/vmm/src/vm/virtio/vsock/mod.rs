@@ -1,4 +1,5 @@
 mod connections;
+mod gpu;
 mod packet;
 
 use std::io;
@@ -54,13 +55,22 @@ struct Worker {
 pub struct Vsock {
     shared: Arc<Shared>,
     worker: Option<Worker>,
+    gpu: Option<tokio::sync::mpsc::Sender<Stream>>,
 }
 
 impl Vsock {
     pub fn new() -> io::Result<Self> {
+        let gpu = std::env::var_os("VIRTAX_GPU_SOCKET")
+            .map(|path| gpu::bridge(path.into()))
+            .transpose()?;
+        let mut connections = Connections::default();
+        if gpu.is_some() {
+            connections.enable_gpu();
+        }
         Ok(Self {
+            gpu,
             shared: Arc::new(Shared {
-                connections: Mutex::new(Connections::default()),
+                connections: Mutex::new(connections),
                 wake: EventFd::new(EFD_NONBLOCK)?,
                 listened: std::sync::atomic::AtomicBool::new(false),
             }),
@@ -131,6 +141,7 @@ impl Backend for Vsock {
         let mut queues = activation.queues.into_iter();
         let mut take = || queues.next().flatten();
         let device = Device {
+            gpu: self.gpu.clone(),
             memory: activation.memory,
             rx: take(),
             tx: take(),
@@ -200,6 +211,7 @@ enum Announce {
 const HANDLED_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct Device {
+    gpu: Option<tokio::sync::mpsc::Sender<Stream>>,
     memory: GuestMemoryMmap,
     rx: Option<Active>,
     tx: Option<Active>,
@@ -346,6 +358,17 @@ impl Device {
             // A pass that spent its budget goes around again at once: what it
             // used is told by the first pass that does not.
             tell(memory, tx, &mut self.owed.tx, used, more);
+        }
+        if let Some(gpu) = &self.gpu {
+            // Drop the lock before constructing/dropping a Stream. Its Drop
+            // implementation takes the same mutex when a channel is full.
+            let incoming = lock(&self.shared.connections).gpu_requests();
+            for key in incoming {
+                let _ = gpu.try_send(Stream {
+                    shared: self.shared.clone(),
+                    key,
+                });
+            }
         }
         if self.announce == Announce::TransportReset
             && let Some(event) = &mut self.event
