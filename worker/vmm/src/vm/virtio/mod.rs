@@ -809,6 +809,10 @@ impl Transport {
 
     pub fn thaw(&mut self) {
         let Some(positions) = self.held.take() else {
+            if self.label.kind == saved::Kind::Gpu && !self.running() {
+                // A paused guest may not have loaded its GPU driver yet.
+                self.lost = self.backend.quiesce().is_err();
+            }
             return;
         };
         match self.start(Activated::AfterPause, &positions) {
@@ -818,8 +822,10 @@ impl Transport {
                     self.announce();
                 }
             }
-            Err(Unstarted::Queues(error)) => self.needs_reset(&error),
-            Err(Unstarted::Backend(error)) => {
+            Err(Unstarted::Queues(error)) if self.label.kind != saved::Kind::Gpu => {
+                self.needs_reset(&error)
+            }
+            Err(Unstarted::Backend(error) | Unstarted::Queues(error)) => {
                 tracing::error!(error = format!("{error:#}"), device = %self.label.name, "a device cannot go on; it is lost until it can be had back");
                 self.held = Some(positions);
                 self.lost = true;
@@ -985,6 +991,12 @@ impl Transport {
             "the state has the device {} where the machine has {name}",
             device.name
         );
+        if self.label.kind == saved::Kind::Gpu {
+            anyhow::ensure!(
+                device.config.starts_with(&self.config.bytes()[..4]),
+                "incompatible saved GPU PCI identity"
+            );
+        }
         self.stale = self.backend.adopt(&device.device_config);
         self.backend
             .restore_more(device)

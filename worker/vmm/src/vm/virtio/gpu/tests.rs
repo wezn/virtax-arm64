@@ -34,6 +34,11 @@ while True:
         time.sleep(.001)
     if Path('oversize').exists():
         sys.stdout.buffer.write(struct.pack('<II', 0, 33554433))
+    elif Path('unexpected').exists():
+        sys.stdout.buffer.write(struct.pack('<II', 0, 1) + b'x')
+    elif Path('truncated').exists():
+        sys.stdout.buffer.write(struct.pack('<I', 0))
+        break
     else:
         status = int(Path('fail').exists())
         reply = data if op == 1 else b''
@@ -112,7 +117,7 @@ fn config_and_lifetime_across_restore_pause_resume_and_reset() {
 
 #[test]
 fn restore_and_protocol_errors_are_fatal() {
-    for failure in ["oversize", "fail"] {
+    for failure in ["oversize", "fail", "unexpected", "truncated"] {
         let (mut gpu, _, dir) = device();
         let mut state = saved::Device::default();
         assert!(gpu.restore_more(&state).is_err());
@@ -335,4 +340,14 @@ fn disconnect_while_waiting_for_a_kick_ends_the_machine() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(gpu.quiesce().is_err());
+}
+
+#[test]
+fn gpu_is_absent_by_default_and_requires_both_host_settings() {
+    let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 65536)]).unwrap();
+    let configure =
+        |binary, directory| Renderer::from_paths(binary, directory, &Backing::Plain, &memory);
+    assert!(configure(None, None).unwrap().is_none());
+    assert!(configure(Some("/bin/helper".into()), None).is_err());
+    assert!(configure(None, Some("/machine".into())).is_err());
 }

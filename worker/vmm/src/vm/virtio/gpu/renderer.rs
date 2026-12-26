@@ -44,6 +44,15 @@ impl Renderer {
     pub fn configured(backing: &Backing, memory: &GuestMemoryMmap) -> anyhow::Result<Option<Self>> {
         let binary = std::env::var_os("VIRTAX_VIRGL_BIN").map(PathBuf::from);
         let directory = std::env::var_os("VIRTAX_VIRGL_DIR").map(PathBuf::from);
+        Self::from_paths(binary, directory, backing, memory)
+    }
+
+    pub(super) fn from_paths(
+        binary: Option<PathBuf>,
+        directory: Option<PathBuf>,
+        backing: &Backing,
+        memory: &GuestMemoryMmap,
+    ) -> anyhow::Result<Option<Self>> {
         match (binary, directory) {
             (None, None) => Ok(None),
             (Some(binary), Some(directory)) => {

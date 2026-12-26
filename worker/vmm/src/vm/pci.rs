@@ -494,11 +494,12 @@ impl Root {
     pub fn resume(&mut self) -> Vec<String> {
         if self.gpu().is_none() {
             self.thaw();
-        } else {
-            self.functions()
-                .filter(|f| f.label().kind != saved::Kind::Gpu)
-                .for_each(|f| f.thaw());
+            self.repair_lost();
+            return self.lost();
         }
+        self.functions()
+            .filter(|f| f.label().kind != saved::Kind::Gpu)
+            .for_each(|f| f.thaw());
         self.repair_lost();
         let blocked = self
             .functions()
