@@ -519,6 +519,7 @@ function OtherInfo({ item, data, visit }: { item: Exclude<Item, Machine>; data: 
                 : "None",
             ],
             ["vGPU compute", item.vgpu ? "Enabled" : "Off"],
+            ["CUDA limit per machine", item.vgpu_memory_mib ? memory(item.vgpu_memory_mib) : null],
             ["VirGL graphics", item.virgl ? "Enabled" : "Off"],
             ["Matrix gateway", item.gpu ? (item.info?.device ?? "Enabled") : "Off"],
             ["Matrix calls", item.gpu ? (item.info?.jobs ?? "Unavailable") : null],
@@ -542,6 +543,7 @@ function OtherInfo({ item, data, visit }: { item: Exclude<Item, Machine>; data: 
         ["/data", item.data_mib ? memory(item.data_mib) : "None"],
         ["Host space", bytes(item.allocated)],
         ["vGPU state", item.vgpu ? gpuBytes(item.gpu_bytes, " included in host space") : "None"],
+        ["CUDA limit", item.vgpu_memory_mib ? memory(item.vgpu_memory_mib) : null],
         ["VirGL state", item.virgl ? gpuBytes(item.virgl_bytes, " included in host space") : "None"],
         [
           "Network",
