@@ -65,6 +65,7 @@
 .vx-table tbody .current, .vx-table tbody .current:hover { background:var(--accent-soft); }
 .vx-table tr.current td:first-child { box-shadow: inset 3px 0 var(--accent); color:var(--accent); }
 .vx-table td button { gap:10px; }
+.vgpu-tag { font-size:11px; font-weight:500; line-height:16px; color:var(--accent); background:var(--accent-soft); border:1px solid var(--focus); padding:0 5px; border-radius:5px; }
 .phase { display:inline-flex; align-items:center; gap:6px; font-size:12px; text-transform:capitalize; font-weight:500; line-height:20px; color:var(--muted); letter-spacing:0; }
 .phase::before { content:""; background:currentColor; }
 .phase.running { color:var(--good); }
@@ -111,6 +112,10 @@
 .vx-field { display:flex; flex-direction:column; gap:5px; min-width:0; color:var(--text); font-weight:500; }
 .vx-field input, .vx-field select { width:100%; background:var(--surface); border:1px solid var(--line-strong); color:var(--text); padding:8px 10px; border-radius:6px; font-weight:400; }
 .vx-check input { accent-color:var(--accent); }
+.vx-check + .hint { margin:-9px 0 0 21px; }
+.gpu-warning { display:flex; align-items:flex-start; gap:8px; padding:10px 12px; border-radius:7px; font-size:12px; color:var(--warning); background:var(--warning-soft); }
+.gpu-warning svg { margin-top:2px; }
+.pane .gpu-warning { margin-top:14px; }
 .form-pair { display:grid; gap:14px; grid-template-columns:repeat(2, minmax(0,1fr)); }
 .hint { color:var(--muted); font-size:12px; }
 .pane .hint { margin-top:10px; max-width:75ch; }
@@ -145,7 +150,7 @@
   .vx-local nav button { gap:4px; padding:7px; font-size:12px; }
   .vx-local nav button span, .vx-local nav button svg, .vx-table :is(td,th):nth-child(3), .vx-table :is(td,th):last-child { display:none; }
   .vx-table :is(td,th) { padding-inline:8px; max-width:34vw; font-size:12px; }
-  .vx-table td button { max-width:100%; text-align:left; white-space:normal; overflow-wrap:anywhere; }
+  .vx-table td button { max-width:100%; text-align:left; white-space:normal; overflow-wrap:anywhere; flex-wrap:wrap; gap:2px 6px; }
   .vx-table td button svg { display:none; }
   .topbar { padding-inline:12px; }
   .topbar .vx-actions { flex-wrap:nowrap; gap:0; }
@@ -161,7 +166,10 @@
   .facts-grid section { padding:16px; }
   .facts-grid section + section { border:0; border-top:1px solid var(--line); }
   .facts-grid h3 { margin-bottom:10px; }
-  .facts-grid .vx-facts > div, .pane > .vx-facts > div { display:grid; grid-template-columns:90px minmax(0,1fr); }
+  .facts-grid .vx-facts > div, .pane > .vx-facts > div { display:grid; grid-template-columns:minmax(90px,34%) minmax(0,1fr); }
   .detail-footer, .vx-extra, .pane { padding:14px; }
   .shell-wrapper { padding:6px; }
+}
+@media (max-width:460px) {
+  .vx-table.networks :is(td,th):nth-child(2) { display:none; }
 }

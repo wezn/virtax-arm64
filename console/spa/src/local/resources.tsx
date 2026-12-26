@@ -36,7 +36,7 @@ import {
   type Machine,
   type Network,
 } from "./api";
-import type { Change, Edit } from "./editor";
+import { GpuWarning, type Change, type Edit } from "./editor";
 
 const Shell = lazy(() => import("./shell"));
 export const icons = { machines: Server, disks: HardDrive, networks: NetIcon, points: Camera };
@@ -49,6 +49,11 @@ function Phase({ phase }: { phase: string }) {
 function internetStatus(network: Network | undefined) {
   if (!network?.internet) return "Isolated";
   return network.info?.internet === false ? "Unavailable" : "Outbound IPv4";
+}
+
+function gpuAccess(network: Network) {
+  if (network.vgpu) return network.gpu ? "vGPU + matrix" : "vGPU";
+  return network.gpu ? "Matrix gateway" : "Off";
 }
 
 function Row({ item, data }: { item: Item; data: Inventory }) {
@@ -87,7 +92,7 @@ function Row({ item, data }: { item: Item; data: Inventory }) {
         </td>
         <td>{data.machines.filter((m) => m.network === item.name).length} / 16</td>
         <td>{internetStatus(item)}</td>
-        <td>{item.gpu ? "Enabled" : "Off"}</td>
+        <td>{gpuAccess(item)}</td>
       </>
     );
   return (
@@ -117,11 +122,11 @@ export function Table({
   const columns = {
     machines: ["State", "Image", "Resources", "Private IP"],
     disks: ["Type", "Machine", "Capacity", "Allocated"],
-    networks: ["Subnet", "Gateway", "Machines", "Internet", "CUDA"],
+    networks: ["Subnet", "Gateway", "Machines", "Internet", "GPU access"],
     points: ["Source", "Created", "RAM", "Allocated"],
   }[kind];
   return (
-    <div className="vx-table">
+    <div className={`vx-table ${kind}`}>
       <table aria-label={single[kind] + " list"}>
         <thead>
           <tr>
@@ -140,9 +145,10 @@ export function Table({
               onClick={() => visit(kind, item.name)}
             >
               <td>
-                <button type="button" aria-current={active === item.name}>
+                <button type="button" aria-label={item.name} aria-current={active === item.name}>
                   <Icon />
                   {item.name}
+                  {"vgpu" in item && item.vgpu && kind !== "networks" && <span className="vgpu-tag">vGPU</span>}
                 </button>
               </td>
               <Row item={item} data={data} />
@@ -236,7 +242,7 @@ function LogsView({ machine }: { machine: string }) {
     </div>
   );
 }
-function Gpu({ machine }: { machine: Machine }) {
+function MatrixGateway({ machine }: { machine: Machine }) {
   const [answer, write] = useState("");
   const [pending, set] = useState(false);
   async function test() {
@@ -256,14 +262,14 @@ function Gpu({ machine }: { machine: Machine }) {
   return (
     <div className="pane">
       <div className="vx-between">
-        <h3>CUDA bridge</h3>
+        <h3>CUDA matrix gateway</h3>
         <button className="vx-btn primary" disabled={pending} onClick={test}>
           {pending ? <LoaderCircle className="animate-spin" /> : <Play />}Test GPU
         </button>
       </div>
       <p className="hint">
-        This guest can ask the host GPU to multiply two matrices. The bridge uses cuBLAS and accepts up to 256 rows and
-        columns. The GPU stays attached to the host.
+        This test asks the fixed gateway to multiply two matrices using cuBLAS on the host GPU.
+        It requires /bin/sh and wget in the guest.
       </p>
       <pre className="vx-output">{gpuTest}</pre>
       {answer && (
@@ -350,7 +356,7 @@ function MachineInfo({ item: m, data, visit }: { item: Machine; data: Inventory;
                   ["Address", <CopyValue value={m.address} />],
                   ["Gateway", <code>{m.gateway}</code>],
                   ["Internet", internetStatus(network)],
-                  ["CUDA", gpu ? "Available" : "Off"],
+                  ["GPU access", network && gpuAccess(network)],
                 ]}
               />
             </section>
@@ -369,7 +375,7 @@ function MachineInfo({ item: m, data, visit }: { item: Machine; data: Inventory;
         </Suspense>
       )}
       {active === "Logs" && <LogsView machine={m.name} />}
-      {active === "GPU" && <Gpu machine={m} />}
+      {active === "GPU" && <MatrixGateway machine={m} />}
     </>
   );
 }
@@ -392,22 +398,26 @@ function OtherInfo({ item, data, visit }: { item: Exclude<Item, Machine>; data: 
   if ("cidr" in item) {
     const attached = data.machines.filter((m) => m.network === item.name);
     return (
-      <Facts
-        entries={[
-          ["Subnet", item.cidr],
-          ["Gateway", <CopyValue value={item.gateway} />],
-          ["Internet", internetStatus(item)],
-          [
-            "Machines",
-            attached.length
-              ? attached.map((m) => <Link key={m.name} kind="machines" name={m.name} visit={visit} />)
-              : "None",
-          ],
-          ["CUDA bridge", item.gpu ? (item.info?.device ?? "Enabled") : "Off"],
-          ["GPU calls", item.gpu ? (item.info?.jobs ?? 0) : null],
-          ["Created", when(item.created)],
-        ]}
-      />
+      <>
+        <Facts
+          entries={[
+            ["Subnet", item.cidr],
+            ["Gateway", <CopyValue value={item.gateway} />],
+            ["Internet", internetStatus(item)],
+            [
+              "Machines",
+              attached.length
+                ? attached.map((m) => <Link key={m.name} kind="machines" name={m.name} visit={visit} />)
+                : "None",
+            ],
+            ["vGPU compute", item.vgpu ? "Enabled" : "Off"],
+            ["Matrix gateway", item.gpu ? (item.info?.device ?? "Enabled") : "Off"],
+            ["Matrix calls", item.gpu ? (item.info?.jobs ?? "Unavailable") : null],
+            ["Created", when(item.created)],
+          ]}
+        />
+        {(item.vgpu || item.gpu) && <GpuWarning network={item} />}
+      </>
     );
   }
   const network = data.networks.find((n) => n.name === item.network && n.serial === item.network_serial);
@@ -422,6 +432,7 @@ function OtherInfo({ item, data, visit }: { item: Exclude<Item, Machine>; data: 
         ["Boot disk", memory(item.disk_mib)],
         ["/data", item.data_mib ? memory(item.data_mib) : "None"],
         ["Host space", bytes(item.allocated)],
+        ["vGPU state", item.vgpu ? `${bytes(item.gpu_bytes)} included in host space` : "None"],
         [
           "Network",
           network ? <Link kind="networks" name={network.name} visit={visit} /> : `${item.network} (removed)`,

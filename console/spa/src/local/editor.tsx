@@ -1,6 +1,6 @@
-import { LoaderCircle, X } from "lucide-react";
+import { LoaderCircle, TriangleAlert, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { alive, single, type Inventory, type Kind, type Point } from "./api";
+import { alive, single, type Inventory, type Kind, type Network, type Point } from "./api";
 
 export type Edit = {
   kind: Kind;
@@ -32,44 +32,68 @@ function Image() {
     </Field>
   );
 }
-function Network({ data, point }: { data: Inventory; point?: Point }) {
+export function GpuWarning({ network }: { network?: Network }) {
+  const access = [network?.vgpu && "vGPU", network?.gpu && "the matrix gateway"].filter(Boolean).join(" and ");
+  return (
+    <p className="gpu-warning" role="note">
+      <TriangleAlert />
+      <span>
+        <strong>Only run trusted GPU workloads.</strong>{" "}
+        {network
+          ? `Every machine on this network can use ${access}.`
+          : "These permissions apply to every machine on this network."}
+      </span>
+    </p>
+  );
+}
+
+function useNetwork(data: Inventory, point?: Point) {
+  const networks = data.networks.filter((n) => (!point?.vgpu || n.vgpu) && (!n.vgpu || data.node.vgpu));
   const [chosen, choose] = useState(() =>
-    data.networks.find((n) =>
+    networks.find((n) =>
       point
         ? n.name === point.network && n.serial === point.network_serial
-        : n.name === "lab" && !n.internet && !n.gpu,
+        : n.name === "lab" && !n.internet && !n.gpu && !n.vgpu,
     ),
   );
   // An inventory refresh can remove the selected option while this form is open.
   // Never let the browser fall back to the first network in the list.
-  const selected = data.networks.find((n) => n.name === chosen?.name && n.serial === chosen.serial);
-  return (
-    <Field label="Private network">
-      <select
-        name="network"
-        value={selected?.name ?? ""}
-        onChange={(event) => choose(data.networks.find((n) => n.name === event.target.value))}
-        required
-      >
-        <option value="" disabled>
-          {data.networks.length ? "Choose a network" : "Create a network first"}
-        </option>
-        {data.networks.map((n) => (
-          <option key={n.name} value={n.name}>
-            {n.name} · {n.cidr}
-            {n.internet ? " · Internet" : ""}
-            {n.gpu ? " · CUDA" : ""}
+  const selected = networks.find((n) => n.name === chosen?.name && n.serial === chosen.serial);
+  const field = (
+    <>
+      <Field label="Private network">
+        <select
+          name="network"
+          value={selected?.name ?? ""}
+          onChange={(event) => choose(networks.find((n) => n.name === event.target.value))}
+          required
+        >
+          <option value="" disabled>
+            {networks.length ? "Choose a network" : "No compatible networks"}
           </option>
-        ))}
-      </select>
-      <input type="hidden" name="network_serial" value={selected?.serial ?? ""} />
-      {!selected && (chosen || point) && (
-        <span className="hint">The original network is no longer available. Choose a network to continue.</span>
-      )}
-    </Field>
+          {networks.map((n) => (
+            <option key={n.name} value={n.name}>
+              {n.name} · {n.cidr}
+              {n.vgpu ? " · vGPU" : ""}
+              {n.gpu ? " · Matrix gateway" : ""}
+              {n.internet ? " · Internet" : ""}
+            </option>
+          ))}
+        </select>
+        {point?.vgpu && !data.node.vgpu ? (
+          <span className="hint">The vGPU backend is unavailable on this host.</span>
+        ) : !networks.length ? (
+          <span className="hint">{point?.vgpu ? "Create a vGPU network" : "Create a network"} to continue.</span>
+        ) : !selected && (chosen || point) ? (
+          <span className="hint">The original network is no longer available. Choose a network to continue.</span>
+        ) : null}
+      </Field>
+      {(selected?.vgpu || selected?.gpu) && <GpuWarning network={selected} />}
+    </>
   );
+  return { selected, field };
 }
-function NewMachine({ data }: { data: Inventory }) {
+function NewMachine({ data, network }: { data: Inventory; network: ReactNode }) {
   const [disk, setDisk] = useState("");
   const [mode, setMode] = useState("idle");
   const disks = data.disks.filter((d) => !d.machine);
@@ -101,7 +125,7 @@ function NewMachine({ data }: { data: Inventory }) {
           <input type="number" min={256} max={16384} required name="memory" defaultValue={512} />
         </Field>
       </div>
-      <Network data={data} />
+      {network}
       <Field label="Data disk">
         <select name="data">
           <option value="">No data disk</option>
@@ -185,24 +209,30 @@ export function Editor({
   }[action];
   const destructive = action === "delete" || action === "force-stop";
   const naming = ["create", "capture", "clone"].includes(action);
-  const point = data.points.find((p) => p.name === id);
+  const point = action === "clone" ? data.points.find((p) => p.name === id) : undefined;
+  const source = action === "capture" ? data.machines.find((m) => m.name === id) : undefined;
+  const { selected, field } = useNetwork(data, point);
+  const newMachine = action === "create" && kind === "machines";
+  const missingPoint = action === "clone" && !point;
+  const cannotCapture = action === "capture" && source?.phase !== "running" && source?.phase !== "paused";
+  const disabled = !!busy || missingPoint || cannotCapture || ((newMachine || action === "clone") && !selected);
   const max = action === "clone" && point?.data_mib ? 27 : 32;
   const defaultName =
     action === "capture"
       ? `${id?.slice(0, 20)}-${Math.floor(Date.now() / 1000)}`
       : action === "clone"
-        ? `${point?.source.slice(0, 21)}-copy`
+        ? point && `${point.source.slice(0, 21)}-copy`
         : "";
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (busy) return;
+    if (disabled) return;
     const f = new FormData(event.currentTarget);
     const value = (k: string) => String(f.get(k) ?? "").trim();
     const name = value("name");
-    const attachment = { network: value("network"), network_serial: value("network_serial") };
+    const attachment = selected && { network: selected.name, network_serial: selected.serial };
     const image = value("image") || undefined;
     const newBody = {
-      networks: { name, gpu: f.has("gpu"), internet: f.has("internet") },
+      networks: { name, gpu: f.has("gpu"), vgpu: f.has("vgpu"), internet: f.has("internet") },
       disks: { name, size_mib: +value("size"), image },
       machines: {
         name,
@@ -278,14 +308,14 @@ export function Editor({
           )}
           {action === "capture" && (
             <p>
-              Save memory, CPU state and a copy of each disk for <b>{id}</b>. A running machine pauses briefly during
-              the copy.
+              Save memory, CPU state{source?.vgpu && ", vGPU state"} and a copy of each disk for <b>{id}</b>.
+              A running machine pauses during the copy.
             </p>
           )}
           {action === "clone" && (
             <p>
               Start an independent copy of <b>{id}</b> with its own disks and IP address. Saved processes, files and
-              credentials are copied too.
+              credentials are copied too.{point?.vgpu && " Restoring the saved vGPU state requires a vGPU network."}
             </p>
           )}
           {naming && (
@@ -302,27 +332,46 @@ export function Editor({
               />
             </Field>
           )}
-          {action === "clone" && <Network data={data} point={point} />}
-          {action === "create" && kind === "machines" && <NewMachine data={data} />}
+          {missingPoint && (
+            <p role="alert" className="problem">This snapshot is no longer available.</p>
+          )}
+          {cannotCapture && (
+            <p role="alert" className="problem">Capture requires a running or paused machine.</p>
+          )}
+          {point && field}
+          {newMachine && <NewMachine data={data} network={field} />}
           {action === "create" && kind === "disks" && <NewDisk />}
           {action === "create" && kind === "networks" && (
             <>
               <label className="vx-check">
+                <input type="checkbox" name="vgpu" disabled={!data.node.vgpu} /> Enable vGPU compute
+              </label>
+              <p className="hint">
+                {data.node.vgpu
+                  ? "Guests can run CUDA kernels on the host GPU."
+                  : "The vGPU backend is unavailable on this host."}
+              </p>
+              <label className="vx-check">
                 <input type="checkbox" name="gpu" disabled={!data.node.gpu_bridge} /> Allow CUDA matrix multiplication
               </label>
+              <p className="hint">
+                {data.node.gpu_bridge
+                  ? "The fixed matrix gateway works independently of vGPU."
+                  : "The CUDA matrix gateway is unavailable on this host."}
+              </p>
+              {(data.node.vgpu || data.node.gpu_bridge) && <GpuWarning />}
               <label className="vx-check">
                 <input type="checkbox" name="internet" disabled={!data.node.egress} /> Allow outbound internet access
               </label>
               <p className="hint">
-                Machines on this network can reach each other and the gateway. These choices apply to every machine on
-                the network. Only enable them for guests you trust.
+                Machines on this network can reach each other and the gateway. Enable internet access only for guests
+                you trust.
               </p>
               {!data.node.egress && (
                 <p className="hint">
                   Run <code>worker/local/prepare-egress</code> on the host to install outbound networking.
                 </p>
               )}
-              {!data.node.gpu_bridge && <p className="hint">The CUDA library is unavailable.</p>}
             </>
           )}
           {error && (
@@ -335,7 +384,7 @@ export function Editor({
           <button type="button" className="vx-btn" disabled={!!busy} onClick={close}>
             Cancel
           </button>
-          <button type="submit" className={`vx-btn ${destructive ? "critical" : "primary"}`} disabled={!!busy}>
+          <button type="submit" className={`vx-btn ${destructive ? "critical" : "primary"}`} disabled={disabled}>
             {busy && <LoaderCircle className="animate-spin" />}
             {title}
           </button>

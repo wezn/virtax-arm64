@@ -5,6 +5,7 @@ export type Machine = Resource & {
   address: string;
   gateway: string;
   network: string;
+  vgpu: boolean;
   cpus: number;
   memory_mib: number;
   disk: string;
@@ -21,6 +22,7 @@ export type Network = Resource & {
   cidr: string;
   gateway: string;
   gpu: boolean;
+  vgpu: boolean;
   internet: boolean;
   info: null | { device: string | null; jobs: number; internet: boolean; machines: string[] };
 };
@@ -30,6 +32,8 @@ export type Point = Resource & {
   memory_mib: number;
   cpus: number;
   allocated: number;
+  vgpu: boolean;
+  gpu_bytes: number;
   disk_mib: number;
   data_mib: number | null;
   network: string;
@@ -48,6 +52,7 @@ export type Inventory = {
     total_kib: number;
     available_kib: number;
     gpu_bridge: boolean;
+    vgpu: boolean;
     egress: boolean;
   };
 };

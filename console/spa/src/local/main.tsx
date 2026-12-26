@@ -196,6 +196,8 @@ function App() {
           : "source" in item
             ? [item.source, item.image.reference]
             : [item.machine, item.image?.reference];
+    if ("vgpu" in item && item.vgpu) related.push("vGPU");
+    if ("gpu" in item && item.gpu) related.push("matrix gateway");
     return [item.name, ...related].join(" ").toLowerCase().includes(query.trim().toLowerCase());
   });
   const active = rows.find((m) => m.name === name) ?? rows[0];
@@ -276,8 +278,8 @@ function App() {
                   {
                     machines: `${running} running · ${data.machines.length - running} inactive · ARM64 KVM`,
                     disks: `${bytes(data.disks.reduce((n, d) => n + d.allocated, 0))} allocated on this host`,
-                    networks: "Private networks with optional outbound access",
-                    points: "Saved memory, processor state and independent disk copies",
+                    networks: "Private networks with optional GPU and outbound internet access",
+                    points: "Saved memory, CPU and device state, and independent disk copies",
                   }[kind]
                 }
               </p>
