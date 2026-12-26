@@ -626,6 +626,10 @@ pub struct Hearing {
     /// The storage server's volume questions not answered yet, and since
     /// when: each waits for this worker's view to catch up.
     volume_questions: Mutex<BTreeMap<u64, Instant>>,
+    /// The volumes a sweep ordered let go because no machine used them:
+    /// their storage server's answer is told the record only while no
+    /// machine has been given them since.
+    unused_drops: Mutex<BTreeSet<VolumeName>>,
     /// What the storage server told whole or kept of layers and points'
     /// states the cluster has no record of any more, for it to forget, so
     /// that it never tells them again.
@@ -676,6 +680,7 @@ impl Default for Hearing {
             unanswered: Mutex::default(),
             last_heard: Mutex::new(Instant::now()),
             volume_questions: Mutex::default(),
+            unused_drops: Mutex::default(),
             disk: Mutex::new(None),
             left: Mutex::default(),
             forgets: Mutex::default(),
@@ -1181,6 +1186,24 @@ impl Hearing {
     /// How many conversations with the storage server have begun: what a
     /// worker gave it that is not followed by an answer, such as a disk's
     /// size, is given again once this grows.
+    /// Notes that `volume` is ordered let go because no machine uses it.
+    pub fn unused_drop(&self, volume: &VolumeName) {
+        self.unused_drops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(volume.clone());
+    }
+
+    /// Whether `volume` was ordered let go as unused, forgetting it: a mark
+    /// answers its own Drop only, and goes when that Drop is answered,
+    /// fails, or another letting-go of the volume is ordered.
+    pub fn was_unused_drop(&self, volume: &VolumeName) -> bool {
+        self.unused_drops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(volume)
+    }
+
     pub fn conversations(&self) -> u64 {
         self.conversations
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1200,6 +1223,11 @@ impl Hearing {
             return;
         }
         tracing::warn!(orders = ?cut, "{STARTED_AGAIN}");
+        for order in &cut {
+            if let Order::Drop { volume, .. } = order {
+                self.was_unused_drop(volume);
+            }
+        }
         self.change(|heard| {
             for order in &cut {
                 heard.failed.push((order.clone(), STARTED_AGAIN.to_owned()));
@@ -1670,6 +1698,9 @@ async fn hear<C: Cluster>(
                         "the storage server says an order failed"
                     );
                     let answered = order.clone();
+                    if let Order::Drop { volume, .. } = &answered {
+                        heard.was_unused_drop(volume);
+                    }
                     heard.change(|heard| {
                         // A KnownStore that failed is ordered again after a
                         // pause that grows with each failure in a row: until
@@ -1789,6 +1820,7 @@ async fn hear<C: Cluster>(
                     if heard.keeps_held(&VolumeName::from(dropped.volume.clone())) =>
                 {
                     let volume = VolumeName::from(dropped.volume);
+                    heard.was_unused_drop(&volume);
                     tracing::error!(%volume, "{DROPPED_NOT_SERVED}");
                     let cut = heard.unanswered(&|order| {
                         matches!(order, Order::Drop { volume: of, .. } | Order::GiveUp(of) if *of == volume)
@@ -1840,10 +1872,36 @@ async fn hear<C: Cluster>(
                         heard.behind.remove(&volume);
                         heard.dropped.insert(volume);
                     });
-                    cluster.register(Change::Dropped {
-                        volumes: vec![dropped.volume.into()],
-                        by: cluster.node().clone(),
-                    });
+                    // A volume let go because no machine used it, and given
+                    // to one since (a plug that landed before this answer):
+                    // the record keeps it held here, where it is about to be
+                    // served, and nothing tells it let go.
+                    let volume = VolumeName::from(dropped.volume.clone());
+                    // Only a machine of this worker's is served here: one on
+                    // it, arriving or moving to it. A plug onto another
+                    // worker's machine is refused while this one holds it.
+                    let given = heard.was_unused_drop(&volume) && {
+                        let state = cluster.state();
+                        let node = Some(cluster.node().clone());
+                        state
+                            .volumes
+                            .get(&volume)
+                            .is_some_and(|found| found.open == node)
+                            || state.machines.values().any(|machine| {
+                                (machine.on == node
+                                    || machine.arriving == node
+                                    || machine.moving == node)
+                                    && machine.disks.iter().any(|disk| disk.volume == volume)
+                            })
+                    };
+                    if given {
+                        tracing::info!(%volume, "a volume let go because no machine used it was given to one meanwhile: it is not told let go");
+                    } else {
+                        cluster.register(Change::Dropped {
+                            volumes: vec![dropped.volume.into()],
+                            by: cluster.node().clone(),
+                        });
+                    }
                 }
                 T::Released(released) => {
                     tracing::info!(
