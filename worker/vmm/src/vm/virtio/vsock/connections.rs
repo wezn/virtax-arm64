@@ -163,6 +163,7 @@ fn outgoing(key: Key, op: Op, flags: u32, len: usize, buffer: u32) -> Header {
 }
 
 pub struct Connections {
+    gpu: Option<Vec<Key>>,
     driver: Driver,
     next_port: u32,
     open: HashMap<Key, Connection>,
@@ -173,6 +174,7 @@ pub struct Connections {
 impl Default for Connections {
     fn default() -> Self {
         Self {
+            gpu: None,
             driver: Driver::Absent,
             next_port: FIRST_PORT,
             open: HashMap::new(),
@@ -187,6 +189,14 @@ fn not_connected() -> io::Error {
 }
 
 impl Connections {
+    pub(super) fn enable_gpu(&mut self) {
+        self.gpu = Some(Vec::new());
+    }
+
+    pub(super) fn gpu_requests(&mut self) -> Vec<Key> {
+        self.gpu.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
     pub fn next_port(&self) -> u32 {
         self.next_port
     }
@@ -204,8 +214,7 @@ impl Connections {
 
     /// Counts the signs that something in the machine may listen now: its
     /// driver became ready, or it opened a connection to the host, as init
-    /// does once it listens. Nothing on the host listens, so such a
-    /// connection is refused all the same.
+    /// does once it listens. Only the opt-in GPU endpoint accepts requests.
     pub fn signs(&self) -> tokio::sync::watch::Receiver<u64> {
         self.signs.subscribe()
     }
@@ -218,6 +227,9 @@ impl Connections {
     pub fn reset(&mut self) {
         self.driver = Driver::Absent;
         self.due.clear();
+        for key in self.gpu_requests() {
+            self.open.remove(&key);
+        }
         self.open.retain(|_, connection| {
             connection.outgoing.clear();
             if matches!(connection.state, State::Requested | State::Established) {
@@ -263,6 +275,26 @@ impl Connections {
         let Some(connection) = self.open.get_mut(&key) else {
             if op == Op::Request {
                 self.sign();
+                if key.host == super::gpu::PORT
+                    && self.driver == Driver::Ready
+                    && header.len == 0
+                    && let Some(incoming) = &mut self.gpu
+                    && self
+                        .open
+                        .keys()
+                        .filter(|k| k.host == super::gpu::PORT)
+                        .count()
+                        < super::gpu::MAX
+                {
+                    let mut accepted = Connection::new();
+                    accepted.state = State::Established;
+                    accepted.peer_buffer = header.buf_alloc;
+                    accepted.peer_forwarded = header.fwd_cnt;
+                    self.open.insert(key, accepted);
+                    incoming.push(key);
+                    self.owe(key, Op::Response, 0);
+                    return;
+                }
             }
             if op != Op::Rst {
                 self.owe(key, Op::Rst, 0);
@@ -679,6 +711,56 @@ mod tests {
             buf_alloc: 1 << 16,
             fwd_cnt: 0,
         }
+    }
+
+    #[test]
+    fn a_gpu_is_opt_in_and_cannot_be_used_as_a_general_host_proxy() {
+        let mut c = Connections::default();
+        c.ready();
+        let key = Key {
+            host: super::super::gpu::PORT,
+            guest: 3000,
+        };
+        let request = guest(key, Op::Request, 0, 0);
+        c.receive(&request, &[]);
+        assert_eq!(sent(&mut c)[0].0, Op::Rst);
+        c.enable_gpu();
+        c.receive(
+            &Header {
+                dst_port: key.host + 1,
+                ..request
+            },
+            &[],
+        );
+        assert_eq!(sent(&mut c)[0].0, Op::Rst);
+        c.receive(&request, &[]);
+        assert_eq!(sent(&mut c)[0].0, Op::Response);
+        assert_eq!(c.gpu_requests(), vec![key]);
+        c.receive(&request, &[]);
+        assert!(c.gpu_requests().is_empty());
+    }
+
+    #[test]
+    fn guest_gpu_connections_are_bounded_and_reset_releases_pending_streams() {
+        let mut c = Connections::default();
+        c.ready();
+        c.enable_gpu();
+        for n in 0..=super::super::gpu::MAX {
+            let key = Key {
+                host: super::super::gpu::PORT,
+                guest: 5000 + n as u32,
+            };
+            c.receive(&guest(key, Op::Request, 0, 0), &[]);
+            let op = if n < super::super::gpu::MAX {
+                Op::Response
+            } else {
+                Op::Rst
+            };
+            assert_eq!(sent(&mut c)[0].0, op);
+        }
+        c.reset();
+        assert_eq!(c.count(), 0);
+        assert!(c.gpu_requests().is_empty());
     }
 
     fn context() -> Context<'static> {
