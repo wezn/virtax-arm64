@@ -192,8 +192,8 @@ pub struct Root {
     /// its eject comes late. No device goes there until it does, and that
     /// eject takes nothing away.
     owed: u32,
-    /// The block the machine boots from: with its vsock, assets, memory and
-    /// balloon, a device the machine never lets go of.
+    /// The block the machine boots from: with its vsock, assets, memory,
+    /// balloon and GPU, a device the machine never lets go of.
     boot: Option<String>,
 }
 
@@ -277,8 +277,8 @@ impl Root {
     }
 
     /// Whether the device in `slot` is one the machine never lets go of: its
-    /// boot block, vsock, assets, memory or balloon. Only its other blocks
-    /// and its nets come and go.
+    /// boot block, vsock, assets, memory, balloon or GPU. Only its other
+    /// blocks and its nets come and go.
     fn kept(&self, slot: usize) -> bool {
         let Some(Some(function)) = self.functions.get(slot) else {
             return false;
@@ -290,7 +290,8 @@ impl Root {
             saved::Kind::Vsock
             | saved::Kind::Assets
             | saved::Kind::Memory
-            | saved::Kind::Balloon => true,
+            | saved::Kind::Balloon
+            | saved::Kind::Gpu => true,
         }
     }
 
@@ -930,6 +931,23 @@ mod tests {
         assert_eq!(root.slot_of(saved::Kind::Net, "eth0"), None);
         assert_eq!(root.free(), Some(2));
         assert_eq!(root.free_but(2), Some(3));
+    }
+
+    #[test]
+    fn a_gpu_stays_in_its_slot_and_is_required_on_restore() {
+        let mut root = Root::new();
+        assert!(root.place(4, Fake::boxed(saved::Kind::Gpu, "gpu")));
+        assert!(root.ejected(4).is_none());
+        assert_eq!(root.slot_of(saved::Kind::Gpu, "gpu"), Some(4));
+        let saved = root.save().unwrap();
+        assert_eq!(saved[0].kind(), saved::Kind::Gpu);
+        assert!(Root::new().restore(&saved).is_err());
+        assert!(root.restore(&[]).is_err());
+
+        let mut fresh = Root::new();
+        assert!(fresh.place(1, Fake::boxed(saved::Kind::Gpu, "gpu")));
+        fresh.restore(&saved).unwrap();
+        assert_eq!(fresh.slot_of(saved::Kind::Gpu, "gpu"), Some(4));
     }
 
     #[test]

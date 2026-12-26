@@ -216,6 +216,7 @@ impl Label {
             saved::Kind::Assets => "assets",
             saved::Kind::Memory => "memory",
             saved::Kind::Balloon => "balloon",
+            saved::Kind::Gpu => "gpu",
         };
         if self.name == kind {
             self.name.clone()
