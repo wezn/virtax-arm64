@@ -288,7 +288,15 @@ CUcontext contexts() {
   assert(cuDevicePrimaryCtxSetFlags(0, CU_CTX_SCHED_SPIN | CU_CTX_SCHED_YIELD) ==
          CUDA_ERROR_INVALID_VALUE);
   assert(cuDevicePrimaryCtxRetain(&primary, 0) == 0 && primary);
+  unsigned long long first, second;
+  assert(cuCtxGetId(primary, &first) == 0 && first);
   assert(cuDevicePrimaryCtxRetain(&ctx, 0) == 0 && primary == ctx);
+  assert(cuCtxGetId(ctx, &second) == 0 && second == first);
+  assert(cuDevicePrimaryCtxRelease(0) == 0);
+  assert(cuDevicePrimaryCtxReset(0) == 0);
+  assert(cuCtxGetId(primary, &second) == CUDA_ERROR_CONTEXT_IS_DESTROYED);
+  assert(cuDevicePrimaryCtxRetain(&ctx, 0) == 0 && primary == ctx);
+  assert(cuCtxGetId(primary, &second) == 0 && second != first);
   assert(cuDevicePrimaryCtxRelease(0) == 0);
   assert(cuDevicePrimaryCtxGetState(0, &flags, &active) == 0 && active);
   assert(cuCtxGetCurrent(&ctx) == 0 && !ctx);

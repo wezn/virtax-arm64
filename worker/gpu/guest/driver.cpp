@@ -78,6 +78,7 @@ struct Stream {
 
 // Streams and event handles remain usable by the other guest DSOs.
 struct Context {
+  u64 generation = 0;
   unsigned flags = 0;
   std::set<CUmodule> modules;
   std::map<CUfunction, Function> functions;
@@ -122,6 +123,9 @@ struct Driver {
   std::map<CUdeviceptr, Range> memory, pinned;
   // Contexts are local opaque tokens, never guest or host addresses.
   u64 nextContext = 0x100000000ULL;
+  // A reset preserves the primary token. A new lifetime needs a new ID
+  // so runtime module caches and cuBLAS handles cannot outlive their owner.
+  u64 nextGeneration = 1;
   u64 nextBuffer = 1;
   CUcontext primary = nullptr;
   unsigned primaryRefs = 0, primaryFlags = 0;
@@ -228,8 +232,9 @@ Context &context(CUcontext ctx = nullptr) {
     ctx = current();
   require(ctx, CUDA_ERROR_INVALID_CONTEXT);
   auto it = d.contexts.find(ctx);
-  require(it != d.contexts.end(),
-          ctx == current() ? CUDA_ERROR_CONTEXT_IS_DESTROYED : CUDA_ERROR_INVALID_CONTEXT);
+  require(it != d.contexts.end(), ctx == current() || ctx == d.primary
+                                    ? CUDA_ERROR_CONTEXT_IS_DESTROYED
+                                    : CUDA_ERROR_INVALID_CONTEXT);
   return it->second;
 }
 
@@ -402,8 +407,10 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *out, CUdevice dev) {
     if (!d.primary)
       d.primary = reinterpret_cast<CUcontext>(d.nextContext++);
     auto [it, inserted] = d.contexts.try_emplace(d.primary);
-    if (inserted)
+    if (inserted) {
+      it->second.generation = d.nextGeneration++;
       it->second.flags = d.primaryFlags | CU_CTX_MAP_HOST;
+    }
     ++d.primaryRefs;
     *out = d.primary;
   });
@@ -452,7 +459,9 @@ CUresult cuCtxCreate_v4(CUcontext *out, CUctxCreateParams *params, unsigned flag
     require(d.contexts.size() < MaxObjects, CUDA_ERROR_OUT_OF_MEMORY);
     CUcontext ctx = reinterpret_cast<CUcontext>(d.nextContext++);
     stack.reserve(stack.size() + 1);
-    d.contexts[ctx].flags = flags;
+    auto &created = d.contexts[ctx];
+    created.generation = d.nextGeneration++;
+    created.flags = flags;
     stack.push_back(ctx);
     *out = ctx;
   });
@@ -535,9 +544,8 @@ CUresult cuCtxGetDevice(CUdevice *dev) { return cuCtxGetDevice_v2(dev, nullptr);
 
 CUresult cuCtxGetId(CUcontext ctx, unsigned long long *out) {
   return guarded([&] {
-    context(ctx);
     require(out);
-    *out = id(ctx ? ctx : current());
+    *out = context(ctx).generation;
   });
 }
 
