@@ -75,6 +75,7 @@ CUresult lookup(CUdevice &device, int ordinal) {
 CUresult attribute(int *out, cudaDeviceAttr attr, CUdevice dev) {
   switch (attr) {
   case cudaDevAttrManagedMemory:
+  case cudaDevAttrStreamPrioritiesSupported:
   case cudaDevAttrConcurrentManagedAccess:
   case cudaDevAttrDirectManagedMemAccessFromHost:
   case cudaDevAttrCanMapHostMemory:
@@ -475,7 +476,15 @@ cudaError_t cudaSetDeviceFlags(unsigned flags) {
 }
 
 cudaError_t cudaDeviceGetStreamPriorityRange(int *least, int *greatest) {
-  return call(cuCtxGetStreamPriorityRange, least, greatest);
+  // Protocol v1 cannot query the backend priority range. Runtime streams
+  // expose one priority and clamp all creation requests to that level.
+  if (auto status = context())
+    return finish(status);
+  if (least)
+    *least = 0;
+  if (greatest)
+    *greatest = 0;
+  return cudaSuccess;
 }
 
 cudaError_t cudaDeviceGetAttribute(int *out, cudaDeviceAttr attr, int ordinal) {
@@ -624,10 +633,10 @@ cudaError_t cudaChooseDevice(int *device, const cudaDeviceProp *properties) {
 
 #pragma GCC visibility push(default)
 extern "C" {
-cudaError_t cudaStreamCreateWithPriority(cudaStream_t *stream, unsigned flags, int priority) {
+cudaError_t cudaStreamCreateWithPriority(cudaStream_t *stream, unsigned flags, int) {
   if (!stream || (flags & ~cudaStreamNonBlocking))
     return finish(cudaErrorInvalidValue);
-  return call(cuStreamCreateWithPriority, stream, flags, priority);
+  return call(cuStreamCreateWithPriority, stream, flags, 0);
 }
 
 cudaError_t cudaStreamCreateWithFlags(cudaStream_t *stream, unsigned flags) {

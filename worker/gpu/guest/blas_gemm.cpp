@@ -142,8 +142,11 @@ cublasStatus_t gemm(cublasHandle_t h, Product p) {
 
 cublasStatus_t gemmEx(cublasHandle_t h, Product p, cudaDataType at, cudaDataType bt,
                       cudaDataType ct, cublasComputeType_t compute, cublasGemmAlgo_t algo) {
+  // The tensor-op default permits algorithm selection. Keep FP32 inputs
+  // and compute mandatory, including for this hint from PyTorch.
   if (at != CUDA_R_32F || bt != CUDA_R_32F || ct != CUDA_R_32F ||
-      compute != CUBLAS_COMPUTE_32F || algo != CUBLAS_GEMM_DEFAULT)
+      compute != CUBLAS_COMPUTE_32F ||
+      (algo != CUBLAS_GEMM_DEFAULT && algo != CUBLAS_GEMM_DEFAULT_TENSOR_OP))
     return CUBLAS_STATUS_NOT_SUPPORTED;
   return gemm(h, p);
 }
