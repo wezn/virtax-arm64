@@ -6174,6 +6174,7 @@ dependencies = [
  "kvm-ioctls",
  "libc",
  "linux-loader",
+ "nix 0.32.0",
  "opentelemetry",
  "prost",
  "protox",

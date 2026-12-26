@@ -97,6 +97,11 @@ impl Shown {
         Self(values.into_iter().collect())
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn midr(&self) -> Option<u64> {
+        self.0.get(&Register::Midr).copied()
+    }
+
     /// Each thing this shows that `host` cannot, named so that a person can
     /// look it up; empty when `host` can show all of it.
     pub fn lacks(&self, host: &Self) -> Vec<String> {

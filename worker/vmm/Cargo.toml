@@ -37,6 +37,9 @@ vm-superio.workspace = true
 vmm-sys-util.workspace = true
 zerocopy.workspace = true
 
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+nix = { workspace = true, features = ["sched"] }
+
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 acpi_tables.workspace = true
 linux-loader.workspace = true

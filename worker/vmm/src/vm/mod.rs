@@ -1,3 +1,5 @@
+#[cfg(target_arch = "aarch64")]
+mod affinity;
 pub mod arch;
 pub mod bus;
 pub mod comeback;
@@ -1052,6 +1054,11 @@ impl Built {
         );
         arch::watch(&presence, &guest, &vm);
         let buses = Arc::new(Buses {
+            #[cfg(target_arch = "aarch64")]
+            affinity: match backing {
+                Backing::File(_) => affinity::local(shown.midr())?,
+                _ => None,
+            },
             ports,
             memory: mmio,
             psci: arch::Psci::new(&vm, room.cpus, presence.clone())?,
