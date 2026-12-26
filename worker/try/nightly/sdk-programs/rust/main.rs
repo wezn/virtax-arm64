@@ -1910,6 +1910,30 @@ async fn machine(
         }
         drop(keep_in);
     }
+    // A kept command whose call broke, joined again after what its caller had: told first how much of what was typed
+    // it read, it goes on with nothing it wrote given twice.
+    let typed_in = virtax::KeptInput::new();
+    let (again_in, again_stream) = kept();
+    if let Some(first_caller) = step("MachineHandle::exec (kept, its input kept)", 60, call!(m => exec(Exec::new(["sh", "-c", "while read line; do echo kept:$line; done"]).name("nightly-again").keep(), call!(typed_in => keep(again_stream)))), |_| None).await {
+        let _ = again_in.send(Typed::Chunk(b"one\n".to_vec())).await;
+        let started = Instant::now();
+        // The first caller's answer is dropped once read: its call breaks, and the command runs on, kept.
+        let (output, errors, end) = written(first_caller, 20, |text| text.contains("kept:one")).await;
+        check("KeptInput::keep: what is typed through it reaches the command", output.contains("kept:one"), &format!("{output:?} {end:?}"), started);
+        let had = u64::try_from(output.len() + errors.len()).unwrap_or(u64::MAX);
+        let (join_in, join_stream) = kept();
+        if let Some(mut joined) = step("MachineHandle::join_again", 60, call!(m => join_again("nightly-again", had, &typed_in, join_stream)), |_| None).await {
+            let started = Instant::now();
+            let first = tokio::time::timeout(Duration::from_secs(10), joined.next()).await.ok().flatten();
+            check("MachineHandle::join_again: it is first told the command read all that was typed", matches!(first, Some(Ok(Written::Joined { read: 4 }))), &format!("{first:?}"), started);
+            let _ = join_in.send(Typed::Chunk(b"again\n".to_vec())).await;
+            let started = Instant::now();
+            let (output, _, end) = written(joined, 20, |text| text.contains("kept:again")).await;
+            check("MachineHandle::join_again: it goes on after what its caller had, nothing given twice", output.contains("kept:again") && !output.contains("kept:one"), &format!("{output:?} {end:?}"), started);
+            let _ = join_in.send(Typed::Signal(virtax::Signal::Term)).await;
+        }
+    }
+    drop(again_in);
     // The tunnel goes to what listens inside: the machine's web server, once it answers there.
     let started = Instant::now();
     let mut answered = String::new();

@@ -1,0 +1,85 @@
+#!/bin/bash
+# Tests, on this computer, what a stage's sweep makes of what an earlier stage of the run left behind, against a
+# stand-in vx under which no worker lets three disks go (the night of 26 Dec 2026). The stage that made them, sdk,
+# fails for them, notes them in left-behind.tsv beside its directory and waits out each as before. The stages after
+# it, moves and swap, try each once more, do not fail for them and say them as inherited. A thing of no earlier
+# stage that a later stage cannot remove is still its own and fails it.
+#
+#   worker/try/nightly/left-behind-test
+set -uo pipefail
+stage=$(cd "$(dirname "$0")" && pwd)
+
+python3 -I - "$stage" <<'PY'
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import nightly  # noqa: E402
+
+DISKS = ["dsk_bab4", "dsk_b393", "dsk_b07b"]
+LABEL = "virtax.test=nightly-1"
+failed = []
+
+
+def expect(what, ok, detail=""):
+    print(f"{'ok' if ok else 'FAILED'}: {what}{': ' + detail if detail and not ok else ''}")
+    if not ok:
+        failed.append(what)
+
+
+def stage_of(name, out, listed, tries):
+    stage = object.__new__(nightly.Stage)
+    stage.name, stage.out, stage.label = name, out, LABEL
+    stage.lock = threading.Lock()
+    stage.logged, stage.checks, stage.figures, stage.notes = 0, [], {}, []
+    stage.left_behind, stage.inherited, stage.made, stage.removed = [], [], [], set()
+    stage.say = lambda line: print(f"  [{name}] {line}")
+    stage.elapsed = lambda: 0.0
+    stage.write = lambda file, text: (out / file).write_text(text)
+    stage.listed = lambda kind, *filters: [{"id": ident, "name": "spare", "labels": {"virtax.test": "nightly-1"}}
+                                           for ident in listed] if kind == "disk" else []
+
+    def vx(kind, verb, ident, timeout=0, as_json=False):
+        tries[ident] = tries.get(ident, 0) + 1
+        return False, "error: a worker has not let the disk go yet", ""
+
+    stage.vx = vx
+    return stage
+
+
+# A clock that goes on 10 s a call, so that a stage that waits out its 120 s does it at once.
+clock = [time.monotonic()]
+nightly.time.monotonic = lambda: clock.__setitem__(0, clock[0] + 10) or clock[0]
+nightly.time.sleep = lambda seconds: None
+
+results = Path(tempfile.mkdtemp())
+for name, listed in (("sdk", DISKS), ("moves", DISKS), ("swap", DISKS + ["dsk_swap"])):
+    out = results / name
+    out.mkdir()
+    tries = {}
+    stage = stage_of(name, out, listed, tries)
+    stage.remove_made()
+    result = stage.finish()
+    if name == "sdk":
+        expect("the stage that left them fails", result["status"] == "fail", result["status"])
+        expect("its left_behind are its three", result["left_behind"] == sorted(DISKS), str(result["left_behind"]))
+        expect("it waits each out", all(tries[ident] > 1 for ident in DISKS), str(tries))
+    elif name == "moves":
+        expect("a later stage does not fail for them", result["status"] == "pass", result["status"])
+        expect("it says them as inherited", result["inherited"] == sorted(DISKS), str(result["inherited"]))
+        expect("it tries each once", all(tries[ident] == 1 for ident in DISKS), str(tries))
+    else:
+        expect("a thing of no earlier stage is the stage's own", result["left_behind"] == ["dsk_swap"],
+               str(result["left_behind"]))
+        expect("it fails for that", result["status"] == "fail", result["status"])
+        expect("the earlier stage's are still inherited", result["inherited"] == sorted(DISKS),
+               str(result["inherited"]))
+noted = (results / nightly.LEFT_BEHIND).read_text().splitlines()
+expect("left-behind.tsv names each once, with the stage that left it",
+       sorted(noted) == sorted([f"{ident}\tsdk" for ident in DISKS] + ["dsk_swap\tswap"]), str(noted))
+print("left-behind-test:", "FAILED: " + "; ".join(failed) if failed else "PASSED")
+sys.exit(1 if failed else 0)
+PY

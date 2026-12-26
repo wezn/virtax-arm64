@@ -252,6 +252,9 @@ def heard(command: virtax.Command, seconds: float, enough: Callable[[bytes], boo
                     output.extend(written.bytes)
                 elif isinstance(written, virtax.Errors):
                     errors.extend(written.bytes)
+                elif isinstance(written, (virtax.Joined, virtax.Missed)):
+                    # Said first to a join, before what the command writes: not how it ended.
+                    continue
                 else:
                     last.append(written)
                     return
