@@ -294,6 +294,8 @@ CUcontext contexts() {
   assert(cuCtxGetCurrent(&ctx) == 0 && !ctx);
   assert(cuCtxSetCurrent(primary) == 0);
   assert(cuCtxCreate(&other, nullptr, CU_CTX_SCHED_SPIN, 0) == 0 && other != primary);
+  assert(cuCtxEnablePeerAccess(primary, 0) == CUDA_ERROR_PEER_ACCESS_UNSUPPORTED);
+  assert(cuCtxDisablePeerAccess(primary) == CUDA_ERROR_PEER_ACCESS_NOT_ENABLED);
   assert(cuCtxGetCurrent(&ctx) == 0 && ctx == other);
   assert(cuCtxGetFlags(&flags) == 0 && flags == CU_CTX_SCHED_SPIN);
   std::thread worker([=] {
@@ -354,6 +356,21 @@ void transfers() {
   unsigned value = 0;
   assert(cuPointerGetAttribute(&value, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, ptr + 7) == 0);
   assert(value == CU_MEMORYTYPE_DEVICE);
+  u64 handles = UINT64_MAX;
+  unsigned sync = 1;
+  CUDA_POINTER_ATTRIBUTE_ACCESS_FLAGS access{};
+  CUpointer_attribute attrs[] = {CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES,
+                                 CU_POINTER_ATTRIBUTE_SYNC_MEMOPS,
+                                 CU_POINTER_ATTRIBUTE_ACCESS_FLAGS};
+  void *outputs[] = {&handles, &sync, &access};
+  assert(cuPointerGetAttributes(3, attrs, outputs, ptr) == 0);
+  assert(!handles && !sync && access == CU_POINTER_ATTRIBUTE_ACCESS_FLAG_READWRITE);
+  sync = 1;
+  assert(cuPointerSetAttribute(&sync, CU_POINTER_ATTRIBUTE_SYNC_MEMOPS, ptr + 2) == 0);
+  assert(cuPointerGetAttribute(&sync, CU_POINTER_ATTRIBUTE_SYNC_MEMOPS, ptr) == 0 && sync == 1);
+  sync = 0;
+  assert(cuPointerSetAttribute(&sync, CU_POINTER_ATTRIBUTE_SYNC_MEMOPS, ptr) == 0);
+  assert(cuPointerGetAttribute(&sync, CU_POINTER_ATTRIBUTE_SYNC_MEMOPS, ptr + 2) == 0 && !sync);
   Bytes src(count), dst(count);
   for (size_t i = 0; i < count; ++i)
     src[i] = Byte(i * 7 + i / 256);

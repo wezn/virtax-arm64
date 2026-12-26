@@ -57,6 +57,7 @@ struct Range {
   CUcontext owner;
   std::optional<unsigned> hostFlags = std::nullopt;
   bool registered = false;
+  bool syncMemops = false;
 };
 
 struct Parameter {
@@ -297,6 +298,14 @@ CUresult cuDeviceCanAccessPeer(int *out, CUdevice dev, CUdevice peer) {
     device(peer);
     require(out);
     *out = 0; // A session exposes a single device, with no peer devices.
+  });
+}
+
+CUresult cuDeviceGetP2PAttribute(int *, CUdevice_P2PAttribute, CUdevice, CUdevice) {
+  return guarded([] {
+    initialized();
+    // This API requires two distinct, valid devices.
+    throw CUDA_ERROR_INVALID_DEVICE;
   });
 }
 
@@ -568,6 +577,25 @@ CUresult cuCtxSynchronize_v2(CUcontext ctx) {
 
 CUresult cuCtxSynchronize() { return cuCtxSynchronize_v2(nullptr); }
 
+CUresult cuCtxEnablePeerAccess(CUcontext peer, unsigned flags) {
+  return guarded([&] {
+    context();
+    require(!flags);
+    require(peer, CUDA_ERROR_INVALID_CONTEXT);
+    context(peer);
+    throw CUDA_ERROR_PEER_ACCESS_UNSUPPORTED;
+  });
+}
+
+CUresult cuCtxDisablePeerAccess(CUcontext peer) {
+  return guarded([&] {
+    context();
+    require(peer, CUDA_ERROR_INVALID_CONTEXT);
+    context(peer);
+    throw CUDA_ERROR_PEER_ACCESS_NOT_ENABLED;
+  });
+}
+
 CUresult cuCtxGetStreamPriorityRange(int *, int *) {
   // StreamNew accepts a requested priority. The wire exposes neither the
   // hardware's priority range nor the priority after driver clamping.
@@ -791,7 +819,7 @@ CUresult cuEventDestroy_v2(CUevent event) {
 namespace {
 using Allocation = std::pair<const CUdeviceptr, Range>;
 
-const Allocation *findRange(const std::map<CUdeviceptr, Range> &ranges, CUdeviceptr ptr) {
+Allocation *findRange(std::map<CUdeviceptr, Range> &ranges, CUdeviceptr ptr) {
   auto it = ranges.upper_bound(ptr);
   if (it == ranges.begin())
     return nullptr;
@@ -799,11 +827,11 @@ const Allocation *findRange(const std::map<CUdeviceptr, Range> &ranges, CUdevice
   return ptr - it->first < it->second.bytes ? &*it : nullptr;
 }
 
-const Allocation *allocation(CUdeviceptr ptr) {
+Allocation *allocation(CUdeviceptr ptr) {
   return findRange(driver().memory, ptr);
 }
 
-const Allocation *pointerRange(CUdeviceptr ptr) {
+Allocation *pointerRange(CUdeviceptr ptr) {
   initialized();
   if (auto *a = allocation(ptr))
     return a;
@@ -996,23 +1024,30 @@ void pointerInfo(void *out, CUpointer_attribute attr, CUdeviceptr ptr, const All
     write(a ? unsigned(host ? CU_MEMORYTYPE_HOST : CU_MEMORYTYPE_DEVICE) : 0U);
     break;
   case CU_POINTER_ATTRIBUTE_DEVICE_POINTER:
+    write(CUdeviceptr{});
     context();
     require(!host || multiple);
-    write(a && !host ? ptr : CUdeviceptr{});
+    if (a && !host)
+      write(ptr);
     break;
   case CU_POINTER_ATTRIBUTE_HOST_POINTER:
-    require(host || multiple);
     write(host ? reinterpret_cast<void *>(ptr) : nullptr);
+    require(host || multiple);
     break;
+  case CU_POINTER_ATTRIBUTE_SYNC_MEMOPS: write(unsigned(a && a->second.syncMemops)); break;
   case CU_POINTER_ATTRIBUTE_BUFFER_ID: write(a ? a->second.bufferId : u64{}); break;
   case CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL: write(a ? 0 : -1); break;
   case CU_POINTER_ATTRIBUTE_RANGE_START_ADDR: write(a ? a->first : CUdeviceptr{}); break;
   case CU_POINTER_ATTRIBUTE_RANGE_SIZE: write(a ? a->second.bytes : size_t{}); break;
   case CU_POINTER_ATTRIBUTE_MAPPED: write(a ? 1U : 0U); break;
+  case CU_POINTER_ATTRIBUTE_ACCESS_FLAGS:
+    write(a && !host ? CU_POINTER_ATTRIBUTE_ACCESS_FLAG_READWRITE : CU_POINTER_ATTRIBUTE_ACCESS_FLAG_NONE);
+    break;
+  case CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES: write(u64{}); break;
   case CU_POINTER_ATTRIBUTE_IS_MANAGED:
   case CU_POINTER_ATTRIBUTE_IS_LEGACY_CUDA_IPC_CAPABLE:
   case CU_POINTER_ATTRIBUTE_IS_GPU_DIRECT_RDMA_CAPABLE:
-  case CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES: write(0U); break;
+  case CU_POINTER_ATTRIBUTE_IS_HW_DECOMPRESS_CAPABLE: write(0U); break;
   case CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE: write(CUmemoryPool{}); break;
   default: throw CUDA_ERROR_NOT_SUPPORTED;
   }
@@ -1087,6 +1122,20 @@ CUresult cuMemGetAddressRange_v2(CUdeviceptr *base, size_t *bytes, CUdeviceptr p
 
 CUresult cuPointerGetAttribute(void *out, CUpointer_attribute attr, CUdeviceptr ptr) {
   return guarded([&] { pointerInfo(out, attr, ptr, pointerRange(ptr), false); });
+}
+
+CUresult cuPointerSetAttribute(const void *value, CUpointer_attribute attr, CUdeviceptr ptr) {
+  return guarded([&] {
+    auto *a = pointerRange(ptr);
+    require(a && value && attr == CU_POINTER_ATTRIBUTE_SYNC_MEMOPS);
+    unsigned enable;
+    copyHost(&enable, value, sizeof enable);
+    // Finish earlier operations before enabling the guarantee. Subsequent
+    // copies and fills already complete synchronously on this transport.
+    if (enable && !a->second.syncMemops)
+      command(Op::Sync);
+    a->second.syncMemops = enable;
+  });
 }
 
 CUresult cuPointerGetAttributes(unsigned n, CUpointer_attribute *attrs, void **out,
@@ -1639,7 +1688,6 @@ UNSUPPORTED(cuFuncSetCacheConfig, CUfunction, CUfunc_cache)
 UNSUPPORTED(cuFuncSetSharedMemConfig, CUfunction, CUsharedconfig)
 UNSUPPORTED(cuModuleGetFunctionCount, unsigned *, CUmodule)
 UNSUPPORTED(cuModuleEnumerateFunctions, CUfunction *, unsigned, CUmodule)
-UNSUPPORTED(cuPointerSetAttribute, const void *, CUpointer_attribute, CUdeviceptr)
 UNSUPPORTED(cuStreamBeginCapture, CUstream)
 UNSUPPORTED(cuStreamBeginCapture_v2, CUstream, CUstreamCaptureMode)
 UNSUPPORTED(cuStreamEndCapture, CUstream, CUgraph *)
