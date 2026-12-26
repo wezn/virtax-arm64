@@ -7,7 +7,6 @@ import socket
 import struct
 
 
-
 class PagePool:
     """Only live mappings retain handles. Checkpoints never need the pool.
 
