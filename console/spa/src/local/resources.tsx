@@ -1,3 +1,4 @@
+import { Display } from "./display";
 import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import {
   ArrowUpRight,
@@ -12,6 +13,7 @@ import {
   Layers3,
   LoaderCircle,
   MemoryStick,
+  Monitor,
   Network as NetIcon,
   Pause,
   Play,
@@ -55,7 +57,7 @@ function internetStatus(network: Network | undefined) {
 
 function gpuAccess(network: Network) {
   if (network.vgpu) {
-    return ["vGPU", network.virgl && "VirGL", network.gpu && "matrix"].filter(Boolean).join(" + ");
+    return ["vGPU", network.virgl && "VirGL", network.display && "display", network.gpu && "matrix"].filter(Boolean).join(" + ");
   }
   return network.gpu ? "Matrix gateway" : "Off";
 }
@@ -379,6 +381,47 @@ function MatrixGateway({ machine, disabled }: { machine: Machine; disabled: bool
   );
 }
 
+function GraphicsStats({ machine, status }: { machine: Machine; status: InventoryStatus }) {
+  const g = machine.graphics;
+  if (status !== "ready" || !g?.ok || !["running", "paused"].includes(machine.phase)) {
+    return <p className="pane hint" role="status">VirGL statistics unavailable.</p>;
+  }
+  return (
+    <div className="facts-grid">
+      <section>
+        <h3><Monitor /> VirGL graphics</h3>
+        <Facts entries={[
+          ["Renderer", g.renderer],
+          ["Version", g.version],
+          ["Contexts", gpuCount(g.contexts)],
+          ["Resources", gpuCount(g.resources)],
+          ["Memory", gpuBytes(g.resource_bytes)],
+        ]} />
+      </section>
+      <section>
+        <h3>Rendering</h3>
+        <Facts entries={[
+          ["Commands", gpuCount(g.commands)],
+          ["Submissions", gpuCount(g.submissions)],
+          ["Fences", gpuCount(g.fences)],
+          ["Errors", gpuCount(g.errors)],
+          ["Display", g.display.enabled ? `${g.display.width} × ${g.display.height}` : "Inactive"],
+          ["Flushes", gpuCount(g.display.flushes)],
+        ]} />
+      </section>
+      <section>
+        <h3>Snapshot journal</h3>
+        <Facts entries={[
+          ["Capture", g.checkpointable ? "Ready" : "Blocked"],
+          ["Used", gpuBytes(g.journal_bytes)],
+          ["Limit", gpuBytes(g.journal_limit)],
+          ["Records", gpuCount(g.journal_records)],
+        ]} />
+      </section>
+    </div>
+  );
+}
+
 function MachineInfo({
   item: m,
   data,
@@ -397,6 +440,7 @@ function MachineInfo({
     { name: "Overview", Icon: Layers3, disabled: false },
     { name: "Shell", Icon: SquareTerminal, disabled: !running },
     { name: "Logs", Icon: FileText, disabled: !running },
+    ...(m.display ? [{ name: "Display", Icon: Monitor, disabled: !running }] : []),
     ...(m.vgpu || network?.gpu ? [{ name: "GPU", Icon: Cpu, disabled: !running && !m.vgpu }] : []),
   ];
   const active = tabs.find((t) => t.name === tab && !t.disabled)?.name ?? "Overview";
@@ -482,6 +526,8 @@ function MachineInfo({
         </Suspense>
       )}
       {active === "Logs" && <LogsView machine={m.name} />}
+      {active === "Display" && <Display key={m.name} name={m.name} offline={status === "offline"} />}
+      {active === "GPU" && m.virgl && <GraphicsStats machine={m} status={status} />}
       {active === "GPU" && m.vgpu && <DeviceStats machine={m} status={status} />}
       {active === "GPU" && network?.gpu && <MatrixGateway machine={m} disabled={!running || status === "offline"} />}
     </>
@@ -520,6 +566,7 @@ function OtherInfo({ item, data, visit }: { item: Exclude<Item, Machine>; data: 
             ],
             ["vGPU compute", item.vgpu ? "Enabled" : "Off"],
             ["CUDA limit per machine", item.vgpu_memory_mib ? memory(item.vgpu_memory_mib) : null],
+            ["Virtual display", item.display ? "Enabled" : "Off"],
             ["VirGL graphics", item.virgl ? "Enabled" : "Off"],
             ["Matrix gateway", item.gpu ? (item.info?.device ?? "Enabled") : "Off"],
             ["Matrix calls", item.gpu ? (item.info?.jobs ?? "Unavailable") : null],
@@ -544,6 +591,7 @@ function OtherInfo({ item, data, visit }: { item: Exclude<Item, Machine>; data: 
         ["Host space", bytes(item.allocated)],
         ["vGPU state", item.vgpu ? gpuBytes(item.gpu_bytes, " included in host space") : "None"],
         ["CUDA limit", item.vgpu_memory_mib ? memory(item.vgpu_memory_mib) : null],
+        ["Virtual display", item.display ? "Enabled" : "Off"],
         ["VirGL state", item.virgl ? gpuBytes(item.virgl_bytes, " included in host space") : "None"],
         [
           "Network",
@@ -636,6 +684,11 @@ export function Details({
           )}
         </div>
       </div>
+      {"phase" in item && (phase === "running" || phase === "paused") && item.graphics?.checkpointable === false && (
+        <p className="gpu-warning" role="status">
+          Snapshot will fail. {item.graphics.reason || "VirGL state cannot be saved."}
+        </p>
+      )}
       {"phase" in item ? (
         <MachineInfo item={item} data={data} visit={visit} status={status} />
       ) : (

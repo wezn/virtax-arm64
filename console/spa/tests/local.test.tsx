@@ -356,3 +356,136 @@ describe("Local vGPU device readings", () => {
     expect(field("Sessions")).toBe("Unavailable");
   });
 });
+
+describe("Virtual display", () => {
+  const node = { ...inventory.node, display: true };
+  const desktop = { ...compute, virgl: true, display: true };
+  const running = { ...machine, phase: "running", virgl: true, display: true };
+  const data = { ...inventory, node, networks: [desktop], machines: [running] };
+  const click = (name: string) => act(async () => input(name).click());
+  const tab = (name: string) => [...page.querySelectorAll<HTMLButtonElement>("button")]
+    .find((button) => button.textContent?.trim() === name)!;
+
+  test("display requires an explicit opt-in with both GPU devices", async () => {
+    await edit({ kind: "networks", action: "create" }, data);
+    input("name").value = "desktop";
+    expect(input("display").disabled).toBe(true);
+    await click("vgpu");
+    expect(input("display").disabled).toBe(true);
+    await click("virgl");
+    expect(input("display").checked).toBe(false);
+    await click("display");
+    await act(async () => submit().click());
+    expect(sent.at(-1)?.body).toMatchObject({ display: true, virgl: true, vgpu: true });
+    await click("virgl");
+    await act(async () => submit().click());
+    expect(sent.at(-1)?.body).toMatchObject({ display: false, virgl: false });
+    await edit({ kind: "networks", action: "create" });
+    expect(input("display")).toBeNull();
+  });
+
+  test("clone matches display in both directions and rechecks host support", async () => {
+    const clone = { kind: "points", action: "clone", id: point.name } as const;
+    const networks = [desktop, { ...desktop, name: "headless", display: false }];
+    for (const display of [true, undefined]) {
+      await edit(clone, { ...data, networks, points: [{ ...point, virgl: true, display }] });
+      expect([...network().options].map(o => o.value)).toEqual(["", display ? "compute" : "headless"]);
+    }
+    await edit(clone, { ...data, node: inventory.node, points: [{ ...point, virgl: true, display: true }] });
+    expect(submit().disabled).toBe(true);
+  });
+
+  test("graphics health and capture failure are visible", async () => {
+    const graphics = {
+      ok: true as const, renderer: "Mesa", version: "4.5", contexts: 1, resources: 2, resource_bytes: 1024,
+      commands: 3, submissions: 4, fences: 5, errors: 6, journal_bytes: 2048, journal_limit: 2048,
+      journal_records: 7, checkpointable: false, reason: "Journal full",
+      display: { enabled: true, width: 800, height: 600, flushes: 8 },
+    };
+    const full = { ...data, machines: [{ ...running, graphics }] };
+    await details("machines", full);
+    expect(page.textContent).toContain("Snapshot will fail. Journal full");
+    await act(async () => tab("GPU").click());
+    expect(field("Renderer")).toBe("Mesa");
+    expect(field("Display")).toBe("800 × 600");
+    expect(field("Errors")).toBe("6");
+    await edit({ kind: "machines", action: "capture", id: machine.name }, full);
+    expect(page.textContent).toContain("Journal full");
+  });
+
+  test("only a visible active view reads frames and leaving aborts the request", async () => {
+    const original = globalThis.fetch;
+    const calls: RequestInit[] = [];
+    globalThis.fetch = ((url: string, init: RequestInit) => {
+      expect(url).toBe("/api/v1/machines/work/display");
+      calls.push(init);
+      return new Promise<Response>(() => {});
+    }) as typeof fetch;
+    try {
+      sessionStorage.setItem("virtax-local-token", "test-token");
+      await details("machines", data);
+      expect(calls).toHaveLength(0);
+      await act(async () => tab("Display").click());
+      expect(calls).toHaveLength(1);
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(calls[0].signal?.aborted).toBe(true);
+      expect(calls).toHaveLength(1);
+      Reflect.deleteProperty(document, "visibilityState");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(new Headers(calls[0].headers).get("Authorization")).toBe("Bearer test-token");
+      await act(async () => tab("Pause view").click());
+      expect(calls[1].signal?.aborted).toBe(true);
+      await act(async () => tab("Resume view").click());
+      await act(async () => tab("Overview").click());
+      expect(calls[2].signal?.aborted).toBe(true);
+      await act(async () => tab("Display").click());
+      await details("machines", { ...data, machines: [{ ...running, phase: "stopped" }] });
+      expect(calls[3].signal?.aborted).toBe(true);
+      expect(tab("Display").disabled).toBe(true);
+    } finally {
+      Reflect.deleteProperty(document, "visibilityState");
+      sessionStorage.removeItem("virtax-local-token");
+      globalThis.fetch = original;
+    }
+  });
+});
+
+test("a failed read keeps the last decoded PNG available until exit", async () => {
+  const original = globalThis.fetch;
+  const bitmap = globalThis.createImageBitmap;
+  const context = HTMLCanvasElement.prototype.getContext;
+  const create = URL.createObjectURL;
+  const revoke = URL.revokeObjectURL;
+  const revoked: string[] = [];
+  let draws = 0;
+  let reads = 0;
+  const press = (label: string) => act(async () => {
+    [...page.querySelectorAll("button")].find(b => b.textContent?.trim() === label)!.click();
+  });
+  try {
+    URL.createObjectURL = () => "blob:frame";
+    URL.revokeObjectURL = url => { revoked.push(url); };
+    HTMLCanvasElement.prototype.getContext = (() => ({ drawImage() { draws++; } })) as unknown as typeof context;
+    globalThis.createImageBitmap = async () => ({ width: 800, height: 600, close() {} });
+    globalThis.fetch = (async () => ++reads === 1
+      ? new Response("png", { headers: { "Content-Type": "image/png" } })
+      : Response.json({ error: "No active display" }, { status: 409 })) as typeof fetch;
+    await details("machines", { ...inventory, machines: [{ ...machine, display: true, virgl: true, phase: "running" }] });
+    await press("Display");
+    expect(draws).toBe(1);
+    expect(page.querySelector("canvas")?.width).toBe(800);
+    await press("Pause view");
+    await press("Resume view");
+    expect(page.textContent).toContain("Last frame · No active display");
+    expect(page.querySelector("a[download]")?.getAttribute("href")).toBe("blob:frame");
+    await press("Overview");
+    expect(revoked).toEqual(["blob:frame"]);
+  } finally {
+    globalThis.fetch = original;
+    globalThis.createImageBitmap = bitmap;
+    HTMLCanvasElement.prototype.getContext = context;
+    URL.createObjectURL = create;
+    URL.revokeObjectURL = revoke;
+  }
+});
