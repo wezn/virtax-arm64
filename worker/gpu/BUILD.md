@@ -102,7 +102,8 @@ builds only the guest side in `.build/vgpu`. Set `CUDA_HOME`, `CUDA_ARCH` (defau
 | `test-python` | Python 3.11 | The keeper and installation tests only |
 | `test-native` | Host GPU | The examples on NVIDIA's libraries, then the guest runtime and cuBLAS on NVIDIA's driver |
 | `test-backend` | Host GPU | The backend tests, then the bundle and the driver, runtime, cuBLAS and Thrust tests through a private `virtax-gpud`. Compares the final orrery image with a native render |
-| `test-torch` | Host GPU and CUDA PyTorch wheel | Run [FP32 training](tests/torch.md) through the guest ABI. Set `TORCH_PYTHON` to the wheel’s Python interpreter |
+| `test-mixed` | Host GPU | Compare FP16 and BF16 products with native cuBLAS, check rejected requests and forked writes |
+| `test-torch` | Host GPU and CUDA PyTorch wheel | Run [FP32 training](tests/torch.md) and a [mixed-precision transformer](tests/mixed.md) through the guest ABI. Set `TORCH_PYTHON` to the wheel’s Python interpreter |
 | `test-graphics` | Host GPU | The core targets in [graphics](graphics/README.md) |
 
 To run any program on the host through a private backend, without a VM, use the following.
