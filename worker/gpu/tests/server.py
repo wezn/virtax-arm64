@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 MAGIC = 0x31554756
@@ -207,6 +207,26 @@ class Server(unittest.TestCase):
             self.assertEqual(stats["mapped_bytes"], 2 * MIB)
             self.call(sock, 1, 3, CLOSE)
             self.call(sock, 2, 3, NEW, words(1))
+
+    def test_concurrent_reconnects(self):
+        # All 32 sessions reconnect before the previous sockets disappear.
+        with self.running(), ExitStack() as stack:
+            peers = [stack.enter_context(self.connect()) for _ in range(64)]
+            for i, sock in enumerate(peers):
+                sock.sendall(frame(1 + i % 32, 1, OPEN))
+            for sock in peers:
+                self.reply(sock, 1)
+            self.call(peers[0], 33, 1, OPEN, expected=OOM)
+            for sock in peers:
+                sock.sendall(frame(1, 2, NEW, words(64)))
+            pointers = {self.reply(sock, 2) for sock in peers}
+            self.assertEqual(len(pointers), 1)
+            for sock in peers:
+                sock.sendall(HEADER.pack(MAGIC, UPLOAD, 1, 3, 32 * MIB, 0))
+            self.control(b"S")
+            stats = self.control()
+            self.assertEqual(stats["sessions"], 32)
+            self.assertEqual(stats["allocated_bytes"], 64)
 
     def test_slow_reader_and_restore(self):
         with self.running(), self.connect() as sock, self.connect() as slow:

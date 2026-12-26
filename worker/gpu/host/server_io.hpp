@@ -11,6 +11,8 @@
 #include <sys/un.h>
 
 namespace vx::server {
+constexpr size_t AdminSlots = 4, DataSlots = 2 * MaxSessions;
+
 struct Response {
   u32 status = 0;
   std::shared_ptr<const Packet> body;
@@ -29,7 +31,7 @@ class Listener {
 public:
   FD fd{socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)};
 
-  explicit Listener(const char *name) : path(name) {
+  Listener(const char *name, int backlog) : path(name) {
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     valid(fd.n >= 0 && strlen(path) < sizeof(addr.sun_path), "GPU socket setup failed");
@@ -45,7 +47,7 @@ public:
             "GPU socket path in use");
     }
     valid(!bind(fd.n, address, sizeof(addr)) && !lstat(path, &node), "GPU socket bind failed");
-    if (chmod(path, 0600) || listen(fd.n, MaxSessions)) {
+    if (chmod(path, 0600) || listen(fd.n, backlog)) {
       if (sameSocket())
         unlink(path);
       throw std::runtime_error("GPU listen failed");
@@ -164,8 +166,8 @@ struct Peer {
 };
 
 template <class Backend> void serve(Backend &backend, int stop) {
-  Listener admin("gpu.ctrl"), data("gpu.sock");
-  constexpr size_t AdminSlots = 4, Slots = AdminSlots + 2 * MaxSessions;
+  Listener admin("gpu.ctrl", AdminSlots), data("gpu.sock", DataSlots);
+  constexpr size_t Slots = AdminSlots + DataSlots;
   std::array<std::optional<Peer>, Slots> peers;
   std::array<pollfd, Slots + 3> events{};
   events[0] = {stop, POLLIN, 0};
