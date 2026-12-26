@@ -1,6 +1,10 @@
 // Test-only vxGpuCall transport. Decode the protocol independently and submit
 // the operations to NVIDIA's cuBLAS on the real driver context of this thread.
-// Never link this into a VM image.
+// Build this file as libtest-vx.so with -std=c++20 -fPIC -shared -ldl. In a
+// separate test directory, link the guest runtime with the native -lcuda
+// and the guest cuBLAS with -l:libcudart.so.13 -ltest-vx -lcuda. Run the
+// native NVCC binaries with LD_LIBRARY_PATH set to that directory.
+// Never link the bridge into a VM image.
 #include "../wire.hpp"
 #include <cuda.h>
 #include <cublas_v2.h>
@@ -98,7 +102,8 @@ void dispatch(Op op, Reader r, void *reply, size_t *size) {
 }
 } // namespace
 
-extern "C" int vxGpuCall(unsigned op, const void *request, size_t bytes, void *reply, size_t *size) {
+extern "C" __attribute__((visibility("default")))
+int vxGpuCall(unsigned op, const void *request, size_t bytes, void *reply, size_t *size) {
   try {
     dispatch(static_cast<vx::Op>(op), vx::Reader({static_cast<const vx::Byte *>(request), bytes}),
              reply, size);

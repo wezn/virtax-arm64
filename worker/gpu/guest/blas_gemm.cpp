@@ -39,9 +39,9 @@ void validate(const Matrix &mat, int64_t rows, int64_t cols, int64_t count) {
   require(mat.stride >= 0, CUBLAS_STATUS_NOT_SUPPORTED);
   u64 elements = (cols - 1) * mat.ld + rows;
   u64 extra, bytes;
-  require(!__builtin_mul_overflow(count - 1, mat.stride, &extra) &&
-          !__builtin_add_overflow(elements, extra, &elements) &&
-          !__builtin_mul_overflow(elements, sizeof(float), &bytes));
+  require(!__builtin_mul_overflow(count - 1, mat.stride, &extra));
+  require(!__builtin_add_overflow(elements, extra, &elements));
+  require(!__builtin_mul_overflow(elements, sizeof(float), &bytes));
   deviceRange(mat.ptr, bytes);
 }
 
