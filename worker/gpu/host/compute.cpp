@@ -480,12 +480,13 @@ struct Compute::Impl {
     return multiply(add(multiply(count - 1, std::abs(i64(inc))), 1), sizeof(float));
   }
   using i64 = int64_t;
-  static void aligned(u64 ptr) { ensure(!(ptr % sizeof(float))); }
+  static void aligned(u64 ptr, u32 width = sizeof(float)) { ensure(!(ptr % width)); }
 
-  cublasHandle_t library(CUstream queue) {
+  cublasHandle_t library(CUstream queue, u32 math = CUBLAS_DEFAULT_MATH) {
     if (!blas.value)
       check(cublasCreate(&blas.value));
     check(cublasSetStream(blas.value, reinterpret_cast<cudaStream_t>(queue)));
+    check(cublasSetMathMode(blas.value, cublasMath_t(math)));
     return blas.value;
   }
   void finish(cublasStatus_t status, CUstream queue) {
@@ -498,15 +499,35 @@ struct Compute::Impl {
     u64 ptr;
     int ld;
     i64 stride = 0;
+    u32 width = sizeof(float);
     float *data() const { return reinterpret_cast<float *>(ptr); }
     // From the first element of the first matrix to the last of the last.
     u64 bytes(int rows, int cols, int count) const {
       u64 n = add(multiply(cols - 1, ld), rows);
-      return multiply(add(n, multiply(count - 1, stride)), sizeof(float));
+      return multiply(add(n, multiply(count - 1, stride)), width);
     }
   };
 
-  void gemm(Reader &in, bool batched) {
+  // Makes writable what a product stores in c, whose whole range is valid. A
+  // gap between columns or products can span shared pages, which stay shared.
+  // Steps of at most a page (see memory.hpp) skip none, so those form one run.
+  void output(const Matrix &c, int rows, int cols, int count) {
+    u64 run = u64(rows) * c.width, column = u64(c.ld) * c.width, product = u64(c.stride) * c.width;
+    auto join = [&](int &n, u64 step) {
+      if (step <= 2 * MiB) {
+        run += (n - 1) * step;
+        n = 1;
+      }
+    };
+    join(cols, column);
+    join(count, product);
+    for (int i = 0; i < count; ++i)
+      for (int j = 0; j < cols; ++j)
+        writable(c.ptr + i * product + j * column, run);
+  }
+
+  // Mixed products have FP16 or BF16 inputs, FP32 scalars and FP32 compute.
+  void gemm(Reader &in, bool batched, bool mixed) {
     u32 ta = in.u(), tb = in.u();
     int m = size(in), n = size(in), k = size(in);
     float alpha = in.f();
@@ -522,7 +543,22 @@ struct Compute::Impl {
       }
       count = size(in);
     }
+    u32 inputs = CUDA_R_32F, outputs = CUDA_R_32F, math = CUBLAS_DEFAULT_MATH;
+    if (mixed) {
+      inputs = in.u();
+      outputs = in.u();
+      math = in.u();
+    }
     in.end();
+    if (mixed) {
+      ensure((inputs == CUDA_R_16F || inputs == CUDA_R_16BF) &&
+                 (outputs == inputs || outputs == CUDA_R_32F) &&
+                 (math == CUBLAS_DEFAULT_MATH ||
+                  math == CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION),
+             CUDA_ERROR_NOT_SUPPORTED);
+      a.width = b.width = 2;
+      c.width = outputs == CUDA_R_32F ? 4 : 2;
+    }
     ensure(ta <= CUBLAS_OP_C && tb <= CUBLAS_OP_C);
     int aRows = ta ? k : m, aCols = ta ? m : k;
     int bRows = tb ? n : k, bCols = tb ? k : n;
@@ -531,16 +567,31 @@ struct Compute::Impl {
       return;
     ensure(count == 1 || c.stride); // products cannot share one output
     for (auto &matrix : {a, b, c})
-      aligned(matrix.ptr);
+      aligned(matrix.ptr, matrix.width);
     if (k && alpha) { // otherwise A and B are not referenced
       readable(a.ptr, a.bytes(aRows, aCols, count));
       readable(b.ptr, b.bytes(bRows, bCols, count));
     }
     u64 bytes = c.bytes(m, n, count);
     readable(c.ptr, bytes);
-    auto h = library(queue);
-    writable(c.ptr, bytes);
+    auto h = library(queue, math);
     auto opA = cublasOperation_t(ta), opB = cublasOperation_t(tb);
+    if (mixed) {
+      output(c, m, n, count);
+      if (!alpha)
+        k = 0; // cuBLAS may read A and B for a zero alpha, and they were not checked
+      auto from = cudaDataType(inputs), to = cudaDataType(outputs);
+      return finish(
+          batched ? cublasGemmStridedBatchedEx(
+                        h, opA, opB, m, n, k, &alpha, a.data(), from, a.ld, a.stride, b.data(),
+                        from, b.ld, b.stride, &beta, c.data(), to, c.ld, c.stride, count,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)
+                  : cublasGemmEx(h, opA, opB, m, n, k, &alpha, a.data(), from, a.ld, b.data(),
+                                 from, b.ld, &beta, c.data(), to, c.ld, CUBLAS_COMPUTE_32F,
+                                 CUBLAS_GEMM_DEFAULT),
+          queue);
+    }
+    writable(c.ptr, bytes);
     finish(batched
                ? cublasSgemmStridedBatched(h, opA, opB, m, n, k, &alpha, a.data(), a.ld,
                                            a.stride, b.data(), b.ld, b.stride, &beta, c.data(),
@@ -804,7 +855,10 @@ void Compute::Impl::dispatch(Op op, Reader &in, Packet &out) {
     return vectors(op, in, out);
   case Op::BlasGemm:
   case Op::BlasGemmBatched:
-    return gemm(in, op == Op::BlasGemmBatched);
+    return gemm(in, op == Op::BlasGemmBatched, false);
+  case Op::BlasGemmEx:
+  case Op::BlasGemmStridedBatchedEx:
+    return gemm(in, op == Op::BlasGemmStridedBatchedEx, true);
   default:
     throw std::invalid_argument("not a compute operation");
   }
