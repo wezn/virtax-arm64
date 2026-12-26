@@ -5,6 +5,8 @@
 #include <cuda.h>
 #pragma GCC visibility pop
 #include "driver_internal.hpp"
+#include "driver_errors.hpp"
+#include "driver_images.hpp"
 #include <algorithm>
 #include <bitset>
 #include <charconv>
@@ -13,7 +15,7 @@
 #include <map>
 #include <optional>
 #include <set>
-#include "driver_images.hpp"
+#include <sys/mman.h>
 #include <unistd.h>
 
 using namespace vx;
@@ -52,6 +54,9 @@ struct Range {
   size_t bytes;
   CUmodule module; // Module globals are released by Unload, never Free.
   u64 bufferId;
+  CUcontext hostOwner = nullptr;
+  unsigned hostFlags = 0;
+  bool registered = false;
 };
 
 struct Parameter {
@@ -140,17 +145,40 @@ struct Driver {
   bool initialized = false;
   std::optional<DeviceInfo> info;
   std::map<CUcontext, Context> contexts;
+  std::map<CUdeviceptr, Range> pinned;
   // Contexts are local opaque tokens, never guest or host addresses.
   u64 nextContext = 0x100000000ULL;
   u64 nextBuffer = 1;
   CUcontext primary = nullptr;
   unsigned primaryRefs = 0, primaryFlags = 0;
+
+  void releaseHost(CUcontext owner) {
+    std::erase_if(pinned, [=](const auto &entry) {
+      auto &[ptr, r] = entry;
+      if (r.hostOwner != owner)
+        return false;
+      if (r.registered)
+        munlock(reinterpret_cast<void *>(ptr), r.bytes);
+      else
+        munmap(reinterpret_cast<void *>(ptr), r.bytes);
+      return true;
+    });
+  }
 };
 
-thread_local std::vector<CUcontext> stack;
+// Construct before dependent DSOs so their finalizers can release contexts.
+Driver state;
+thread_local bool stackRetired = false;
+struct ContextStack : std::vector<CUcontext> {
+  ~ContextStack() { stackRetired = true; }
+};
+thread_local ContextStack stack;
 
 Driver &driver() {
-  static Driver d;
+  auto &d = state;
+  // The initial thread's TLS destructors may run ahead of CUDA unregister
+  // callbacks. Leave remaining resources for session Close at that point.
+  require(!stackRetired, CUDA_ERROR_DEINITIALIZED);
   // The transport reset its descriptor in pthread_atfork. Drop inherited
   // bookkeeping outside the signal-sensitive fork handler.
   if (d.pid != getpid()) {
@@ -214,6 +242,7 @@ void checkFlags(unsigned flags) {
 void resetPrimary(Driver &d) {
   if (auto it = d.contexts.find(d.primary); it != d.contexts.end()) {
     it->second.release();
+    d.releaseHost(d.primary);
     d.contexts.erase(it);
   }
   d.primaryFlags = 0;
@@ -429,6 +458,7 @@ CUresult cuCtxDestroy_v2(CUcontext ctx) {
     auto &d = initialized();
     require(ctx && ctx != d.primary, CUDA_ERROR_INVALID_CONTEXT);
     context(ctx).release();
+    d.releaseHost(ctx);
     d.contexts.erase(ctx);
     if (ctx == current())
       stack.pop_back();
@@ -532,6 +562,12 @@ CUresult cuCtxSynchronize_v2(CUcontext ctx) {
 }
 
 CUresult cuCtxSynchronize() { return cuCtxSynchronize_v2(nullptr); }
+
+CUresult cuCtxGetStreamPriorityRange(int *, int *) {
+  // StreamNew accepts a requested priority. The wire exposes neither the
+  // hardware's priority range nor the priority after driver clamping.
+  return CUDA_ERROR_NOT_SUPPORTED;
+}
 } // extern "C"
 
 namespace {
@@ -716,12 +752,22 @@ CUresult cuEventDestroy_v2(CUevent event) {
 namespace {
 using Allocation = std::pair<const CUdeviceptr, Range>;
 
-const Allocation *allocation(const Context &ctx, CUdeviceptr ptr) {
-  auto it = ctx.memory.upper_bound(ptr);
-  if (it == ctx.memory.begin())
+const Allocation *findRange(const std::map<CUdeviceptr, Range> &ranges, CUdeviceptr ptr) {
+  auto it = ranges.upper_bound(ptr);
+  if (it == ranges.begin())
     return nullptr;
   --it;
   return ptr - it->first < it->second.bytes ? &*it : nullptr;
+}
+
+const Allocation *allocation(const Context &ctx, CUdeviceptr ptr) {
+  return findRange(ctx.memory, ptr);
+}
+
+const Allocation *pointerRange(CUdeviceptr ptr) {
+  if (auto *a = allocation(context(), ptr))
+    return a;
+  return findRange(driver().pinned, ptr);
 }
 
 size_t add(size_t a, size_t b) {
@@ -879,14 +925,22 @@ void pointerInfo(void *out, CUpointer_attribute attr, CUdeviceptr ptr, const All
                  bool multiple) {
   require(out);
   require(a || multiple);
+  bool host = a && a->second.hostOwner;
   auto write = [out](auto value) { memcpy(out, &value, sizeof value); };
   switch (attr) {
-  case CU_POINTER_ATTRIBUTE_CONTEXT: write(a ? current() : nullptr); break;
-  case CU_POINTER_ATTRIBUTE_MEMORY_TYPE: write(a ? unsigned(CU_MEMORYTYPE_DEVICE) : 0U); break;
-  case CU_POINTER_ATTRIBUTE_DEVICE_POINTER: write(a ? ptr : CUdeviceptr{}); break;
+  case CU_POINTER_ATTRIBUTE_CONTEXT:
+    write(host ? a->second.hostOwner : a ? current() : nullptr);
+    break;
+  case CU_POINTER_ATTRIBUTE_MEMORY_TYPE:
+    write(a ? unsigned(host ? CU_MEMORYTYPE_HOST : CU_MEMORYTYPE_DEVICE) : 0U);
+    break;
+  case CU_POINTER_ATTRIBUTE_DEVICE_POINTER:
+    require(!host || multiple);
+    write(a && !host ? ptr : CUdeviceptr{});
+    break;
   case CU_POINTER_ATTRIBUTE_HOST_POINTER:
-    require(multiple);
-    write(static_cast<void *>(nullptr));
+    require(host || multiple);
+    write(host ? reinterpret_cast<void *>(ptr) : nullptr);
     break;
   case CU_POINTER_ATTRIBUTE_BUFFER_ID: write(a ? a->second.bufferId : u64{}); break;
   case CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL: write(a ? 0 : -1); break;
@@ -969,14 +1023,14 @@ CUresult cuMemGetAddressRange_v2(CUdeviceptr *base, size_t *bytes, CUdeviceptr p
 }
 
 CUresult cuPointerGetAttribute(void *out, CUpointer_attribute attr, CUdeviceptr ptr) {
-  return guarded([&] { pointerInfo(out, attr, ptr, allocation(context(), ptr), false); });
+  return guarded([&] { pointerInfo(out, attr, ptr, pointerRange(ptr), false); });
 }
 
 CUresult cuPointerGetAttributes(unsigned n, CUpointer_attribute *attrs, void **out,
                                 CUdeviceptr ptr) {
   return guarded([&] {
     require(attrs && out && n);
-    auto *a = allocation(context(), ptr);
+    auto *a = pointerRange(ptr);
     for (unsigned i = 0; i < n; ++i)
       pointerInfo(out[i], attrs[i], ptr, a, true);
   });
@@ -1343,5 +1397,122 @@ CUresult cuOccupancyMaxPotentialBlockSizeWithFlags(int *minGrid, int *blockSize,
 CUresult cuOccupancyMaxPotentialBlockSize(int *minGrid, int *blockSize, CUfunction f,
                                          CUoccupancyB2DSize dynamic, size_t shared, int limit) {
   return cuOccupancyMaxPotentialBlockSizeWithFlags(minGrid, blockSize, f, dynamic, shared, limit, 0);
+}
+} // extern "C"
+
+namespace {
+// Only guest CPUs access these pages. The server sees staged copies, never
+// guest host addresses or a fictitious device mapping.
+void pin(void *ptr, size_t bytes, unsigned flags, bool registered) {
+  auto &d = driver();
+  auto start = id(ptr);
+  require(start && bytes && bytes <= UINTPTR_MAX - start);
+  size_t page = sysconf(_SC_PAGESIZE);
+  auto next = d.pinned.lower_bound(start);
+  // Linux mlock is page-granular and locks do not stack. Reject a second
+  // registration sharing a page so an unregister cannot unpin its neighbor.
+  if (next != d.pinned.end())
+    require((start + bytes - 1) / page < next->first / page,
+            CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED);
+  if (next != d.pinned.begin()) {
+    auto &[prev, range] = *std::prev(next);
+    require((prev + range.bytes - 1) / page < start / page,
+            CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED);
+  }
+  auto it = d.pinned.emplace_hint(next, start,
+      Range{bytes, nullptr, d.nextBuffer++, current(), flags, registered});
+  if (mlock(ptr, bytes)) {
+    int error = errno;
+    d.pinned.erase(it);
+    if (error == EPERM)
+      throw CUDA_ERROR_NOT_PERMITTED;
+    throw error == ENOMEM || error == EAGAIN ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_ERROR_INVALID_VALUE;
+  }
+}
+} // namespace
+
+extern "C" {
+CUresult cuMemHostAlloc(void **out, size_t bytes, unsigned flags) {
+  return guarded([&] {
+    context();
+    require(out && bytes && !(flags & ~(CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP |
+                                         CU_MEMHOSTALLOC_WRITECOMBINED)));
+    require(!(flags & ~CU_MEMHOSTALLOC_PORTABLE), CUDA_ERROR_NOT_SUPPORTED);
+    void *ptr = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(ptr != MAP_FAILED, CUDA_ERROR_OUT_OF_MEMORY);
+    try {
+      pin(ptr, bytes, flags, false);
+    } catch (...) {
+      munmap(ptr, bytes);
+      throw;
+    }
+    *out = ptr;
+  });
+}
+
+CUresult cuMemAllocHost_v2(void **out, size_t bytes) { return cuMemHostAlloc(out, bytes, 0); }
+
+CUresult cuMemHostRegister_v2(void *ptr, size_t bytes, unsigned flags) {
+  return guarded([&] {
+    context();
+    require(!(flags & ~(CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP |
+                         CU_MEMHOSTREGISTER_IOMEMORY | CU_MEMHOSTREGISTER_READ_ONLY)));
+    require(!(flags & (CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_IOMEMORY)),
+            CUDA_ERROR_NOT_SUPPORTED);
+    pin(ptr, bytes, flags, true);
+  });
+}
+
+CUresult cuMemHostUnregister(void *ptr) {
+  return guarded([&] {
+    context();
+    auto &pinned = driver().pinned;
+    auto it = pinned.find(id(ptr));
+    require(it != pinned.end() && it->second.registered, CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED);
+    require(!munlock(ptr, it->second.bytes), CUDA_ERROR_OPERATING_SYSTEM);
+    pinned.erase(it);
+  });
+}
+
+CUresult cuMemFreeHost(void *ptr) {
+  return guarded([&] {
+    context();
+    auto &pinned = driver().pinned;
+    auto it = pinned.find(id(ptr));
+    require(it != pinned.end() && !it->second.registered);
+    require(!munmap(ptr, it->second.bytes), CUDA_ERROR_OPERATING_SYSTEM);
+    pinned.erase(it);
+  });
+}
+
+CUresult cuMemHostGetFlags(unsigned *out, void *ptr) {
+  return guarded([&] {
+    context();
+    auto *range = findRange(driver().pinned, id(ptr));
+    require(out && range && !range->second.registered);
+    *out = range->second.hostFlags;
+  });
+}
+
+CUresult cuMemHostGetDevicePointer_v2(CUdeviceptr *, void *, unsigned) {
+  return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult cuMemAllocManaged(CUdeviceptr *, size_t, unsigned) { return CUDA_ERROR_NOT_SUPPORTED; }
+} // extern "C"
+
+extern "C" {
+CUresult cuGetErrorName(CUresult error, const char **out) {
+  if (!out)
+    return CUDA_ERROR_INVALID_VALUE;
+  *out = errorText(error).name;
+  return *out ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult cuGetErrorString(CUresult error, const char **out) {
+  if (!out)
+    return CUDA_ERROR_INVALID_VALUE;
+  *out = errorText(error).description;
+  return *out ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
 }
 } // extern "C"

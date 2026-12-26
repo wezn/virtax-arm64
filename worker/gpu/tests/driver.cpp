@@ -8,6 +8,7 @@
 #include <cuda.h>
 #include <cassert>
 #include <cstdlib>
+#include <sys/mman.h>
 #include <sys/un.h>
 #include <thread>
 #include <unistd.h>
@@ -244,6 +245,11 @@ struct Server {
 };
 
 void devices() {
+  const char *text = nullptr;
+  assert(cuGetErrorName(CUDA_ERROR_INVALID_CONTEXT, &text) == 0);
+  assert(!strcmp(text, "CUDA_ERROR_INVALID_CONTEXT"));
+  assert(cuGetErrorString(CUDA_ERROR_INVALID_CONTEXT, &text) == 0 && *text);
+  assert(cuGetErrorString(static_cast<CUresult>(17), &text) == CUDA_ERROR_INVALID_VALUE && !text);
   int count = 0;
   CUdevice device = -1;
   assert(cuDeviceGetCount(&count) == CUDA_ERROR_NOT_INITIALIZED);
@@ -301,6 +307,31 @@ CUcontext contexts() {
   assert(cuCtxGetCurrent(&ctx) == 0 && ctx == primary);
   assert(cuCtxDestroy(primary) == CUDA_ERROR_INVALID_CONTEXT);
   return primary;
+}
+
+void pinned() {
+  void *ptr = nullptr;
+  unsigned flags = 0;
+  size_t bytes = sysconf(_SC_PAGESIZE);
+  assert(cuMemHostAlloc(&ptr, bytes, CU_MEMHOSTALLOC_DEVICEMAP) == CUDA_ERROR_NOT_SUPPORTED);
+  auto status = cuMemHostAlloc(&ptr, bytes, CU_MEMHOSTALLOC_PORTABLE);
+  if (status == CUDA_ERROR_NOT_PERMITTED || status == CUDA_ERROR_OUT_OF_MEMORY)
+    return; // Test processes may have a zero RLIMIT_MEMLOCK.
+  assert(status == 0 && ptr);
+  assert(cuMemHostGetFlags(&flags, ptr) == 0 && flags == CU_MEMHOSTALLOC_PORTABLE);
+  CUdeviceptr p = reinterpret_cast<CUdeviceptr>(ptr);
+  CUmemorytype type;
+  assert(cuPointerGetAttribute(&type, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, p + 7) == 0);
+  assert(type == CU_MEMORYTYPE_HOST);
+  assert(cuMemHostRegister(ptr, 128, 0) == CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED);
+  assert(cuMemHostUnregister(ptr) == CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED);
+  assert(cuMemFreeHost(ptr) == 0 && cuMemFreeHost(ptr) == CUDA_ERROR_INVALID_VALUE);
+  ptr = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(ptr != MAP_FAILED);
+  assert(cuMemHostRegister(ptr, bytes, 0) == 0);
+  assert(cuMemFreeHost(ptr) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuMemHostUnregister(ptr) == 0);
+  assert(munmap(ptr, bytes) == 0);
 }
 
 void transfers() {
@@ -480,6 +511,7 @@ int main() {
   std::thread server([&] { Server{}.serve(listener); });
   devices();
   auto primary = contexts();
+  pinned();
   transfers();
   events(primary);
   assert(cuDevicePrimaryCtxRelease(0) == 0);
