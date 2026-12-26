@@ -687,20 +687,45 @@ impl Known {
         settle_rules(&mut netlink, &rules).map_err(Unset::Rules)
     }
 
-    pub fn name_servers(&self, root: &Path) -> io::Result<()> {
+    fn resolver(&self) -> io::Result<Vec<u8>> {
         let mut servers: Vec<&str> = Vec::new();
         for server in self.set.values().flat_map(|net| net.servers.iter()) {
             if !servers.contains(&server.as_str()) {
                 servers.push(server);
             }
         }
-        if servers.is_empty() {
-            return Ok(());
-        }
         let mut text = Vec::new();
         for server in servers {
             writeln!(text, "nameserver {server}")?;
         }
+        Ok(text)
+    }
+
+    /// A local clone can move to an isolated network. Clear only the
+    /// resolver we wrote on the old network, preserving any guest edits.
+    pub fn clear_name_servers(&self, root: &Path) -> io::Result<()> {
+        let old = self.resolver()?;
+        let path = root.join("etc/resolv.conf");
+        if !old.is_empty()
+            && path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == old.len() as u64)
+            && std::fs::read(&path)? == old
+        {
+            Self::write_resolver(root, &[])?;
+        }
+        Ok(())
+    }
+
+    pub fn name_servers(&self, root: &Path) -> io::Result<()> {
+        let text = self.resolver()?;
+        if text.is_empty() {
+            return Ok(());
+        }
+        Self::write_resolver(root, &text)
+    }
+
+    fn write_resolver(root: &Path, text: &[u8]) -> io::Result<()> {
         let etc = root.join("etc");
         std::fs::create_dir_all(&etc)?;
         let staged = etc.join(".resolv.conf.virtax");
@@ -924,6 +949,24 @@ mod tests {
         known.name_servers(root.path()).unwrap();
         let written = std::fs::read_to_string(root.path().join("etc/resolv.conf")).unwrap();
         assert_eq!(written, "nameserver 1.1.1.1\nnameserver 9.9.9.9\n");
+    }
+
+    #[test]
+    fn a_local_clone_losing_dns_clears_only_the_unmodified_resolver() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("etc/resolv.conf");
+        let mut previous = known();
+        previous.set.insert("a".into(), wanted("a", "10.64.0.2"));
+        previous.name_servers(root.path())?;
+        // As before, an ordinary begin with no servers leaves the file alone.
+        known().name_servers(root.path())?;
+        assert_eq!(std::fs::read_to_string(&path)?, "nameserver 1.1.1.1\n");
+        previous.clear_name_servers(root.path())?;
+        assert!(std::fs::read(&path)?.is_empty());
+        std::fs::write(&path, "nameserver 8.8.8.8\n")?;
+        previous.clear_name_servers(root.path())?;
+        assert_eq!(std::fs::read_to_string(&path)?, "nameserver 8.8.8.8\n");
+        Ok(())
     }
 
     fn settings(address: &str) -> NetSettings {
