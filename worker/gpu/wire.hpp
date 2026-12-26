@@ -70,8 +70,12 @@ enum class Op : u32 {
   Occupancy,
   EventSync,
   DriverVersion,
-  Gl
+  Gl,
+  BlasGemmEx,
+  BlasGemmStridedBatchedEx
 };
+constexpr Op LastOp = Op::BlasGemmStridedBatchedEx;
+static_assert(static_cast<u32>(LastOp) == 38);
 struct Header {
   u32 magic;
   Op op;

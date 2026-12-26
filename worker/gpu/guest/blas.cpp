@@ -255,15 +255,20 @@ cublasStatus_t cublasGetPointerMode(cublasHandle_t h, cublasPointerMode_t *mode)
 }
 
 cublasStatus_t cublasGetMathMode(cublasHandle_t h, cublasMath_t *mode) {
-  return access(h, [&](State &) {
+  return access(h, [&](State &s) {
     require(mode);
-    *mode = CUBLAS_DEFAULT_MATH;
+    *mode = s.math;
   });
 }
 
 cublasStatus_t cublasSetMathMode(cublasHandle_t h, cublasMath_t mode) {
-  return access(h, [&](State &) {
-    require(mode == CUBLAS_DEFAULT_MATH, CUBLAS_STATUS_NOT_SUPPORTED);
+  // The one flag concerns products with 16-bit outputs, which carry it to the
+  // host. It cannot affect the FP32 routines. Other modes change their results.
+  return access(h, [&](State &s) {
+    require(mode == CUBLAS_DEFAULT_MATH ||
+                mode == CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
+            CUBLAS_STATUS_NOT_SUPPORTED);
+    s.math = mode;
   });
 }
 

@@ -1,7 +1,7 @@
 #include "blas.hpp"
 
-// libtorch_cuda imports all four precisions together. Only FP32 products
-// and vector operations have a wire representation. Never pass a guest
+// libtorch_cuda imports all four precisions together. Only FP32 operations and
+// products of 16-bit floating-point matrices have a wire representation. Never pass a guest
 // handle or device address to a different implementation of these routines.
 #pragma GCC visibility push(default)
 extern "C" {
