@@ -57,3 +57,21 @@ piglit-deps: | $(BUILD)
 		for p in piglit_*.deb libwaffle-1-0_*.deb; do dpkg-deb -x "$$p" .; done
 test-piglit: harness
 	sh tests/piglit.sh $(BUILD)
+
+NATIVE_LIBS = -lEGL -l:libGLESv2.so.2
+.PHONY: demo test-demo
+demo: $(BUILD)/orrery
+$(BUILD)/orrery: examples/orrery.cpp examples/pbuffer.hpp | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@ $(NATIVE_LIBS)
+test-demo: demo harness
+	$(BUILD)/orrery - 5 > $(BUILD)/native.rgba
+	$(BUILD)/run $(BUILD) replay $(BUILD)/orrery - 5 > $(BUILD)/guest.rgba
+	cmp $(BUILD)/native.rgba $(BUILD)/guest.rgba
+	test "$$(wc -c < $(BUILD)/guest.rgba)" -eq $$((960 * 640 * 4 * 5))
+
+.PHONY: preview
+preview: demo harness
+	bash -o pipefail -c '$(BUILD)/run $(BUILD) draw $(BUILD)/orrery - 180 | \
+		ffmpeg -v error -y -f rawvideo -pix_fmt rgba -s 960x640 -r 30 -i pipe:0 \
+		-vf vflip -c:v libx264 -preset fast -threads 4 -crf 16 -pix_fmt yuv420p \
+		-movflags +faststart $(BUILD)/orrery.mp4'
