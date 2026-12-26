@@ -5,6 +5,10 @@
 #include <new>
 #include <utility>
 
+// Driver capabilities with no dedicated v1 request.
+#pragma weak cuCtxGetStreamPriorityRange
+#pragma weak cuGetErrorString
+
 namespace {
 using namespace vx::rt;
 thread_local cudaError_t lastError = cudaSuccess;
@@ -128,59 +132,148 @@ const char *cudaGetErrorName(cudaError_t error) {
     ERROR_NAME(cudaErrorMemoryAllocation);
     ERROR_NAME(cudaErrorInitializationError);
     ERROR_NAME(cudaErrorCudartUnloading);
+    ERROR_NAME(cudaErrorProfilerDisabled);
+    ERROR_NAME(cudaErrorProfilerNotInitialized);
+    ERROR_NAME(cudaErrorProfilerAlreadyStarted);
+    ERROR_NAME(cudaErrorProfilerAlreadyStopped);
     ERROR_NAME(cudaErrorInvalidConfiguration);
     ERROR_NAME(cudaErrorInvalidPitchValue);
     ERROR_NAME(cudaErrorInvalidSymbol);
     ERROR_NAME(cudaErrorInvalidHostPointer);
     ERROR_NAME(cudaErrorInvalidDevicePointer);
+    ERROR_NAME(cudaErrorInvalidTexture);
+    ERROR_NAME(cudaErrorInvalidTextureBinding);
+    ERROR_NAME(cudaErrorInvalidChannelDescriptor);
     ERROR_NAME(cudaErrorInvalidMemcpyDirection);
+    ERROR_NAME(cudaErrorAddressOfConstant);
+    ERROR_NAME(cudaErrorTextureFetchFailed);
+    ERROR_NAME(cudaErrorTextureNotBound);
+    ERROR_NAME(cudaErrorSynchronizationError);
+    ERROR_NAME(cudaErrorInvalidFilterSetting);
+    ERROR_NAME(cudaErrorInvalidNormSetting);
+    ERROR_NAME(cudaErrorMixedDeviceExecution);
+    ERROR_NAME(cudaErrorNotYetImplemented);
+    ERROR_NAME(cudaErrorMemoryValueTooLarge);
+    ERROR_NAME(cudaErrorStubLibrary);
     ERROR_NAME(cudaErrorInsufficientDriver);
+    ERROR_NAME(cudaErrorCallRequiresNewerDriver);
+    ERROR_NAME(cudaErrorInvalidSurface);
+    ERROR_NAME(cudaErrorDuplicateVariableName);
+    ERROR_NAME(cudaErrorDuplicateTextureName);
+    ERROR_NAME(cudaErrorDuplicateSurfaceName);
+    ERROR_NAME(cudaErrorDevicesUnavailable);
     ERROR_NAME(cudaErrorIncompatibleDriverContext);
     ERROR_NAME(cudaErrorMissingConfiguration);
+    ERROR_NAME(cudaErrorPriorLaunchFailure);
+    ERROR_NAME(cudaErrorLaunchMaxDepthExceeded);
+    ERROR_NAME(cudaErrorLaunchFileScopedTex);
+    ERROR_NAME(cudaErrorLaunchFileScopedSurf);
+    ERROR_NAME(cudaErrorSyncDepthExceeded);
+    ERROR_NAME(cudaErrorLaunchPendingCountExceeded);
     ERROR_NAME(cudaErrorInvalidDeviceFunction);
     ERROR_NAME(cudaErrorNoDevice);
     ERROR_NAME(cudaErrorInvalidDevice);
+    ERROR_NAME(cudaErrorDeviceNotLicensed);
+    ERROR_NAME(cudaErrorSoftwareValidityNotEstablished);
+    ERROR_NAME(cudaErrorStartupFailure);
     ERROR_NAME(cudaErrorInvalidKernelImage);
     ERROR_NAME(cudaErrorDeviceUninitialized);
+    ERROR_NAME(cudaErrorMapBufferObjectFailed);
+    ERROR_NAME(cudaErrorUnmapBufferObjectFailed);
+    ERROR_NAME(cudaErrorArrayIsMapped);
+    ERROR_NAME(cudaErrorAlreadyMapped);
     ERROR_NAME(cudaErrorNoKernelImageForDevice);
-    ERROR_NAME(cudaErrorInvalidPtx);
-    ERROR_NAME(cudaErrorUnsupportedPtxVersion);
+    ERROR_NAME(cudaErrorAlreadyAcquired);
+    ERROR_NAME(cudaErrorNotMapped);
+    ERROR_NAME(cudaErrorNotMappedAsArray);
+    ERROR_NAME(cudaErrorNotMappedAsPointer);
+    ERROR_NAME(cudaErrorECCUncorrectable);
     ERROR_NAME(cudaErrorUnsupportedLimit);
+    ERROR_NAME(cudaErrorDeviceAlreadyInUse);
+    ERROR_NAME(cudaErrorPeerAccessUnsupported);
+    ERROR_NAME(cudaErrorInvalidPtx);
+    ERROR_NAME(cudaErrorInvalidGraphicsContext);
+    ERROR_NAME(cudaErrorNvlinkUncorrectable);
+    ERROR_NAME(cudaErrorJitCompilerNotFound);
+    ERROR_NAME(cudaErrorUnsupportedPtxVersion);
+    ERROR_NAME(cudaErrorJitCompilationDisabled);
+    ERROR_NAME(cudaErrorUnsupportedExecAffinity);
+    ERROR_NAME(cudaErrorUnsupportedDevSideSync);
+    ERROR_NAME(cudaErrorContained);
+    ERROR_NAME(cudaErrorInvalidSource);
+    ERROR_NAME(cudaErrorFileNotFound);
+    ERROR_NAME(cudaErrorSharedObjectSymbolNotFound);
+    ERROR_NAME(cudaErrorSharedObjectInitFailed);
     ERROR_NAME(cudaErrorOperatingSystem);
     ERROR_NAME(cudaErrorInvalidResourceHandle);
     ERROR_NAME(cudaErrorIllegalState);
+    ERROR_NAME(cudaErrorLossyQuery);
     ERROR_NAME(cudaErrorSymbolNotFound);
     ERROR_NAME(cudaErrorNotReady);
     ERROR_NAME(cudaErrorIllegalAddress);
     ERROR_NAME(cudaErrorLaunchOutOfResources);
     ERROR_NAME(cudaErrorLaunchTimeout);
+    ERROR_NAME(cudaErrorLaunchIncompatibleTexturing);
+    ERROR_NAME(cudaErrorPeerAccessAlreadyEnabled);
+    ERROR_NAME(cudaErrorPeerAccessNotEnabled);
     ERROR_NAME(cudaErrorSetOnActiveProcess);
     ERROR_NAME(cudaErrorContextIsDestroyed);
     ERROR_NAME(cudaErrorAssert);
+    ERROR_NAME(cudaErrorTooManyPeers);
     ERROR_NAME(cudaErrorHostMemoryAlreadyRegistered);
     ERROR_NAME(cudaErrorHostMemoryNotRegistered);
-    ERROR_NAME(cudaErrorMisalignedAddress);
+    ERROR_NAME(cudaErrorHardwareStackError);
     ERROR_NAME(cudaErrorIllegalInstruction);
+    ERROR_NAME(cudaErrorMisalignedAddress);
+    ERROR_NAME(cudaErrorInvalidAddressSpace);
+    ERROR_NAME(cudaErrorInvalidPc);
     ERROR_NAME(cudaErrorLaunchFailure);
     ERROR_NAME(cudaErrorCooperativeLaunchTooLarge);
+    ERROR_NAME(cudaErrorTensorMemoryLeak);
     ERROR_NAME(cudaErrorNotPermitted);
     ERROR_NAME(cudaErrorNotSupported);
     ERROR_NAME(cudaErrorSystemNotReady);
     ERROR_NAME(cudaErrorSystemDriverMismatch);
+    ERROR_NAME(cudaErrorCompatNotSupportedOnDevice);
+    ERROR_NAME(cudaErrorMpsConnectionFailed);
+    ERROR_NAME(cudaErrorMpsRpcFailure);
+    ERROR_NAME(cudaErrorMpsServerNotReady);
+    ERROR_NAME(cudaErrorMpsMaxClientsReached);
+    ERROR_NAME(cudaErrorMpsMaxConnectionsReached);
+    ERROR_NAME(cudaErrorMpsClientTerminated);
+    ERROR_NAME(cudaErrorCdpNotSupported);
+    ERROR_NAME(cudaErrorCdpVersionMismatch);
     ERROR_NAME(cudaErrorStreamCaptureUnsupported);
+    ERROR_NAME(cudaErrorStreamCaptureInvalidated);
+    ERROR_NAME(cudaErrorStreamCaptureMerge);
+    ERROR_NAME(cudaErrorStreamCaptureUnmatched);
+    ERROR_NAME(cudaErrorStreamCaptureUnjoined);
+    ERROR_NAME(cudaErrorStreamCaptureIsolation);
+    ERROR_NAME(cudaErrorStreamCaptureImplicit);
+    ERROR_NAME(cudaErrorCapturedEvent);
+    ERROR_NAME(cudaErrorStreamCaptureWrongThread);
+    ERROR_NAME(cudaErrorTimeout);
+    ERROR_NAME(cudaErrorGraphExecUpdateFailure);
+    ERROR_NAME(cudaErrorExternalDevice);
     ERROR_NAME(cudaErrorInvalidClusterSize);
+    ERROR_NAME(cudaErrorFunctionNotLoaded);
+    ERROR_NAME(cudaErrorInvalidResourceType);
+    ERROR_NAME(cudaErrorInvalidResourceConfiguration);
     ERROR_NAME(cudaErrorUnknown);
 #undef ERROR_NAME
   default:
-    const char *name = nullptr;
-    cuGetErrorName(static_cast<CUresult>(error), &name);
-    return name ? name : "cudaErrorUnknown";
+    return "cudaErrorUnknown";
   }
 }
 
 const char *cudaGetErrorString(cudaError_t error) {
   switch (error) {
   case cudaSuccess: return "no error";
+  case cudaErrorInvalidValue: return "invalid argument";
+  case cudaErrorMemoryAllocation: return "out of memory";
+  case cudaErrorInvalidResourceHandle: return "invalid resource handle";
+  case cudaErrorNotSupported: return "operation not supported";
+  case cudaErrorStreamCaptureUnsupported: return "stream capture not supported";
   case cudaErrorInvalidConfiguration: return "invalid configuration argument";
   case cudaErrorInvalidPitchValue: return "invalid pitch argument";
   case cudaErrorInvalidSymbol: return "invalid device symbol";
@@ -191,7 +284,8 @@ const char *cudaGetErrorString(cudaError_t error) {
   case cudaErrorInvalidDeviceFunction: return "invalid device function";
   default:
     const char *message = nullptr;
-    cuGetErrorString(static_cast<CUresult>(error), &message);
+    if (cuGetErrorString)
+      cuGetErrorString(static_cast<CUresult>(error), &message);
     return message ? message : cudaGetErrorName(error);
   }
 }
@@ -272,7 +366,12 @@ cudaError_t cudaDeviceReset() {
 cudaError_t cudaDeviceSynchronize() { return call(cuCtxSynchronize); }
 
 cudaError_t cudaGetDeviceFlags(unsigned *flags) {
-  return call(cuCtxGetFlags, flags);
+  if (!flags)
+    return finish(cudaErrorInvalidValue);
+  if (auto error = call(cuCtxGetFlags, flags))
+    return error;
+  *flags &= ~cudaDeviceMapHost;
+  return cudaSuccess;
 }
 
 cudaError_t cudaSetDeviceFlags(unsigned flags) {
@@ -282,6 +381,8 @@ cudaError_t cudaSetDeviceFlags(unsigned flags) {
 }
 
 cudaError_t cudaDeviceGetStreamPriorityRange(int *least, int *greatest) {
+  if (!cuCtxGetStreamPriorityRange)
+    return finish(cudaErrorNotSupported);
   return call(cuCtxGetStreamPriorityRange, least, greatest);
 }
 

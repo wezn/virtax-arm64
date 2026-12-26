@@ -2,6 +2,14 @@
 
 #include <cstdint>
 
+// Pinned host allocations and registrations are local driver facilities.
+// Keep the runtime usable with a guest driver that only offers device memory.
+#pragma weak cuMemHostAlloc
+#pragma weak cuMemFreeHost
+#pragma weak cuMemHostRegister_v2
+#pragma weak cuMemHostUnregister
+#pragma weak cuMemHostGetFlags
+
 namespace {
 using namespace vx::rt;
 
@@ -79,37 +87,8 @@ struct Transfer {
 
 const Transfer legacy{}, threadDefault{cudaStreamPerThread, false};
 
-// Validate the entire pitched region before issuing the first row. Device
-// pointers are opaque addresses, so do the arithmetic on integers.
-struct Region {
-  CUdeviceptr base{};
-  size_t pitch{}, slice{};
-
-  cudaError_t init(cudaPitchedPtr ptr, cudaPos pos, cudaExtent extent) {
-    if (!ptr.ptr)
-      return finish(cudaErrorInvalidValue);
-    if (pos.x > ptr.pitch || extent.width > ptr.pitch - pos.x)
-      return finish(cudaErrorInvalidPitchValue);
-    if (pos.y > ptr.ysize || extent.height > ptr.ysize - pos.y)
-      return finish(cudaErrorInvalidValue);
-    pitch = ptr.pitch;
-    size_t lastZ, end;
-    if (__builtin_mul_overflow(pitch, ptr.ysize, &slice) ||
-        __builtin_add_overflow(pos.z, extent.depth - 1, &lastZ) ||
-        __builtin_mul_overflow(slice, lastZ, &end) ||
-        __builtin_add_overflow(end, (pos.y + extent.height - 1) * pitch, &end) ||
-        __builtin_add_overflow(end, pos.x + extent.width - 1, &end) ||
-        end > UINTPTR_MAX - address(ptr.ptr))
-      return finish(cudaErrorInvalidValue);
-    base = address(ptr.ptr) + pos.z * slice + pos.y * pitch + pos.x;
-    return cudaSuccess;
-  }
-
-  void *row(size_t z, size_t y) const {
-    return reinterpret_cast<void *>(base + z * slice + y * pitch);
-  }
-};
-
+// Submit the full footprint to the driver so it can reject an out-of-bounds
+// last row before mutating any of the earlier rows.
 cudaError_t copy3D(Transfer transfer, const cudaMemcpy3DParms *p) {
   if (!p)
     return finish(cudaErrorInvalidValue);
@@ -118,17 +97,46 @@ cudaError_t copy3D(Transfer transfer, const cudaMemcpy3DParms *p) {
   const auto [width, height, depth] = p->extent;
   if (!width || !height || !depth)
     return cudaSuccess;
-  Region dst, src;
-  if (auto error = dst.init(p->dstPtr, p->dstPos, p->extent))
-    return error;
-  if (auto error = src.init(p->srcPtr, p->srcPos, p->extent))
-    return error;
-  const size_t rows = width == src.pitch && width == dst.pitch ? height : 1;
-  for (size_t z = 0; z < depth; ++z)
-    for (size_t y = 0; y < height; y += rows)
-      if (auto error = transfer.copy(dst.row(z, y), src.row(z, y), width * rows, p->kind))
-        return error;
-  return cudaSuccess;
+  if (p->srcPos.x > p->srcPtr.pitch || width > p->srcPtr.pitch - p->srcPos.x ||
+      p->dstPos.x > p->dstPtr.pitch || width > p->dstPtr.pitch - p->dstPos.x)
+    return finish(cudaErrorInvalidPitchValue);
+  if (!p->srcPtr.ptr || !p->dstPtr.ptr)
+    return finish(cudaErrorInvalidValue);
+  if (p->kind < cudaMemcpyHostToHost || p->kind > cudaMemcpyDefault)
+    return finish(cudaErrorInvalidMemcpyDirection);
+  if (auto status = context())
+    return finish(status);
+  CUDA_MEMCPY3D args{};
+  args.srcXInBytes = p->srcPos.x;
+  args.srcY = p->srcPos.y;
+  args.srcZ = p->srcPos.z;
+  args.srcPitch = p->srcPtr.pitch;
+  args.srcHeight = p->srcPtr.ysize;
+  args.srcMemoryType = p->kind == cudaMemcpyDefault ? CU_MEMORYTYPE_UNIFIED :
+                       p->kind == cudaMemcpyDeviceToHost || p->kind == cudaMemcpyDeviceToDevice
+                           ? CU_MEMORYTYPE_DEVICE : CU_MEMORYTYPE_HOST;
+  if (args.srcMemoryType == CU_MEMORYTYPE_HOST)
+    args.srcHost = p->srcPtr.ptr;
+  else
+    args.srcDevice = address(p->srcPtr.ptr);
+  args.dstXInBytes = p->dstPos.x;
+  args.dstY = p->dstPos.y;
+  args.dstZ = p->dstPos.z;
+  args.dstPitch = p->dstPtr.pitch;
+  args.dstHeight = p->dstPtr.ysize;
+  args.dstMemoryType = p->kind == cudaMemcpyDefault ? CU_MEMORYTYPE_UNIFIED :
+                       p->kind == cudaMemcpyHostToDevice || p->kind == cudaMemcpyDeviceToDevice
+                           ? CU_MEMORYTYPE_DEVICE : CU_MEMORYTYPE_HOST;
+  if (args.dstMemoryType == CU_MEMORYTYPE_HOST)
+    args.dstHost = p->dstPtr.ptr;
+  else
+    args.dstDevice = address(p->dstPtr.ptr);
+  args.WidthInBytes = width;
+  args.Height = height;
+  args.Depth = depth;
+  return transfer.complete(transfer.async || transfer.stream
+                               ? cuMemcpy3DAsync(&args, transfer.stream)
+                               : cuMemcpy3D(&args));
 }
 
 cudaError_t copy2D(Transfer transfer, void *dst, size_t dpitch, const void *src, size_t spitch,
@@ -145,14 +153,35 @@ cudaError_t fill3D(Transfer transfer, cudaPitchedPtr ptr, int value, cudaExtent 
   const auto [width, height, depth] = extent;
   if (!width || !height || !depth)
     return cudaSuccess;
-  Region dst;
-  if (auto error = dst.init(ptr, {}, extent))
-    return error;
-  const size_t rows = width == dst.pitch ? height : 1;
-  for (size_t z = 0; z < depth; ++z)
-    for (size_t y = 0; y < height; y += rows)
-      if (auto error = transfer.fill(dst.row(z, y), value, width * rows))
-        return error;
+  if (!ptr.ptr || height > ptr.ysize)
+    return finish(cudaErrorInvalidValue);
+  if (width > ptr.pitch)
+    return finish(cudaErrorInvalidPitchValue);
+  if (auto status = context())
+    return finish(status);
+  size_t slice;
+  if (__builtin_mul_overflow(ptr.pitch, ptr.ysize, &slice))
+    return finish(cudaErrorInvalidValue);
+  const auto base = address(ptr.ptr);
+  if (depth > 1) {
+    size_t offset, span, bytes;
+    CUdeviceptr start;
+    if (__builtin_mul_overflow(slice, depth - 1, &offset) ||
+        __builtin_add_overflow(offset, (height - 1) * ptr.pitch + width, &span))
+      return finish(cudaErrorInvalidValue);
+    if (auto status = cuMemGetAddressRange(&start, &bytes, base))
+      return finish(status);
+    if (base < start || span > bytes || base - start > bytes - span)
+      return finish(cudaErrorInvalidValue);
+  }
+  for (size_t z = 0; z < depth; ++z) {
+    const auto dst = base + z * slice;
+    auto status = transfer.async || transfer.stream
+                      ? cuMemsetD2D8Async(dst, ptr.pitch, value, width, height, transfer.stream)
+                      : cuMemsetD2D8(dst, ptr.pitch, value, width, height);
+    if (auto error = transfer.complete(status))
+      return error;
+  }
   return cudaSuccess;
 }
 } // namespace
@@ -210,16 +239,25 @@ cudaError_t cudaMallocManaged(void **, size_t, unsigned) {
   return finish(cudaErrorNotSupported);
 }
 
-cudaError_t cudaMallocAsync(void **, size_t, cudaStream_t) {
-  return finish(cudaErrorNotSupported);
+cudaError_t cudaMallocAsync(void **out, size_t size, cudaStream_t stream) {
+  if (!out)
+    return finish(cudaErrorInvalidValue);
+  *out = nullptr;
+  if (!size)
+    return cudaSuccess;
+  CUdeviceptr ptr;
+  if (auto error = call(cuMemAllocAsync, &ptr, size, stream))
+    return error;
+  *out = reinterpret_cast<void *>(ptr);
+  return cudaSuccess;
 }
 
 cudaError_t cudaMallocAsync_ptsz(void **out, size_t size, cudaStream_t stream) {
   return cudaMallocAsync(out, size, perThread(stream));
 }
 
-cudaError_t cudaFreeAsync(void *, cudaStream_t) {
-  return finish(cudaErrorNotSupported);
+cudaError_t cudaFreeAsync(void *ptr, cudaStream_t stream) {
+  return call(cuMemFreeAsync, address(ptr), stream);
 }
 
 cudaError_t cudaFreeAsync_ptsz(void *ptr, cudaStream_t stream) {
@@ -231,6 +269,8 @@ cudaError_t cudaHostAlloc(void **out, size_t bytes, unsigned flags) {
     return finish(cudaErrorInvalidValue);
   if (flags & cudaHostAllocMapped)
     return finish(cudaErrorNotSupported);
+  if (!cuMemHostAlloc)
+    return finish(cudaErrorNotSupported);
   return call(cuMemHostAlloc, out, bytes, flags);
 }
 
@@ -239,7 +279,11 @@ cudaError_t cudaMallocHost(void **out, size_t bytes) {
 }
 
 cudaError_t cudaFreeHost(void *ptr) {
-  return ptr ? call(cuMemFreeHost, ptr) : cudaSuccess;
+  if (!ptr)
+    return cudaSuccess;
+  if (!cuMemFreeHost)
+    return finish(cudaErrorNotSupported);
+  return call(cuMemFreeHost, ptr);
 }
 
 cudaError_t cudaHostRegister(void *ptr, size_t bytes, unsigned flags) {
@@ -248,10 +292,14 @@ cudaError_t cudaHostRegister(void *ptr, size_t bytes, unsigned flags) {
     return finish(cudaErrorInvalidValue);
   if (flags & (cudaHostRegisterMapped | cudaHostRegisterIoMemory))
     return finish(cudaErrorNotSupported);
+  if (!cuMemHostRegister)
+    return finish(cudaErrorNotSupported);
   return call(cuMemHostRegister, ptr, bytes, flags);
 }
 
 cudaError_t cudaHostUnregister(void *ptr) {
+  if (!cuMemHostUnregister)
+    return finish(cudaErrorNotSupported);
   return call(cuMemHostUnregister, ptr);
 }
 
@@ -260,6 +308,8 @@ cudaError_t cudaHostGetDevicePointer(void **, void *, unsigned) {
 }
 
 cudaError_t cudaHostGetFlags(unsigned *flags, void *ptr) {
+  if (!cuMemHostGetFlags)
+    return finish(cudaErrorNotSupported);
   return call(cuMemHostGetFlags, flags, ptr);
 }
 
