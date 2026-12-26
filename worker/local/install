@@ -105,7 +105,10 @@ else
     mv "$stage/kernel" "$stage/guest/Image"
 fi
 [[ $(dd if="$stage/guest/Image" bs=1 skip=56 count=4 status=none) == ARMd ]] || fail "Expected a gzip or uncompressed ARM64 Linux Image."
-"$here/prepare-guest" "$out" "$stage/guest/initramfs.cpio" ${virgl:+"$virgl"}
+options=()
+if [[ $profile == virtax-gpu ]]; then options+=(--gpu); fi
+if [[ -n $virgl ]]; then options+=(--virgl); fi
+"$here/prepare-guest" "$out" "$stage/guest/initramfs.cpio" "${options[@]}"
 # The worker offers VirGL only with a guest image which has the driver.
 if [[ -n $virgl ]]; then uname -r > "$stage/guest/virgl"; fi
 uname -r > "$stage/guest/version"

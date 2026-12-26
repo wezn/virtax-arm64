@@ -27,14 +27,12 @@ compute, the reduced-precision FP32 modes (TF32 and similar), different types
 for A and B, integers, FP8, and 16-bit vector operations such as
 `cublasDotEx`. Negative strides and dimensions beyond 32 bits are refused too.
 
-cuBLASLt is not part of the bundle. PyTorch 2.15 calls it for `nn.Linear` with
-a bias and for `addmm` with a vector bias in FP32, FP16 and BF16. It also does
-for FP16 or BF16 `addmm` with a full matrix. It passes the guest's opaque cuBLAS handle to NVIDIA's
-cuBLASLt, which **crashes the process** with a segmentation fault. Write
-`x @ weight.T + bias` instead, as [mixed_torch.py](mixed_torch.py) does.
-Matrix products, `bmm`, `baddbmm`, layers without a bias and
-`scaled_dot_product_attention` do not use cuBLASLt. Convolutions need cuDNN,
-which does not initialize in a guest.
+The guest cuBLASLt library handles the column-major layouts that PyTorch
+uses for biased and unbiased `nn.Linear` and `torch.addmm`, with FP32,
+FP16 or BF16 tensors. It supports the default and bias epilogues. Other
+epilogues, arbitrary algorithm configuration, fused activations and cuDNN
+are outside this test. Use the installed `virtax-gpu-run --torch` wrapper
+to keep a wheel's own cuBLASLt from receiving guest handles.
 
 ## Test
 
@@ -58,15 +56,14 @@ inexact products in both math modes. Those from NVIDIA's library and from the
 guest must be identical. `mixed_wire.py` checks malformed requests, unused
 inputs, replay, and that a branch copies only the shared pages that C occupies.
 
-For PyTorch, set `lib`, `python` and `preload` as in [torch.md](torch.md).
-Drop everything before `"$python"` and the `--guest` option for a native run.
+For PyTorch, use the same Python interpreter as in [torch.md](torch.md).
 
-```bash
-python3 tests/run_backend.py .build/virtax-gpud env \
-    LD_PRELOAD="$preload" CUBLAS_WORKSPACE_CONFIG=:0:0 \
-    "$python" -B tests/mixed_torch.py --guest "$lib"
+```sh
+make test-mixed
+make test-lt test-torch TORCH_PYTHON=/path/to/venv/bin/python
 ```
 
-It runs a two-layer transformer in FP16 and BF16, then trains it for one step
+`test-lt` covers biased linear layers, scaled addition, descriptor lifetime,
+bounds, replay and write isolation. `test-torch` runs a two-layer transformer in FP16 and BF16, then trains it for one step
 under autocast, and compares the output, loss and every gradient with FP64 on
 the CPU.

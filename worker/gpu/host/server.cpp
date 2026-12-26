@@ -347,6 +347,13 @@ struct Backend {
 
   Response request(const Header &h, View input) {
     const Response invalid{CUDA_ERROR_INVALID_VALUE, {}};
+    if (h.session && h.op == Op::Close && !h.sequence && input.empty()) {
+      // Owner death can race any outstanding sequence, including a lost Close.
+      const auto slot = find(h.session);
+      if (slot != MaxSessions)
+        gpu.run([&] { sessions[slot].reset(); });
+      return {};
+    }
     if (!h.session || !h.sequence)
       return invalid;
     u32 slot = find(h.session);

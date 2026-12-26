@@ -11,11 +11,6 @@ def build(torch):
     from torch import nn
     from torch.nn import functional as F
 
-    class Linear(nn.Linear):
-        # nn.Linear with a bias uses cuBLASLt, which guests do not support.
-        def forward(self, x):
-            return x @ self.weight.T + self.bias
-
     class Block(nn.Module):
         def __init__(self, width, heads):
             super().__init__()
@@ -23,7 +18,7 @@ def build(torch):
             self.norms = nn.ModuleList(nn.LayerNorm(width) for _ in range(2))
             self.qkv = nn.Linear(width, 3 * width, bias=False)
             self.out = nn.Linear(width, width, bias=False)
-            self.up, self.down = Linear(width, 4 * width), Linear(4 * width, width)
+            self.up, self.down = nn.Linear(width, 4 * width), nn.Linear(4 * width, width)
 
         def attention(self, x):
             q, k, v = self.qkv(x).unflatten(-1, (3, self.heads, -1)).permute(2, 0, 3, 1, 4)
@@ -35,7 +30,7 @@ def build(torch):
             return x + self.down(F.gelu(self.up(self.norms[1](x))))
 
     torch.manual_seed(5)
-    return nn.Sequential(Block(256, 4), Block(256, 4), nn.LayerNorm(256), Linear(256, 32))
+    return nn.Sequential(Block(256, 4), Block(256, 4), nn.LayerNorm(256), nn.Linear(256, 32))
 
 
 def run():

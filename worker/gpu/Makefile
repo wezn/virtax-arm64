@@ -12,7 +12,7 @@ KHRONOS = graphics/.build/deps/usr/include
 # host/ may gain sources. The first three and the renderer are always needed.
 HOST_SOURCES ?= $(sort host/server.cpp host/compute.cpp host/memory.cpp $(wildcard host/*.cpp)) \
 	graphics/host.cpp
-LIBRARIES = libcuda.so.1 libcudart.so.13 libcublas.so.13 libGLESv2.so.2 libEGL.so.1
+LIBRARIES = libcuda.so.1 libcudart.so.13 libcublas.so.13 libcublasLt.so.13 libGLESv2.so.2 libEGL.so.1
 PROGRAMS = virtax-gpu-info runtime blas orrery
 SCRIPTS = virtax-gpu-run virtax-gpu-test
 
@@ -59,12 +59,13 @@ $(BUILD)/khronos:
 # NVIDIA's cuBLAS by itself.
 $(BUILD)/virtax-gpud: $(HOST_SOURCES:%.cpp=$(BUILD)/obj/%.o)
 	$(CXX) -pthread $^ -o $@ -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(CUDA_HOME)/lib64 \
-		-lcrypto -lzstd -lnvptxcompiler_static -lcuda -lcublas -l:libEGL.so.1 -l:libGLESv2.so.2 -ldl
+		-lcrypto -lzstd -lnvptxcompiler_static -lcuda -lcublas -lcublasLt -l:libEGL.so.1 -l:libGLESv2.so.2 -ldl
 
 # NVIDIA versions the runtime and cuBLAS symbols with their SONAMEs.
 $(BUILD)/libcuda.so.1.map: EXPORTS = { global: cu*; vxGpuCall; local: *; };
 $(BUILD)/libcudart.so.13.map: EXPORTS = libcudart.so.13 { global: cuda*; __cuda*; local: *; };
 $(BUILD)/libcublas.so.13.map: EXPORTS = libcublas.so.13 { global: cublas*; local: *; };
+$(BUILD)/libcublasLt.so.13.map: EXPORTS = libcublasLt.so.13 { global: cublasLt*; local: *; };
 $(BUILD)/%.map: Makefile
 	@mkdir -p $(@D)
 	echo '$(EXPORTS)' > $@
@@ -72,11 +73,13 @@ $(BUILD)/%.map: Makefile
 objects = $(patsubst %,$(BUILD)/obj/guest/%.o,$(1))
 $(LIB)/libcuda.so.1: $(call objects,client driver)
 $(LIB)/libcudart.so.13: $(call objects,runtime runtime_kernels runtime_memory runtime_optional) $(LIB)/libcuda.so.1
-$(LIB)/libcublas.so.13: $(call objects,blas blas_vector blas_gemm blas_optional) $(LIB)/libcudart.so.13
+$(LIB)/libcublas.so.13: $(call objects,blas blas_vector blas_gemm blas_optional blas_lt_bridge) $(LIB)/libcudart.so.13
+$(LIB)/libcublasLt.so.13: $(call objects,blas_lt) $(LIB)/libcublas.so.13
+$(LIB)/libcublasLt.so.13: USES = -l:libcublas.so.13
 $(LIB)/libcuda.so.1: USES =
 $(LIB)/libcudart.so.13: USES = -l:libcuda.so.1
 $(LIB)/libcublas.so.13: USES = -l:libcudart.so.13 -l:libcuda.so.1
-$(LIB)/libcuda.so.1 $(LIB)/libcudart.so.13 $(LIB)/libcublas.so.13: $(LIB)/%: $(BUILD)/%.map
+$(LIB)/libcuda.so.1 $(LIB)/libcudart.so.13 $(LIB)/libcublas.so.13 $(LIB)/libcublasLt.so.13: $(LIB)/%: $(BUILD)/%.map
 	@mkdir -p $(@D)
 	$(CXX) $(SHARED) -Wl,--version-script=$< $(filter %.o,$^) -o $@ -L$(LIB) $(USES) -ldl
 $(LIB)/libGLESv2.so.2: $(BUILD)/obj/graphics/guest.o graphics/gles.map $(LIB)/libcuda.so.1
@@ -194,7 +197,16 @@ test-torch: host bundle
 	$(BACKEND) $(VGPU)/bin/virtax-gpu-run --torch "$(TORCH_PYTHON)" -B tests/torch_cuda.py --guest "$(abspath $(VGPU)/lib)"
 	$(BACKEND) $(VGPU)/bin/virtax-gpu-run --torch "$(TORCH_PYTHON)" -B tests/mixed_torch.py --guest "$(abspath $(VGPU)/lib)"
 
+.PHONY: test-lt
+test-lt: host bundle
+	$(PYTHON) tests/lt_wire.py $(abspath $(BUILD)/virtax-gpud)
+	$(BACKEND) $(VGPU)/bin/virtax-gpu-run --torch "$(TORCH_PYTHON)" -B tests/lt_torch.py
+
 test-graphics: $(BUILD)/khronos
 	$(MAKE) -C graphics test
 
 -include $(shell find $(BUILD)/obj -name '*.d' 2>/dev/null)
+
+# Static initramfs helper, staged only by the local GPU profile.
+$(BUILD)/virtax-gpu-owner: $(BUILD)/obj/guest/owner.o
+	$(CXX) -static -pthread -s $< -o $@
