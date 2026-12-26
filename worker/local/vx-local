@@ -67,15 +67,17 @@ def main(args):
   exec MACHINE -- COMMAND ...     Run a guest command
   gpu MACHINE                     Verify the optional fixed matrix bridge
   device MACHINE                  Show the VM's GPU and memory use
+  display MACHINE --output FILE   Save the current monitor as PNG, or use - for stdout
   guest install MACHINE [--test]  Copy the GPU libraries into a trusted --vgpu machine
   clone SNAPSHOT NAME [--network NETWORK]
   point export SNAPSHOT --output FILE
   point import SNAPSHOT --input FILE --network NETWORK
                                   Use - for a pipe. Trusted snapshots only.
   network create --name NAME [--internet] [--gpu]
-                 [--vgpu [--virgl] [--vgpu-memory-mib MIB]]
+                 [--vgpu [--virgl [--display]] [--vgpu-memory-mib MIB]]
                                   --vgpu runs host CUDA kernels. Trusted code only.
                                   --virgl adds a PCI graphics device for Mesa.
+                                  --display connects a virtual monitor to VirGL.
                                   --vgpu-memory-mib bounds each machine's mapped
                                   CUDA allocations, 8192 by default. It does not
                                   bound VirGL or other GPU memory.
@@ -135,7 +137,7 @@ Use systemctl --user start virtax-local to start the local worker.""")
         and rest[:1] == ["create"]
         and any(
             arg.split("=")[0]
-            in ("--internet", "--gpu", "--vgpu", "--virgl", "--vgpu-memory-mib", "--help", "-h")
+            in ("--internet", "--gpu", "--vgpu", "--virgl", "--display", "--vgpu-memory-mib", "--help", "-h")
             for arg in rest
         )
     ):
@@ -153,6 +155,7 @@ Use systemctl --user start virtax-local to start the local worker.""")
             action="store_true",
             help="add a virtio-gpu device rendering on the host GPU, requires --vgpu",
         )
+        parser.add_argument("--display", action="store_true", help="connect a virtual monitor, requires --virgl")
         parser.add_argument(
             "--vgpu-memory-mib",
             type=int,
@@ -161,6 +164,8 @@ Use systemctl --user start virtax-local to start the local worker.""")
             "(default 8192), requires --vgpu. VirGL and other GPU memory are not included",
         )
         options = parser.parse_args(rest[1:])
+        if options.display and not options.virgl:
+            parser.error("--display requires --virgl")
         if options.virgl and not options.vgpu:
             parser.error("--virgl requires --vgpu")
         mib = options.vgpu_memory_mib
@@ -171,6 +176,34 @@ Use systemctl --user start virtax-local to start the local worker.""")
                 parser.error("--vgpu-memory-mib must be 2 to 8192 in steps of 2")
         body = {key: value for key, value in vars(options).items() if value is not None}
         print(api("networks", body)["name"])
+    elif command == "display":
+        import http.client
+        import point_transfer
+
+        parser = argparse.ArgumentParser(prog="vx-local display")
+        parser.add_argument("machine", type=point_transfer.name)
+        parser.add_argument("--output", required=True, help="new PNG path or - for stdout")
+        options = parser.parse_args(rest)
+        url = (HOME / "url").read_text().strip()
+        token = (HOME / "token").read_text().strip()
+        req = urllib.request.Request(
+            f"{url}/api/v1/machines/{options.machine}/display",
+            headers={"Authorization": "Bearer " + token},
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=10) as answer:
+                if answer.getheader("Content-Type") != "image/png":
+                    raise SystemExit("The worker did not return a PNG frame")
+                point_transfer.download(answer, options.output)
+        except urllib.error.HTTPError as e:
+            try:
+                detail = json.load(e)["error"]
+            except (ValueError, KeyError, TypeError):
+                detail = f"Worker returned HTTP {e.code}"
+            raise SystemExit(detail) from None
+        except http.client.HTTPException as e:
+            raise SystemExit(f"Display transfer failed ({e})") from None
     elif command == "device":
         parser = argparse.ArgumentParser(prog="vx-local device")
         parser.add_argument("machine")
@@ -180,7 +213,10 @@ Use systemctl --user start virtax-local to start the local worker.""")
             raise SystemExit("Select a machine on a --vgpu network")
         if not machine.get("device"):
             raise SystemExit("The GPU backend is not running or is busy")
-        print(json.dumps(machine["device"], indent=2))
+        details = machine["device"]
+        if machine.get("virgl"):
+            details = {**details, "graphics": machine.get("graphics")}
+        print(json.dumps(details, indent=2))
     elif command == "guest":
         # Only the GPU profile installs this helper and its bundle.
         if not (HOME / "bin/guest_install.py").is_file():

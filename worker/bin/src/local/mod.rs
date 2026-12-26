@@ -3,6 +3,7 @@
 mod api;
 mod archive;
 mod catalog;
+mod display;
 mod gpu;
 mod grpc;
 mod network;
@@ -190,6 +191,7 @@ struct Service {
     token: String,
     mutation: tokio::sync::Mutex<()>,
     transfers: Arc<tokio::sync::Semaphore>,
+    viewers: Arc<tokio::sync::Semaphore>,
     _lock: File,
 }
 impl Service {
@@ -287,6 +289,7 @@ pub async fn serve(flags: Flags) -> Result<()> {
         token,
         mutation: tokio::sync::Mutex::new(()),
         transfers: Arc::new(tokio::sync::Semaphore::new(2)),
+        viewers: Arc::new(tokio::sync::Semaphore::new(4)),
         _lock: lock,
     });
     tracing::info!(%url,"local worker is ready");

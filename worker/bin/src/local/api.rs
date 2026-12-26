@@ -1,6 +1,6 @@
 use super::{
     Create, Service, archive,
-    catalog::{Catalog, Disk, Network, Point, allocated, list, name},
+    catalog::{Catalog, Devices, Disk, Network, Point, allocated, list, name},
     run,
 };
 use anyhow::{Result, bail, ensure};
@@ -62,6 +62,7 @@ pub fn router(service: Shared) -> Router {
         .route("/disks", post(disk))
         .route("/networks", post(network))
         .route("/machines/{id}/logs", get(logs))
+        .route("/machines/{id}/display", get(display))
         .route("/machines/{id}/exec", post(exec))
         .route("/machines/{id}/capture", post(capture))
         .route("/machines/{id}/{action}", post(action))
@@ -148,6 +149,12 @@ pub(super) async fn summary(store: &Catalog) -> Result<Value> {
         value["gateway"] = net.ip(1).into();
         value["vgpu"] = net.vgpu.into();
         value["virgl"] = net.virgl.into();
+        value["display"] = net.display.into();
+        if net.virgl && matches!(phase, "running" | "paused") {
+            value["graphics"] = super::gpu::graphics(&store.dir("machines", &m.name)?)
+                .await
+                .unwrap_or(Value::Null);
+        }
         if net.vgpu && matches!(phase, "running" | "paused") {
             value["device"] = super::gpu::stats(&store.dir("machines", &m.name)?)
                 .await
@@ -200,6 +207,7 @@ pub(super) async fn summary(store: &Catalog) -> Result<Value> {
             "gpu": net.gpu,
             "vgpu": net.vgpu,
             "virgl": net.virgl,
+            "display": net.display,
             "vgpu_memory_mib": net.vgpu.then(|| super::gpu::saved_limit(net.vgpu_memory_mib)),
             "internet": net.internet,
             "created": net.created,
@@ -208,7 +216,8 @@ pub(super) async fn summary(store: &Catalog) -> Result<Value> {
     }
     let mut points = Vec::new();
     for p in list::<Point>(&store.home.join("points"))? {
-        let vgpu = matches!(p.format, super::gpu::FORMAT | super::gpu::VIRGL_FORMAT);
+        let virgl = super::gpu::has_graphics(p.format);
+        let vgpu = p.format == super::gpu::FORMAT || virgl;
         let dir = store.dir("points", &p.name)?;
         let bytes: u64 = [
             "boot.ext4",
@@ -225,7 +234,8 @@ pub(super) async fn summary(store: &Catalog) -> Result<Value> {
             "name": p.name,
             "source": p.machine.name,
             "vgpu": vgpu,
-            "virgl": p.format == super::gpu::VIRGL_FORMAT,
+            "virgl": virgl,
+            "display": p.format == super::gpu::DISPLAY_FORMAT,
             "vgpu_memory_mib": vgpu.then(|| super::gpu::saved_limit(p.vgpu_memory_mib)),
             "gpu_bytes": allocated(&dir.join("gpu.bin")),
             "virgl_bytes": allocated(&dir.join("virgl.bin")),
@@ -267,6 +277,7 @@ pub(super) async fn summary(store: &Catalog) -> Result<Value> {
             "gpu_bridge": store.home.join("bin/libvirtax-gpu.so").is_file(),
             "vgpu": store.has_vgpu(),
             "virgl": store.has_virgl(),
+            "display": store.has_virgl(),
             "egress": store.has_egress(),
         }
     }))
@@ -314,6 +325,8 @@ struct NewNetwork {
     vgpu: bool,
     #[serde(default)]
     virgl: bool,
+    #[serde(default)]
+    display: bool,
     vgpu_memory_mib: Option<u64>,
     #[serde(default)]
     internet: bool,
@@ -332,9 +345,12 @@ async fn network(State(state): State<Shared>, Json(req): Json<NewNetwork>) -> Re
             &req.name,
             req.gpu,
             req.internet,
-            req.vgpu,
-            req.virgl,
-            req.vgpu_memory_mib,
+            Devices {
+                vgpu: req.vgpu,
+                virgl: req.virgl,
+                display: req.display,
+                vgpu_memory_mib: req.vgpu_memory_mib,
+            },
         )?;
         Ok(json!(network))
     })
@@ -417,6 +433,10 @@ async fn clone(
         Ok(json!({"name":id}))
     })
     .await
+}
+async fn display(State(state): State<Shared>, Path(id): Path<String>) -> Result<Response, Error> {
+    let data = super::display::frame(&state, &id).await?;
+    Ok(([(header::CONTENT_TYPE, "image/png")], data).into_response())
 }
 async fn export_point(
     State(state): State<Shared>,

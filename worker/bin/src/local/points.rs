@@ -215,6 +215,7 @@ mod tests {
                 gpu: false,
                 vgpu,
                 virgl,
+                display: false,
                 vgpu_memory_mib: None,
                 internet: false,
                 created: 0,
@@ -294,10 +295,10 @@ mod tests {
             );
         }
         let mut unknown: Point = read(&graphics)?;
-        unknown.format = 4;
+        unknown.format = 99;
         write(&graphics, &unknown)?;
         let error = clone("graphics", "copy", "desktop").unwrap_err();
-        assert!(error.to_string().contains("snapshot format 4"));
+        assert!(error.to_string().contains("snapshot format 99"));
         unknown.format = gpu::VIRGL_FORMAT;
         write(&graphics, &unknown)?;
         assert!(list::<Machine>(&store.home.join("machines"))?.is_empty());

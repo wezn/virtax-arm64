@@ -95,14 +95,14 @@ fn layout(p: &Point) -> Result<Vec<Part>> {
     }
     match p.format {
         1 => {}
-        gpu::FORMAT | gpu::VIRGL_FORMAT => {
+        gpu::FORMAT | gpu::VIRGL_FORMAT | gpu::DISPLAY_FORMAT => {
             // The backends apply their own, tighter limits and validate state
             // when a new machine is started from the imported point.
             parts.push(Part {
                 file: "gpu.bin",
                 size: 33..=34 * 1024 * MIB,
             });
-            if p.format == gpu::VIRGL_FORMAT {
+            if gpu::has_graphics(p.format) {
                 parts.push(Part {
                     file: "virgl.bin",
                     size: 33..=34 * 1024 * MIB,

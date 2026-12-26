@@ -13,7 +13,7 @@ fn fixture(format: u32) -> Result<(TempDir, Catalog, Network)> {
     fs::create_dir_all(&net)?;
     let network: Network = serde_json::from_value(json!({
         "name":"dest", "serial":"current", "index":3, "created":0, "gpu":false,
-        "vgpu":format != 1, "virgl":format == gpu::VIRGL_FORMAT
+        "vgpu":format != 1, "virgl":gpu::has_graphics(format), "display":format == gpu::DISPLAY_FORMAT
     }))?;
     catalog::write(&net, &network)?;
     let point: Point = serde_json::from_value(json!({
@@ -58,7 +58,7 @@ fn import_bytes(store: &Catalog, network: &Network, bytes: &[u8]) -> Result<Inco
 
 #[test]
 fn imported_points_are_private_sparse_and_complete() -> Result<()> {
-    for format in [1, gpu::FORMAT, gpu::VIRGL_FORMAT] {
+    for format in [1, gpu::FORMAT, gpu::VIRGL_FORMAT, gpu::DISPLAY_FORMAT] {
         let (_home, store, network) = fixture(format)?;
         let mut bytes = Vec::new();
         let transfer = Archive::open(&store, "original")?;
@@ -75,7 +75,7 @@ fn imported_points_are_private_sparse_and_complete() -> Result<()> {
         assert_eq!(point.machine.network, network.name);
         assert_eq!(point.network_serial, network.serial);
         assert_eq!(point.format, format);
-        assert_eq!(dir.join("virgl.bin").exists(), format == gpu::VIRGL_FORMAT);
+        assert_eq!(dir.join("virgl.bin").exists(), gpu::has_graphics(format));
         assert_eq!(dir.join("gpu.bin").exists(), format != 1);
         for part in layout(&point)? {
             let file = File::open(dir.join(part.file))?;

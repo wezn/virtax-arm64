@@ -114,6 +114,7 @@ netlink-packet-core = "0.8"
 netlink-packet-route = "0.25"
 netlink-sys = "0.8"
 nix = { version = "0.32", features = ["socket", "fs"] }
+png = "0.18"
 prost = "0.14"
 prost-reflect = { version = "0.16", features = ["serde"] }
 prost-types = "0.14"

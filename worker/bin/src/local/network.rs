@@ -60,6 +60,10 @@ impl Catalog {
 
     pub async fn ensure_net(&self, net: &Network) -> Result<()> {
         // Also when its keeper is already up: the machine needs all of them.
+        ensure!(
+            !net.display || net.virgl,
+            "the virtual monitor requires VirGL"
+        );
         ensure!(!net.virgl || net.vgpu, "a VirGL network requires vGPU");
         super::gpu::limit(net.vgpu, net.vgpu_memory_mib)?;
         ensure!(
