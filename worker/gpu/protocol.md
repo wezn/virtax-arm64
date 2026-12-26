@@ -43,7 +43,10 @@ Below, q is a uint64 (Packet::put, Reader::get), u a uint32 (u), f float32 (f), 
 | Gl | b graphics request | b graphics reply |
 | BlasGemmEx | BlasGemm request then u inputType, u outputType, u mathMode | – |
 | BlasGemmStridedBatchedEx | BlasGemmBatched request then u inputType, u outputType, u mathMode | – |
+| BlasLtMatmul (41) | BlasGemm request with output D in place of C, then u type, q bias or zero, q source C | – |
 
-BlasGemmEx and BlasGemmStridedBatchedEx use FP32 compute and FP32 alpha and beta. A and B have inputType, a cudaDataType of CUDA_R_16F (2) or CUDA_R_16BF (14). C has outputType, which is inputType or CUDA_R_32F (0). mathMode is a cublasMath_t, either CUBLAS_DEFAULT_MATH (0) or CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION (16). Any other value fails with CUDA_ERROR_NOT_SUPPORTED. Leading dimensions and strides count elements of the matrix's own type. If k or alpha is zero, A and B are not accessed. Operation value 39 is reserved.
+BlasLtMatmul computes D from A, B and C with optional row bias. The matrices share one type (FP32, FP16 or BF16) and use FP32 compute and scalars. C and D have the same layout and can be identical or disjoint. The server creates the descriptors and selects the algorithm on the host.
+
+BlasGemmEx and BlasGemmStridedBatchedEx use FP32 compute and FP32 alpha and beta. A and B have inputType, a cudaDataType of CUDA_R_16F (2) or CUDA_R_16BF (14). C has outputType, which is inputType or CUDA_R_32F (0). mathMode is a cublasMath_t, either CUBLAS_DEFAULT_MATH (0) or CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION (16). Any other value fails with CUDA_ERROR_NOT_SUPPORTED. Leading dimensions and strides count elements of the matrix's own type. If k or alpha is zero, A and B are not accessed.
 
 The initial implementation may complete operations synchronously. Device and event dependencies still apply. The host uses the actual device for timing. No raw host pointer, filesystem path or command to manage a point is part of a guest request. Nonzero unmapped pointers, invalid handles, out-of-range copies or launches, and objects of the wrong type must not succeed. Each checkpoint must include the allocations, registered modules and functions, other supported object state and last acknowledged operation. A backend that cannot restore a resource must reject that checkpoint.

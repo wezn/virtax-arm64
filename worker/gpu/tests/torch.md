@@ -78,7 +78,7 @@ snapshot and clone in the catalog.
 
 ## Limits
 
-* `virtax-gpu-run --torch` preloads the guest driver, runtime and cuBLAS in
+* `virtax-gpu-run --torch` preloads the guest driver, runtime, cuBLAS and cuBLASLt in
   the target process. A wheel's DT_RPATH can otherwise select its own
   libraries. The wrapper sets `CUBLAS_WORKSPACE_CONFIG=:0:0` because the
   host backend manages its own cuBLAS scratch space.

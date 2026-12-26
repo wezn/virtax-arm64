@@ -2,6 +2,7 @@
 #include "compute_image.hpp"
 #include <climits>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <nvPTXCompiler.h>
 
 namespace vx {
@@ -527,7 +528,7 @@ struct Compute::Impl {
   }
 
   // Mixed products have FP16 or BF16 inputs, FP32 scalars and FP32 compute.
-  void gemm(Reader &in, bool batched, bool mixed) {
+  void gemm(Reader &in, bool batched, bool mixed, bool lt = false) {
     u32 ta = in.u(), tb = in.u();
     int m = size(in), n = size(in), k = size(in);
     float alpha = in.f();
@@ -549,6 +550,20 @@ struct Compute::Impl {
       outputs = in.u();
       math = in.u();
     }
+    u64 bias = 0, source = 0;
+    if (lt) {
+      inputs = in.u();
+      bias = in.get();
+      source = in.get();
+      ensure(inputs == CUDA_R_32F || inputs == CUDA_R_16F || inputs == CUDA_R_16BF,
+             CUDA_ERROR_NOT_SUPPORTED);
+      ensure(m && n && k);
+      a.width = b.width = c.width = inputs == CUDA_R_32F ? 4 : 2;
+      if (bias) {
+        aligned(bias, c.width);
+        readable(bias, multiply(m, c.width));
+      }
+    }
     in.end();
     if (mixed) {
       ensure((inputs == CUDA_R_16F || inputs == CUDA_R_16BF) &&
@@ -568,7 +583,7 @@ struct Compute::Impl {
     ensure(count == 1 || c.stride); // products cannot share one output
     for (auto &matrix : {a, b, c})
       aligned(matrix.ptr, matrix.width);
-    if (k && alpha) { // otherwise A and B are not referenced
+    if (lt || (k && alpha)) { // otherwise A and B are not referenced
       readable(a.ptr, a.bytes(aRows, aCols, count));
       readable(b.ptr, b.bytes(bRows, bCols, count));
     }
@@ -576,6 +591,39 @@ struct Compute::Impl {
     readable(c.ptr, bytes);
     auto h = library(queue, math);
     auto opA = cublasOperation_t(ta), opB = cublasOperation_t(tb);
+    if (lt) {
+      // Only host-created descriptors, matching C/D layouts and no external workspace.
+      aligned(source, c.width);
+      readable(source, bytes);
+      auto disjoint = [&](u64 ptr, u64 length) {
+        return add(ptr, length) <= c.ptr || add(c.ptr, bytes) <= ptr;
+      };
+      ensure(source == c.ptr || disjoint(source, bytes));
+      ensure(disjoint(a.ptr, a.bytes(aRows, aCols, 1)));
+      ensure(disjoint(b.ptr, b.bytes(bRows, bCols, 1)));
+      ensure(!bias || disjoint(bias, multiply(m, c.width)));
+      cublasLtMatmulDescOpaque_t desc;
+      cublasLtMatrixLayoutOpaque_t x, y, z;
+      auto type = cudaDataType(inputs);
+      check(cublasLtMatrixLayoutInit(&x, type, aRows, aCols, a.ld));
+      check(cublasLtMatrixLayoutInit(&y, type, bRows, bCols, b.ld));
+      check(cublasLtMatrixLayoutInit(&z, type, m, n, c.ld));
+      check(cublasLtMatmulDescInit(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+      check(cublasLtMatmulDescSetAttribute(&desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)));
+      check(cublasLtMatmulDescSetAttribute(&desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)));
+      if (bias) {
+        auto epilogue = CUBLASLT_EPILOGUE_BIAS;
+        check(cublasLtMatmulDescSetAttribute(&desc, CUBLASLT_MATMUL_DESC_EPILOGUE,
+                                             &epilogue, sizeof(epilogue)));
+        check(cublasLtMatmulDescSetAttribute(&desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                                             &bias, sizeof(bias)));
+      }
+      output(c, m, n, 1);
+      return finish(cublasLtMatmul(reinterpret_cast<cublasLtHandle_t>(h), &desc,
+                                  &alpha, a.data(), &x, b.data(), &y, &beta,
+                                  reinterpret_cast<const void *>(source), &z, c.data(), &z,
+                                  nullptr, nullptr, 0, queue), queue);
+    }
     if (mixed) {
       output(c, m, n, count);
       if (!alpha)
@@ -866,6 +914,8 @@ void Compute::Impl::dispatch(Op op, Reader &in, Packet &out) {
   case Op::BlasAxpy:
   case Op::BlasDot:
     return vectors(op, in, out);
+  case Op::BlasLtMatmul:
+    return gemm(in, false, false, true);
   case Op::BlasGemm:
   case Op::BlasGemmBatched:
     return gemm(in, op == Op::BlasGemmBatched, false);
