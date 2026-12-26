@@ -68,11 +68,13 @@ class Install(unittest.TestCase):
         self.script("guest/lib/ld-linux-aarch64.so.1", "")
         # The bundle may be anywhere, as when a test worker borrows an installed one.
         self.script("elsewhere/lib/libtest.so.1", "library")
+        self.script("elsewhere/lib/libcublasLt.so.13", "Lt")
         self.script("elsewhere/bin/virtax-gpu-info", '#!/bin/sh\n[ "$1" = --load-only ]\n')
         self.script("elsewhere/bin/virtax-gpu-run", "#!/bin/sh\n")
         self.script("elsewhere/bin/virtax-gpu-test", "#!/bin/sh\necho tested\nexit 7\n")
         self.bundle = self.home / "elsewhere"
         (self.bundle / "lib/libtest.so").symlink_to("libtest.so.1")
+        (self.bundle / "lib/libcublasLt.so").symlink_to("libcublasLt.so.13")
         (self.home / "bin/vgpu").symlink_to(self.bundle)
         self.sign()
 
@@ -122,6 +124,8 @@ class Install(unittest.TestCase):
             self.assertIn("/opt/virtax-gpu/bin/virtax-gpu-run", shown)
             self.assertOnly("virtax-gpu")
             self.assertEqual((self.root / "lib/libtest.so").read_text(), content)
+            self.assertEqual((self.root / "lib/libcublasLt.so").read_text(), "Lt")
+            self.assertEqual(os.readlink(self.root / "lib/libcublasLt.so"), "libcublasLt.so.13")
             self.assertEqual(os.readlink(self.root / "lib/libtest.so"), "libtest.so.1")
             self.assertEqual((self.root / "lib/libtest.so.1").stat().st_mode & 0o777, 0o644)
             self.assertEqual((self.root / "bin/virtax-gpu-run").stat().st_mode & 0o777, 0o755)
