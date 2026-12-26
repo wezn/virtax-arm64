@@ -105,7 +105,7 @@ static struct {
   GLuint ripple, drift, spark, sky, stone, petal, sea, streak, disk, trail, blur, finish;
   GLuint empty, uniforms, sparks[2], sparkArray[2];
   Layer water[2], trails[2], reflection, resolved, glow[Levels], picture;
-  GLuint multisampled, noise, caption;
+  GLuint multisampled, samplesTexture, resolve, noise, caption;
   int samples;
 } gl;
 
@@ -269,10 +269,18 @@ static void setup(void) {
 
   glGenFramebuffers(1, &gl.multisampled);
   glBindFramebuffer(GL_FRAMEBUFFER, gl.multisampled);
-  GLint most = 0;
+  GLint most = 0, colors = 0;
   glGetIntegerv(GL_MAX_SAMPLES, &most);
-  gl.samples = most < 4 ? 0 : 4;
-  renderbuffer(gl.samples, GL_RGBA16F, GL_COLOR_ATTACHMENT0, Width, Height);
+  glGetIntegerv(GL_MAX_COLOR_TEXTURE_SAMPLES, &colors);
+  gl.samples = most >= 4 && colors >= 4 ? 4 : 0;
+  if (gl.samples) {
+    glGenTextures(1, &gl.samplesTexture);
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, gl.samplesTexture);
+    glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, gl.samples, GL_RGBA16F, Width, Height, GL_TRUE);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, gl.samplesTexture, 0);
+    gl.resolve = program(quadSource, resolveSource);
+  } else
+    renderbuffer(0, GL_RGBA16F, GL_COLOR_ATTACHMENT0, Width, Height);
   renderbuffer(gl.samples, GL_DEPTH_COMPONENT24, GL_DEPTH_ATTACHMENT, Width, Height);
   complete("the multisampled scene");
 
@@ -567,9 +575,18 @@ static void render(void) {
   use(ReflectionUnit, gl.reflection.texture);
   scenery(1, Height);
 
-  glBindFramebuffer(GL_READ_FRAMEBUFFER, gl.multisampled);
-  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.resolved.target);
-  glBlitFramebuffer(0, 0, Width, Height, 0, 0, Width, Height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  // The driver's half-float multisample blit can round differently on GB10.
+  // Resolve in a fixed order before feeding the result back into the trails.
+  if (gl.samples) {
+    full(gl.resolve, &gl.resolved);
+    glActiveTexture(GL_TEXTURE0 + DrawnUnit);
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, gl.samplesTexture);
+    triangle();
+  } else {
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, gl.multisampled);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.resolved.target);
+    glBlitFramebuffer(0, 0, Width, Height, 0, 0, Width, Height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  }
 
   use(DrawnUnit, gl.resolved.texture);
   use(LastUnit, gl.trails[!now].texture);

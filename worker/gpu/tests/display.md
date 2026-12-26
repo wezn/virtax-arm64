@@ -86,6 +86,23 @@ The water (a float texture), 40960 sparks (transform feedback) and the light tra
 
 `wrong_pixels` ends at guest memory. Only a capture of the monitor on the host can show that the device displays it.
 
+## Test a fork on the host GPU
+
+With a display-capable local GPU profile and Python Pillow on the host, run
+
+```sh
+python3 worker/gpu/tests/display_vm.py --home ~/infrastructure/virtax-gpu --pictures /tmp/fates
+```
+
+The test uses the private worker and Ubuntu Mesa checks of [mesa_vm.py](mesa_vm.py).
+It boots a source and a separate control, captures a new point and restores three
+clones. It checks that anonymous monitor access returns HTTP 401 and saves the
+authenticated PNGs directly from the worker. Every decoded pixel must match the
+guest framebuffer and an uninterrupted replay in the control VM. The test also
+compares GPU state hashes and process identity across the fork, advances each
+fate by 300 frames, checks that the source stayed frozen, then resumes it and the bloom clone.
+The private worker and its catalog are removed on exit.
+
 ## Test without a VM
 
 ```sh

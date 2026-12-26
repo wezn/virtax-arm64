@@ -608,6 +608,16 @@ void main() {
 
 // Afterwards.
 
+static const char resolveSource[] = R"(
+uniform sampler2DMS drawn;
+out vec4 color;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  color = 0.25 * (texelFetch(drawn, p, 0) + texelFetch(drawn, p, 1) +
+                  texelFetch(drawn, p, 2) + texelFetch(drawn, p, 3));
+}
+)";
+
 static const char trailSource[] = R"(
 uniform sampler2D drawn, last;
 out vec4 color;
