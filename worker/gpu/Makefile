@@ -59,7 +59,7 @@ $(BUILD)/khronos:
 # NVIDIA's cuBLAS by itself.
 $(BUILD)/virtax-gpud: $(HOST_SOURCES:%.cpp=$(BUILD)/obj/%.o)
 	$(CXX) -pthread $^ -o $@ -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(CUDA_HOME)/lib64 \
-		-lcrypto -lcuda -lcublas -l:libEGL.so.1 -l:libGLESv2.so.2 -ldl
+		-lcrypto -lzstd -lcuda -lcublas -l:libEGL.so.1 -l:libGLESv2.so.2 -ldl
 
 # NVIDIA versions the runtime and cuBLAS symbols with their SONAMEs.
 $(BUILD)/libcuda.so.1.map: EXPORTS = { global: cu*; vxGpuCall; local: *; };
@@ -167,6 +167,7 @@ $(CUDA_TESTS:%=$(BUILD)/tests/%): $(BUILD)/tests/%: $(BUILD)/obj/tests/%.o $(LIB
 	$(CXX) $(PROGRAM) $< -o $@ $(CUDA_USES)
 BACKEND = $(PYTHON) tests/run_backend.py $(BUILD)/virtax-gpud
 test-backend: host bundle $(IMAGES) $(BUILD)/tests/driver_native $(CUDA_TESTS:%=$(BUILD)/tests/%)
+	$(PYTHON) tests/server.py $(abspath $(BUILD)/virtax-gpud)
 	$(BACKEND) $(VGPU)/bin/virtax-gpu-test
 	$(BACKEND) $(BUILD)/tests/driver_native $(IMAGES)
 	$(BACKEND) $(BUILD)/tests/runtime --guest
