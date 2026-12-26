@@ -67,6 +67,7 @@ void check(CUresult result) {
   case CUDA_ERROR_CONTEXT_IS_DESTROYED: throw CUBLAS_STATUS_NOT_INITIALIZED;
   case CUDA_ERROR_INVALID_VALUE:
   case CUDA_ERROR_INVALID_DEVICE:
+  case CUDA_ERROR_NOT_FOUND:
   case CUDA_ERROR_INVALID_HANDLE: throw CUBLAS_STATUS_INVALID_VALUE;
   case CUDA_ERROR_NOT_SUPPORTED: throw CUBLAS_STATUS_NOT_SUPPORTED;
   case CUDA_ERROR_NO_BINARY_FOR_GPU: throw CUBLAS_STATUS_ARCH_MISMATCH;
@@ -103,6 +104,11 @@ u64 State::streamId() const {
 
 void deviceRange(const void *p, size_t bytes) {
   require(p);
+  // Some drivers also return address ranges for registered host allocations.
+  // Such a buffer cannot be used as a v1 device pointer.
+  CUmemorytype type;
+  check(cuPointerGetAttribute(&type, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, address(p)));
+  require(type == CU_MEMORYTYPE_DEVICE);
   CUdeviceptr base;
   size_t size;
   check(cuMemGetAddressRange(&base, &size, address(p)));
