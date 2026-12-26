@@ -1,4 +1,7 @@
-use super::catalog::{Catalog, MIB, Machine, Network};
+use super::{
+    catalog::{Catalog, MIB, Machine, Network},
+    gpu,
+};
 use crate::{inside, vmm};
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
@@ -14,6 +17,19 @@ use virtax_machine::proto as model;
 use virtax_vmm as vm;
 
 const CONTROL: Duration = Duration::from_secs(15);
+// The VMM starts the VirGL helper and replays its commands during the start.
+const VIRGL_START: Duration = Duration::from_secs(90);
+
+/// The kernel hands a parameter it does not know to /start as a variable, and
+/// only a VirGL machine loads the graphics driver.
+fn command_line(net: &Network) -> String {
+    let base = "console=ttyS0,115200n8 rdinit=/start panic=-1";
+    if net.virgl {
+        format!("{base} VIRTAX_VIRGL=1")
+    } else {
+        base.to_owned()
+    }
+}
 
 pub(super) fn call(method: &str, request: impl Message) -> vm::CallRequest {
     vm::CallRequest {
@@ -104,7 +120,7 @@ impl Catalog {
             fittings: Some(vm::Fittings {
                 boot: Some(vm::fittings::Boot::Kernel(vm::KernelBoot {
                     kernel: self.home.join("guest/Image").display().to_string(),
-                    command_line: "console=ttyS0,115200n8 rdinit=/start panic=-1".into(),
+                    command_line: command_line(net),
                     initramfs: Some(self.home.join("guest/initramfs.cpio").display().to_string()),
                 })),
                 files,
@@ -227,7 +243,7 @@ impl Catalog {
             fs::remove_file(&sock)?;
         }
         let network = self.network(&m.network)?;
-        super::gpu::validate_restore(&path, network.vgpu)?;
+        gpu::validate_restore(&path, &network)?;
         self.ensure_net(&network).await?;
         let pending = path.join("pending.bin");
         let state = if pending.try_exists()? {
@@ -248,14 +264,21 @@ impl Catalog {
         let started = async {
             let mut orders = timeout(Duration::from_secs(8), vmm::connect(&sock)).await??;
             timeout(CONTROL, orders.take(request)).await??;
-            timeout(CONTROL, orders.start(vm::StartRequest::default())).await??;
+            if network.virgl {
+                // Hold the vCPUs until the graphics device is known to work.
+                // Its saved state fits only RAM the guest has not touched.
+                let paused = vm::StartRequest { paused: Some(true) };
+                timeout(VIRGL_START, orders.start(paused)).await??;
+                gpu::virgl_ready(&path).await?;
+            } else {
+                timeout(CONTROL, orders.start(vm::StartRequest::default())).await??;
+            }
             if pending.exists() {
                 fs::remove_file(&pending)?;
-                for f in ["gpu.restore", "gpu.required"] {
-                    if path.join(f).exists() {
-                        fs::remove_file(path.join(f))?;
-                    }
-                }
+                gpu::finish_restore(&path)?;
+            }
+            if network.virgl {
+                self.resume(id).await?;
             }
             self.begin(&m, &network).await
         }
@@ -402,6 +425,17 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_virgl_machines_load_the_graphics_driver() {
+        let old = r#"{"name":"lab","index":0,"gpu":true,"vgpu":true,"created":123}"#;
+        let mut net: Network = serde_json::from_str(old).unwrap();
+        let ordinary = "console=ttyS0,115200n8 rdinit=/start panic=-1";
+        assert_eq!(command_line(&net), ordinary);
+        net.virgl = true;
+        assert_eq!(command_line(&net), format!("{ordinary} VIRTAX_VIRGL=1"));
+    }
+
     #[test]
     fn a_lost_socket_cannot_truncate_live_memory() {
         let temp = tempfile::tempdir().unwrap();

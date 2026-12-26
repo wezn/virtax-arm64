@@ -104,6 +104,9 @@ pub struct Network {
     /// Trusted compute access is a separate opt-in from the legacy fixed bridge.
     #[serde(default)]
     pub vgpu: bool,
+    /// Adds a virtio-gpu PCI device to every machine. Only together with vgpu.
+    #[serde(default)]
+    pub virgl: bool,
     #[serde(default)]
     pub internet: bool,
     pub created: u64,
@@ -241,7 +244,7 @@ impl Catalog {
         Ok((network.name, host))
     }
     pub fn add_network(&self, id: &str, gpu: bool, internet: bool) -> Result<Network> {
-        self.add_network_with_device(id, gpu, internet, false)
+        self.add_network_with_device(id, gpu, internet, false, false)
     }
 
     pub fn add_network_with_device(
@@ -250,8 +253,14 @@ impl Catalog {
         gpu: bool,
         internet: bool,
         vgpu: bool,
+        virgl: bool,
     ) -> Result<Network> {
+        ensure!(!virgl || vgpu, "VirGL requires vGPU, enable both");
         ensure!(!vgpu || self.has_vgpu(), "install the vGPU backend first");
+        ensure!(
+            !virgl || self.has_virgl(),
+            "install VirGL support first with worker/local/install --gpu --virgl"
+        );
         let path = self.dir("networks", id)?;
         ensure!(!path.exists(), "network {id} already exists");
         let networks = list::<Network>(&self.home.join("networks"))?;
@@ -267,6 +276,7 @@ impl Catalog {
             index,
             gpu,
             vgpu,
+            virgl,
             internet,
             created: now(),
         };
@@ -448,16 +458,45 @@ mod tests {
         let (_temp, store) = catalog();
         assert!(
             store
-                .add_network_with_device("lab", false, false, true)
+                .add_network_with_device("lab", false, false, true, false)
                 .is_err()
         );
         fs::create_dir(store.home.join("bin"))?;
         File::create(store.home.join("bin/virtax-gpud"))?;
         assert!(!store.has_vgpu());
         File::create(store.home.join("bin/keeper.py"))?;
-        let lab = store.add_network_with_device("lab", false, false, true)?;
+        let lab = store.add_network_with_device("lab", false, false, true, false)?;
         assert!(store.attachment(None, None).is_err());
         assert_eq!(store.attachment(Some("lab"), Some(&lab.serial))?.1, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_virgl_network_needs_vgpu_and_every_installed_part() -> Result<()> {
+        let (_temp, store) = catalog();
+        let create = |name, vgpu| store.add_network_with_device(name, false, false, vgpu, true);
+        for dir in ["bin", "guest"] {
+            fs::create_dir(store.home.join(dir))?;
+        }
+        for part in [
+            "bin/virtax-gpud",
+            "bin/keeper.py",
+            "bin/virtax-virgl",
+            "bin/libvirglrenderer.so.1",
+            "guest/virgl",
+        ] {
+            assert!(!store.has_virgl(), "before {part}");
+            assert!(create("lab", true).is_err(), "before {part}");
+            File::create(store.home.join(part))?;
+        }
+        assert!(store.has_virgl());
+        let error = create("lab", false).unwrap_err();
+        assert!(error.to_string().contains("requires vGPU"));
+        assert!(!store.dir("networks", "lab")?.exists());
+        assert!(create("lab", true)?.virgl && store.network("lab")?.virgl);
+        assert!(store.attachment(None, None).is_err());
+        let ordinary = store.add_network_with_device("cuda", false, false, true, false)?;
+        assert!(ordinary.vgpu && !ordinary.virgl);
         Ok(())
     }
 
@@ -465,7 +504,7 @@ mod tests {
     fn old_networks_without_an_internet_setting_remain_private() {
         let net: Network =
             serde_json::from_str(r#"{"name":"lab","index":0,"gpu":true,"created":123}"#).unwrap();
-        assert!(net.gpu && !net.vgpu && !net.internet);
+        assert!(net.gpu && !net.vgpu && !net.virgl && !net.internet);
         assert!(net.serial.is_empty());
     }
 

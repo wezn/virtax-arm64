@@ -46,7 +46,25 @@ impl Catalog {
         self.home.join("bin/virtax-gpud").is_file() && self.home.join("bin/keeper.py").is_file()
     }
 
+    /// The host helper and its library, and a guest image with the DRM driver.
+    pub fn has_virgl(&self) -> bool {
+        self.has_vgpu()
+            && [
+                "bin/virtax-virgl",
+                "bin/libvirglrenderer.so.1",
+                "guest/virgl",
+            ]
+            .iter()
+            .all(|f| self.home.join(f).is_file())
+    }
+
     pub async fn ensure_net(&self, net: &Network) -> Result<()> {
+        // Also when its keeper is already up: the machine needs all of them.
+        ensure!(!net.virgl || net.vgpu, "a VirGL network requires vGPU");
+        ensure!(
+            !net.virgl || self.has_virgl(),
+            "VirGL support is not installed, run worker/local/install --gpu --virgl"
+        );
         if self.gateway(net, json!({})).await.is_ok() {
             return Ok(());
         }
