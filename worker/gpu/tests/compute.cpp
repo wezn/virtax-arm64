@@ -30,7 +30,8 @@ Bytes file(const std::string &name) {
 }
 
 struct Session : Compute {
-  explicit Session(u32 slot = 0, u64 limit = Limit) : Compute(slot, -1, limit) {}
+  explicit Session(u32 slot = 0, u64 limit = Limit, int pool = -1)
+      : Compute(slot, pool, limit) {}
 
   Bytes call(Op op, const Packet &p = {}) {
     Reader in(p.data);
@@ -564,6 +565,58 @@ void constantRestored() {
   CHECK(why.starts_with("GPU checkpoint has kernels that use addresses of constants"));
 }
 
+// Two branches run next to the original, all on the same pages at first. Their
+// kernels write to globals in those pages.
+void shared(int role, int pool, int in, int out) {
+  auto signal = [&] { CHECK(write(out, "", 1) == 1); };
+  auto wait = [&] {
+    char c;
+    CHECK(read(in, &c, 1) == 1);
+  };
+  Session s(3, Limit, pool);
+  auto step = [&](const Guest &g, int start, int scale) {
+    for (int i = 0; i < 3; ++i) {
+      auto v = s.mutate(g.mutate, g.out);
+      CHECK(v[0] == start + i && v[3] == scale && v[4] == start + 1 + i);
+    }
+  };
+  constexpr u64 bytes = 16 * MiB;
+  if (!role) {
+    Guest g{};
+    g.m = s.module("kernels.cubin");
+    g.mutate = s.function(g.m, "mutate");
+    g.out = s.alloc(4096);
+    g.scale = s.global(g.m, "scale").first;
+    g.a = s.alloc(bytes);
+    s.call(Op::Fill, Packet{}.put(g.a).put(bytes).u(1).u(0x5a));
+    s.mutate(g.mutate, g.out);
+    keep("shared-guest", g);
+    Out o(point("shared").c_str());
+    s.save(o);
+    o.finish();
+    CHECK(s.stats().shared == s.stats().mapped);
+    signal(), signal();
+    wait(), wait();
+    step(g, 6, 6); // unaffected by its branches
+    return;
+  }
+  wait();
+  auto g = recall<Guest>("shared-guest");
+  In point(::point("shared").c_str());
+  s.restore(point);
+  point.end();
+  auto before = s.stats();
+  CHECK(before.imported == before.mapped && !before.cow && before.mapped >= bytes);
+  CHECK(s.read<Byte>(g.a + bytes - 1, 1)[0] == 0x5a);
+  s.put<int>(g.scale, {role, 10});
+  CHECK(s.stats().cow && s.stats().cow < bytes); // only what the host wrote
+  step(g, 6, role * 10);
+  CHECK(!s.stats().shared); // a kernel could write anywhere
+  s.call(Op::Fill, Packet{}.put(g.a).put(bytes).u(1).u(role));
+  CHECK(s.read<Byte>(g.a, 1)[0] == role);
+  signal();
+}
+
 // Each part gets a process, hence a driver, of its own.
 int part(const char *name, const std::function<void()> &run) {
   fflush(stdout);
@@ -593,6 +646,14 @@ int part(const char *name, const std::function<void()> &run) {
 } // namespace
 
 int main(int argc, char **argv) {
+  if (argc == 6) { // from compute_pool.py
+    dir = argv[1];
+    int n[4];
+    for (int i = 0; i < 4; ++i)
+      n[i] = atoi(argv[i + 2]);
+    return part(n[0] ? "branch with shared pages" : "original with shared pages",
+                [&] { shared(n[0], n[1], n[2], n[3]); });
+  }
   if (argc != 2)
     return 2;
   dir = argv[1];

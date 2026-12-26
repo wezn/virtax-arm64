@@ -40,3 +40,4 @@ g++ -std=c++20 -O2 -g -Wall -Wextra ${CXXFLAGS:-} -I"$cuda/include" -I"$memory" 
   ../host/compute.cpp "$memory/memory.cpp" -L"$cuda/lib64" -Wl,-rpath,"$cuda/lib64" \
   -lcublas -lnvptxcompiler_static -lcuda -lcrypto -lzstd -lpthread -ldl -o "$out/compute"
 "$out/compute" "$out"
+python3 compute_pool.py "$out/compute" "$out"

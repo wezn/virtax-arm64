@@ -22,7 +22,8 @@ void check(cublasStatus_t status) {
   case CUBLAS_STATUS_NOT_SUPPORTED: throw CUDA_ERROR_NOT_SUPPORTED;
   case CUBLAS_STATUS_ARCH_MISMATCH: throw CUDA_ERROR_NO_BINARY_FOR_GPU;
   case CUBLAS_STATUS_MAPPING_ERROR: throw CUDA_ERROR_MAP_FAILED;
-  case CUBLAS_STATUS_EXECUTION_FAILED: throw CUDA_ERROR_LAUNCH_FAILED;
+  // A driver error is reported ahead of this, and CUDA_ERROR_LAUNCH_FAILED
+  // would tell the server that the context is lost.
   default: throw CUDA_ERROR_UNKNOWN;
   }
 }
