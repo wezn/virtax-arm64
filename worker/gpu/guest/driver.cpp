@@ -13,6 +13,7 @@
 #include <climits>
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sys/mman.h>
@@ -75,8 +76,48 @@ struct Stream {
   unsigned flags;
 };
 
-// Streams and event handles remain usable by the other guest DSOs.
+// Graph nodes own their packed arguments. Only the replay stream changes.
+struct Node {
+  Op op;
+  Packet packet;
+  size_t streamOffset;
+  CUgraphNode handle;
+};
+using Nodes = std::vector<Node>;
+struct Capture {
+  CUstream stream;
+  CUstreamCaptureMode mode;
+  pid_t thread;
+  CUgraph graph;
+  std::shared_ptr<Nodes> nodes = std::make_shared<Nodes>();
+  bool invalid = false;
+};
+
 struct Context {
+  std::optional<Capture> capture;
+  std::map<CUgraph, std::shared_ptr<const Nodes>> graphs;
+  std::map<CUgraphExec, std::shared_ptr<const Nodes>> execs;
+
+  bool capturing(CUstream s) const {
+    if (!capture) return false;
+    // A legacy-stream submission would implicitly join a blocking stream.
+    if ((!s || s == CU_STREAM_LEGACY) && !(stream(capture->stream).flags & CU_STREAM_NON_BLOCKING))
+      throw CUDA_ERROR_STREAM_CAPTURE_IMPLICIT;
+    return capture->stream == s;
+  }
+
+  void reject(CUstream s) {
+    if (capturing(s)) {
+      require(!capture->invalid, CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+      capture->invalid = true;
+      throw CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+    }
+  }
+
+  void rejectCapture() {
+    if (capture) reject(capture->stream);
+  }
+
   u64 generation = 0;
   unsigned flags = 0;
   std::set<CUmodule> modules;
@@ -125,6 +166,7 @@ struct Driver {
   // A reset preserves the primary token. A new lifetime needs a new ID
   // so runtime module caches and cuBLAS handles cannot outlive their owner.
   u64 nextGeneration = 1;
+  u64 nextGraph = 0x200000000ULL;
   u64 nextBuffer = 1;
   CUcontext primary = nullptr;
   unsigned primaryRefs = 0, primaryFlags = 0;
@@ -577,7 +619,7 @@ CUresult cuCtxSetFlags(unsigned flags) {
 
 CUresult cuCtxSynchronize_v2(CUcontext ctx) {
   return guarded([&] {
-    context(ctx);
+    context(ctx).rejectCapture();
     command(Op::Sync);
   });
 }
@@ -653,6 +695,8 @@ Context &eventOwner(CUevent event) {
 }
 } // namespace
 
+#include "driver_graphs.hpp"
+
 extern "C" {
 CUresult cuStreamCreateWithPriority(CUstream *out, unsigned flags, int priority) {
   return guarded([&] {
@@ -724,16 +768,13 @@ CUresult cuStreamGetDevice(CUstream stream, CUdevice *dev) {
 }
 
 CUresult cuStreamIsCapturing(CUstream stream, CUstreamCaptureStatus *status) {
-  return guarded([&] {
-    require(status);
-    streamOwner(stream);
-    *status = CU_STREAM_CAPTURE_STATUS_NONE;
-  });
+  return cuStreamGetCaptureInfo(stream, status, nullptr);
 }
 
 CUresult cuStreamSynchronize(CUstream stream) {
   return guarded([&] {
     auto &ctx = context(streamOwner(stream));
+    ctx.reject(stream);
     command(Op::StreamSync, Packet{}.put(ctx.streamId(stream)));
   });
 }
@@ -746,6 +787,7 @@ CUresult cuStreamDestroy_v2(CUstream stream) {
   return guarded([&] {
     require(id(stream) > 2, CUDA_ERROR_INVALID_HANDLE);
     auto &ctx = context(streamOwner(stream));
+    ctx.reject(stream);
     command(Op::StreamDrop, Packet{}.put(id(stream)));
     ctx.streams.erase(stream);
   });
@@ -766,8 +808,11 @@ CUresult cuEventCreate(CUevent *out, unsigned flags) {
 CUresult cuEventRecordWithFlags(CUevent event, CUstream stream, unsigned flags) {
   return guarded([&] {
     auto &ctx = context(streamOwner(stream));
-    require(!flags);
-    command(Op::Record, Packet{}.put(ctx.eventId(event)).put(ctx.streamId(stream)));
+    require(!flags || flags == CU_EVENT_RECORD_EXTERNAL);
+    auto recorded = ctx.eventId(event);
+    ctx.reject(stream);
+    require(!flags, CUDA_ERROR_NOT_SUPPORTED);
+    command(Op::Record, Packet{}.put(recorded).put(ctx.streamId(stream)));
   });
 }
 
@@ -778,8 +823,10 @@ CUresult cuEventRecord(CUevent event, CUstream stream) {
 CUresult cuStreamWaitEvent(CUstream stream, CUevent event, unsigned flags) {
   return guarded([&] {
     auto &ctx = context(streamOwner(stream));
-    require(!flags);
+    require(!flags || flags == CU_EVENT_WAIT_EXTERNAL);
     eventOwner(event); // Waiting across contexts is legal.
+    ctx.reject(stream);
+    require(!flags, CUDA_ERROR_NOT_SUPPORTED);
     command(Op::Wait, Packet{}.put(ctx.streamId(stream)).put(id(event)));
   });
 }
@@ -795,6 +842,7 @@ CUresult cuCtxRecordEvent(CUcontext ctx, CUevent event) {
   return guarded([&] {
     require(ctx, CUDA_ERROR_INVALID_CONTEXT);
     auto recorded = context(ctx).eventId(event);
+    context(ctx).rejectCapture();
     // A default-stream record alone would miss nonblocking streams.
     command(Op::Sync);
     command(Op::Record, Packet{}.put(recorded).put(0));
@@ -911,7 +959,10 @@ struct Address {
   }
 };
 
-void copyRows(Address dst, Address src, size_t bytes) {
+void copyRows(Address dst, Address src, size_t bytes, CUstream stream) {
+  auto &ctx = context(streamOwner(stream));
+  if (src.type == CU_MEMORYTYPE_HOST || dst.type == CU_MEMORYTYPE_HOST)
+    ctx.reject(stream);
   while (bytes) {
     size_t n = std::min<size_t>(bytes, Transfer);
     if (src.type == CU_MEMORYTYPE_HOST) {
@@ -929,7 +980,7 @@ void copyRows(Address dst, Address src, size_t bytes) {
       require(data.size() == n, CUDA_ERROR_UNKNOWN);
       copyHost(reinterpret_cast<void *>(dst.ptr), data.data(), n);
     } else {
-      command(Op::Copy, Packet{}.put(dst.ptr).put(src.ptr).put(n));
+      enqueue(ctx, stream, Op::Copy, Packet{}.put(dst.ptr).put(src.ptr).put(n));
     }
     dst.ptr += n;
     src.ptr += n;
@@ -949,7 +1000,7 @@ CUresult copy(Address dst, Address src, size_t bytes, CUstream stream,
       return;
     dst.validate(bytes);
     src.validate(bytes);
-    copyRows(dst, src, bytes);
+    copyRows(dst, src, bytes, stream);
   });
 }
 
@@ -1009,7 +1060,7 @@ template <class Copy> CUresult copyVolume(const Copy *p, CUstream stream) {
                       p->dstY, dstZ, width, height, depth);
     for (size_t z = 0; z < depth; ++z)
       for (size_t y = 0; y < height; ++y)
-        copyRows(dst.row(z, y), src.row(z, y), width);
+        copyRows(dst.row(z, y), src.row(z, y), width, stream);
   });
 }
 
@@ -1017,14 +1068,15 @@ template <class T>
 CUresult fill(CUdeviceptr ptr, T value, size_t count, CUstream stream, size_t pitch = 0,
               size_t height = 1) {
   return guarded([&] {
-    streamOwner(stream);
+    auto &ctx = context(streamOwner(stream));
     if (!count || !height)
       return;
     size_t width = multiply(count, sizeof(T));
     require(!(ptr % sizeof(T)) && !(pitch % sizeof(T)) && (height == 1 || pitch >= width));
     checkRange(ptr, add(multiply(height - 1, pitch), width));
     for (size_t y = 0; y < height; ++y)
-      command(Op::Fill, Packet{}.put(ptr + y * pitch).put(count).u(sizeof(T)).u(value));
+      enqueue(ctx, stream, Op::Fill,
+              Packet{}.put(ptr + y * pitch).put(count).u(sizeof(T)).u(value));
   });
 }
 
@@ -1090,6 +1142,7 @@ CUresult cuMemGetInfo_v2(size_t *freeBytes, size_t *total) {
 CUresult cuMemAllocAsync(CUdeviceptr *out, size_t bytes, CUstream stream) {
   return guarded([&] {
     auto owner = streamOwner(stream);
+    context(owner).reject(stream);
     require(out);
     *out = allocate(owner, bytes);
   });
@@ -1112,7 +1165,7 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr *out, size_t *pitch, size_t width, size_
 
 CUresult cuMemFreeAsync(CUdeviceptr ptr, CUstream stream) {
   return guarded([&] {
-    streamOwner(stream);
+    context(streamOwner(stream)).reject(stream);
     freeDevice(ptr);
   });
 }
@@ -1333,8 +1386,9 @@ CUresult launch(const CUlaunchConfig *config, CUfunction f, void **args, void **
     packet.put(id(f)).u(c.gridDimX).u(c.gridDimY).u(c.gridDimZ)
         .u(c.blockDimX).u(c.blockDimY).u(c.blockDimZ)
         .u(c.sharedMemBytes).put(ctx.streamId(c.hStream));
+    const auto streamOffset = packet.data.size() - sizeof(u64);
     parameters(fn, args, extra, packet);
-    command(cooperative ? Op::Cooperative : Op::Launch, packet);
+    enqueue(ctx, c.hStream, cooperative ? Op::Cooperative : Op::Launch, packet, streamOffset);
   });
 }
 } // namespace
@@ -1706,11 +1760,16 @@ UNSUPPORTED(cuFuncSetCacheConfig, CUfunction, CUfunc_cache)
 UNSUPPORTED(cuFuncSetSharedMemConfig, CUfunction, CUsharedconfig)
 UNSUPPORTED(cuModuleGetFunctionCount, unsigned *, CUmodule)
 UNSUPPORTED(cuModuleEnumerateFunctions, CUfunction *, unsigned, CUmodule)
-UNSUPPORTED(cuStreamBeginCapture, CUstream)
-UNSUPPORTED(cuStreamBeginCapture_v2, CUstream, CUstreamCaptureMode)
-UNSUPPORTED(cuStreamEndCapture, CUstream, CUgraph *)
-UNSUPPORTED(cuStreamAddCallback, CUstream, CUstreamCallback, void *, unsigned)
-UNSUPPORTED(cuLaunchHostFunc, CUstream, CUhostFn, void *)
+CUresult cuLaunchHostFunc(CUstream stream, CUhostFn, void *) {
+  return guarded([&] {
+    context(streamOwner(stream)).reject(stream);
+    throw CUDA_ERROR_NOT_SUPPORTED;
+  });
+}
+
+CUresult cuStreamAddCallback(CUstream stream, CUstreamCallback, void *, unsigned) {
+  return cuLaunchHostFunc(stream, nullptr, nullptr);
+}
 UNSUPPORTED(cuLaunchCooperativeKernelMultiDevice, CUDA_LAUNCH_PARAMS *, unsigned, unsigned)
 #undef UNSUPPORTED
 
@@ -1776,6 +1835,10 @@ PTSZ(cuStreamIsCapturing);
 PTSZ(cuStreamBeginCapture);
 PTSZ(cuStreamBeginCapture_v2);
 PTSZ(cuStreamEndCapture);
+PTSZ(cuStreamGetCaptureInfo);
+PTSZ(cuStreamGetCaptureInfo_v2);
+PTSZ(cuStreamGetCaptureInfo_v3);
+PTSZ(cuGraphLaunch);
 PTSZ(cuStreamAddCallback);
 PTSZ(cuEventRecord);
 PTSZ(cuEventRecordWithFlags);

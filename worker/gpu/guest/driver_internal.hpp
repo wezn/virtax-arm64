@@ -11,6 +11,7 @@ namespace vx::guest {
 // transfers. The runtime, BLAS and graphics enter the same lock via vxGpuCall.
 __attribute__((visibility("hidden"))) std::mutex &gate();
 __attribute__((visibility("hidden"))) void prepare();
+__attribute__((visibility("hidden"))) bool captureBlas(Op op, View bytes);
 __attribute__((visibility("hidden"))) Bytes request(Op op, View data = {});
 
 inline void require(bool ok, CUresult error = CUDA_ERROR_INVALID_VALUE) {

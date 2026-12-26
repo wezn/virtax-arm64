@@ -12,7 +12,8 @@ KHRONOS = graphics/.build/deps/usr/include
 # host/ may gain sources. The first three and the renderer are always needed.
 HOST_SOURCES ?= $(sort host/server.cpp host/compute.cpp host/memory.cpp $(wildcard host/*.cpp)) \
 	graphics/host.cpp
-LIBRARIES = libcuda.so.1 libcudart.so.13 libcublas.so.13 libcublasLt.so.13 libGLESv2.so.2 libEGL.so.1
+LIBRARIES = libcuda.so.1 libcudart.so.13 libcublas.so.13 libcublasLt.so.13 libGLESv2.so.2 libEGL.so.1 \
+	libvirtax_torch.so.1
 PROGRAMS = virtax-gpu-info runtime blas orrery
 SCRIPTS = virtax-gpu-run virtax-gpu-test
 
@@ -82,6 +83,10 @@ $(LIB)/libcublas.so.13: USES = -l:libcudart.so.13 -l:libcuda.so.1
 $(LIB)/libcuda.so.1 $(LIB)/libcudart.so.13 $(LIB)/libcublas.so.13 $(LIB)/libcublasLt.so.13: $(LIB)/%: $(BUILD)/%.map
 	@mkdir -p $(@D)
 	$(CXX) $(SHARED) -Wl,--version-script=$< $(filter %.o,$^) -o $@ -L$(LIB) $(USES) -ldl
+# Selects ATen's CUDA kernels in place of cuDNN. See guest/torch.cpp.
+$(LIB)/libvirtax_torch.so.1: $(call objects,torch)
+	@mkdir -p $(@D)
+	$(CXX) $(SHARED) $^ -o $@
 $(LIB)/libGLESv2.so.2: $(BUILD)/obj/graphics/guest.o graphics/gles.map $(LIB)/libcuda.so.1
 	$(CXX) $(SHARED) -Wl,--version-script=graphics/gles.map $< -o $@ -L$(LIB) -l:libcuda.so.1
 $(LIB)/libEGL.so.1: $(BUILD)/obj/graphics/egl.o graphics/egl.map $(LIB)/libGLESv2.so.2
@@ -165,7 +170,7 @@ $(IMAGES): $(BUILD)/tests/kernel.%: tests/driver_kernel.cu
 $(BUILD)/tests/driver_native: $(BUILD)/obj/tests/driver_native.o $(LIB)/libcuda.so.1
 	@mkdir -p $(@D)
 	$(CXX) $(PROGRAM) $< -o $@ -l:libcuda.so.1
-$(CUDA_TESTS:%=$(BUILD)/tests/%) $(BUILD)/tests/torch_abi $(BUILD)/tests/mixed: $(BUILD)/tests/%: $(BUILD)/obj/tests/%.o $(LIB)/libcublas.so.13
+$(CUDA_TESTS:%=$(BUILD)/tests/%) $(BUILD)/tests/torch_abi $(BUILD)/tests/mixed $(BUILD)/tests/graphs: $(BUILD)/tests/%: $(BUILD)/obj/tests/%.o $(LIB)/libcublas.so.13
 	@mkdir -p $(@D)
 	$(CXX) $(PROGRAM) $< -o $@ $(CUDA_USES)
 BACKEND = $(PYTHON) tests/run_backend.py $(BUILD)/virtax-gpud
@@ -202,6 +207,12 @@ test-lt: host bundle
 	$(PYTHON) tests/lt_wire.py $(abspath $(BUILD)/virtax-gpud)
 	$(BACKEND) $(VGPU)/bin/virtax-gpu-run --torch "$(TORCH_PYTHON)" -B tests/lt_torch.py
 
+# Convolutions, a small CNN, and a backend restored between forward and backward.
+.PHONY: test-conv
+test-conv: host bundle
+	$(BACKEND) $(VGPU)/bin/virtax-gpu-run --torch "$(TORCH_PYTHON)" -B tests/conv_torch.py --guest "$(abspath $(VGPU)/lib)"
+	$(PYTHON) -B tests/conv_restore.py --gpud $(BUILD)/virtax-gpud --bundle $(VGPU) --python "$(TORCH_PYTHON)"
+
 test-graphics: $(BUILD)/khronos
 	$(MAKE) -C graphics test
 
@@ -210,3 +221,11 @@ test-graphics: $(BUILD)/khronos
 # Static initramfs helper, staged only by the local GPU profile.
 $(BUILD)/virtax-gpu-owner: $(BUILD)/obj/guest/owner.o
 	$(CXX) -static -pthread -s $< -o $@
+
+.PHONY: test-graphs test-torch-graphs
+test-graphs: host $(BUILD)/tests/graphs $(BUILD)/tests/torch_abi
+	VGPU_TEST_MIB=1024 $(BACKEND) $(BUILD)/tests/graphs
+	VGPU_TEST_MIB=1024 $(BACKEND) $(BUILD)/tests/torch_abi
+
+test-torch-graphs: host bundle
+	VGPU_TEST_MIB=1024 $(BACKEND) $(VGPU)/bin/virtax-gpu-run --torch "$(TORCH_PYTHON)" -B tests/torch_graphs.py --guest "$(abspath $(VGPU)/lib)"

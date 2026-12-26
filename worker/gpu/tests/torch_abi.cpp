@@ -41,8 +41,8 @@ int main() {
          cudaErrorStreamCaptureUnsupported);
   assert(cudaGetLastError() == cudaErrorStreamCaptureUnsupported);
   size_t count = 42;
-  assert(cudaGraphGetNodes(nullptr, nullptr, &count) == cudaErrorNotSupported);
-  assert(count == 42 && cudaGetLastError() == cudaErrorNotSupported);
+  assert(cudaGraphGetNodes(nullptr, nullptr, &count) == cudaErrorInvalidResourceHandle);
+  assert(count == 42 && cudaGetLastError() == cudaErrorInvalidResourceHandle);
   assert(cudaGetLastError() == cudaSuccess);
 
   cublasHandle_t handle;

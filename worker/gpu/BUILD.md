@@ -4,7 +4,8 @@ This directory builds two things for Linux ARM64.
 
 * `virtax-gpud`, the backend that runs on the NVIDIA host, one process per machine.
 * A guest bundle with Virtax's own `libcuda`, `libcudart`, `libcublas`, `libcublasLt`, `libEGL` and
-  `libGLESv2`. They forward calls to the backend over vsock. The bundle contains no NVIDIA
+  `libGLESv2`. They forward calls to the backend over vsock. A small `libvirtax_torch` selects
+  PyTorch's own convolution kernels in place of cuDNN. The bundle contains no NVIDIA
   driver or library files.
 
 **Use this for trusted guests only.** A guest on a `--vgpu` network submits native GPU work to
@@ -62,15 +63,15 @@ The staged directory and the guest directory have the same layout.
 
 | Path | Contents |
 | --- | --- |
-| `lib/` | `libcuda.so.1`, `libcudart.so.13`, `libcublas.so.13`, `libEGL.so.1`, `libGLESv2.so.2` and a relative `.so` symlink for each |
+| `lib/` | `libcuda.so.1`, `libcudart.so.13`, `libcublas.so.13`, `libcublasLt.so.13`, `libEGL.so.1`, `libGLESv2.so.2`, `libvirtax_torch.so.1` and a relative `.so` symlink for each |
 | `bin/virtax-gpu-run` | Run a command with the libraries. Add `--torch` before Python for the [PyTorch test](tests/torch.md) |
 | `bin/virtax-gpu-info` | Show the GPU. `--load-only` checks the libraries without a backend |
 | `bin/virtax-gpu-test` | Run the three examples and check their results |
 | `bin/runtime`, `bin/blas`, `bin/orrery` | CUDA runtime, cuBLAS and GLES2 examples |
 | `SHA256SUMS` | Digests of the files above. The symlinks are not listed |
 
-Each library has NVIDIA's SONAME, and the runtime and cuBLAS have its symbol versions. Each uses
-an `$ORIGIN` RPATH. This makes all six share the one session in the `libcuda.so.1` beside them,
+Each library except `libvirtax_torch` has NVIDIA's SONAME, and the runtime and cuBLAS have its symbol versions. Each uses
+an `$ORIGIN` RPATH. This makes them all share the one session in the `libcuda.so.1` beside them,
 even if another `libcuda` is on the search path. libstdc++ and libgcc are linked statically and
 hidden, so the guest needs only glibc 2.38 or later. Ubuntu 24.04 has 2.39. Installing also uses
 `sha256sum`, `realpath` and `mktemp`, which are in its base image.
@@ -105,6 +106,9 @@ builds only the guest side in `.build/vgpu`. Set `CUDA_HOME`, `CUDA_ARCH` (defau
 | `test-mixed` | Host GPU | Compare FP16 and BF16 products with native cuBLAS, check rejected requests and forked writes |
 | `test-lt` | Host GPU and CUDA PyTorch wheel | Check cuBLASLt bias, layout and replay behavior with [ordinary PyTorch layers](tests/mixed.md) |
 | `test-torch` | Host GPU and CUDA PyTorch wheel | Run [FP32 training](tests/torch.md) and a [mixed-precision transformer](tests/mixed.md) through the guest ABI. Set `TORCH_PYTHON` to the wheel’s Python interpreter |
+| `test-conv` | Host GPU and CUDA PyTorch wheel | Check [convolutions and a small CNN](tests/conv.md), and restore the backend between forward and backward |
+| `test-graphs` | Host GPU | Check deferred capture, replay, invalidation and ABI behavior |
+| `test-torch-graphs` | Host GPU and CUDA PyTorch wheel | Capture and replay a matrix product using the installed bundle layout |
 | `test-graphics` | Host GPU | The core targets in [graphics](graphics/README.md) |
 
 To run any program on the host through a private backend, without a VM, use the following.
@@ -115,3 +119,61 @@ python3 tests/run_backend.py .build/virtax-gpud .build/vgpu/bin/virtax-gpu-run .
 ```
 
 These tests do not cover vsock or a VM. Use `vx-gpu guest install MACHINE --test` for that.
+
+## CUDA stream capture
+
+Use an explicit stream and warm up kernels and library handles before capture.
+The guest supports one linear capture per context. It records packed kernel
+arguments, device copies, fills, and supported host-scalar cuBLAS scale, AXPY,
+GEMM and Lt matmul commands. Keep device allocations and modules alive through
+replay. Scalar values are copied at capture time. Device pointers keep their
+addresses and read current device data on each launch.
+
+Graph and executable handles own the recorded packets in guest RAM, so regular
+guest checkpoints include them. Destroying the original graph or capture stream
+does not release an executable's packets. Launch submits each packet through
+the existing backend validation and GPU copy-on-write paths, using the launch
+stream for kernels and BLAS. Copies and fills retain their synchronous transport
+semantics. A replay error stops submission and earlier work may have completed.
+There is no native graph upload or reduction in RPC count.
+
+Host transfers, stream synchronization, event joins and records, callbacks,
+stream-ordered allocation/free and nested launches invalidate capture on that
+stream. End the failed capture to clear it. The three capture modes enforce
+end-thread ownership except in relaxed mode. CUDA's full cross-thread unsafe
+API restrictions are absent. Independent streams and ordinary allocator
+bookkeeping remain eager. Graph editing, allocation nodes, device launch and
+multi-stream capture are unsupported. Auto-free and node-priority flags are
+accepted for PyTorch. There are no graph allocations or parallel ready nodes,
+and scheduling uses the replay stream's priority.
+
+Run these from worker/gpu. Each process uses a private Unix backend with a
+1024 MiB CUDA allocation limit.
+
+```sh
+make -j2 test-graphs
+make -j2 test-torch-graphs TORCH_PYTHON=/path/to/torch/python
+```
+
+### Fork a captured PyTorch graph
+
+Follow the [training fork procedure](tests/torch.md) with both
+`torch_cuda.py` and `torch_graphs.py` in the same guest directory. Run
+`torch_graphs.py` in place of `torch_cuda.py` with the same `--guest` and
+`--branch` arguments. The process writes `ready.json` after graph capture
+and waits for the VM to be forked before replay. Supply a different
+`scale` file in each VM as in the training example.
+
+After two replays each element must equal `16 * (scale + 2)**2 + 3`.
+Inputs of -1, 1 and 2 produce 19, 147 and 259 respectively. Compare
+the process nonce, PID and tensor addresses across the two copies of
+`done.json`. The outputs should differ while these three fields match.
+
+### Vulkan host diagnostic
+
+[tests/venus.c](tests/venus.c) includes standalone build instructions.
+It queries the Venus capability set and checks a Vulkan GPU fill through
+an opaque file descriptor shared between two logical devices on the host.
+This probe does not enable guest Vulkan or implement Vulkan snapshots.
+On the GB10 with driver 580.173.02 the coherent buffer check passed.
+The driver did not advertise DMA-BUF or sync FD support in this test.

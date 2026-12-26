@@ -22,7 +22,7 @@ async def run(server, command):
         (home / "bin/virtax-gpud").symlink_to(server)
         backend = Backend(PagePool())
         try:
-            path = await backend.start(home, home)
+            path = await backend.start(home, home, limit_mib=int(os.getenv("VGPU_TEST_MIB", "8192")))
             program = await asyncio.create_subprocess_exec(
                 *command, env={**os.environ, "VIRTAX_GPU_SOCKET": path}
             )
