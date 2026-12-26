@@ -20,6 +20,7 @@ use std::{
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::Path,
     sync::Arc,
+    time::Duration,
 };
 use tempfile::TempDir;
 use tokio::{sync::mpsc, task::spawn_blocking};
@@ -29,6 +30,7 @@ use tokio_util::io::{StreamReader, SyncIoBridge};
 const MAGIC: &[u8; 8] = b"VX64PT\x01\0";
 const BLOCK: usize = 1024 * 1024;
 const MAX_META: usize = 4 * BLOCK;
+const STALL: Duration = Duration::from_secs(120);
 
 struct Part {
     file: &'static str,
@@ -294,9 +296,20 @@ struct Download(mpsc::Sender<io::Result<Bytes>>);
 
 impl Write for Download {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.0
-            .blocking_send(Ok(Bytes::copy_from_slice(data)))
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        tokio::runtime::Handle::current()
+            .block_on(async {
+                self.0
+                    .send_timeout(Ok(Bytes::copy_from_slice(data)), STALL)
+                    .await
+            })
+            .map_err(|err| match err {
+                mpsc::error::SendTimeoutError::Timeout(_) => {
+                    io::Error::from(io::ErrorKind::TimedOut)
+                }
+                mpsc::error::SendTimeoutError::Closed(_) => {
+                    io::Error::from(io::ErrorKind::BrokenPipe)
+                }
+            })?;
         Ok(data.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -312,11 +325,19 @@ pub(super) async fn export(service: Arc<Service>, id: String) -> Result<Body> {
         .mutate(move |store| async move { Archive::open(&store, &id) })
         .await?;
     let (send, receive) = mpsc::channel(3);
-    spawn_blocking(move || {
-        let _permit = permit;
+    tokio::spawn(async move {
         let output = BufWriter::with_capacity(128 * 1024, Download(send.clone()));
-        if let Err(error) = archive.send(output) {
-            let _ = send.blocking_send(Err(io::Error::other(error)));
+        let sent = spawn_blocking(move || {
+            let _permit = permit;
+            archive.send(output)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|sent| sent);
+        if let Err(error) = sent {
+            // Keep this final send asynchronous. A stalled download should
+            // never tie up a blocking thread, even on worker shutdown.
+            let _ = send.send(Err(io::Error::other(error))).await;
         }
     });
     Ok(Body::from_stream(ReceiverStream::new(receive)))
@@ -370,8 +391,9 @@ pub(super) async fn import(
     let temp = catalog::stage(&service.store.home.join("points"))?;
     let data = body
         .into_data_stream()
-        .map(|result| result.map_err(io::Error::other));
-    let stream = SyncIoBridge::new(StreamReader::new(data));
+        .timeout(STALL)
+        .map(|result| result.map_err(io::Error::other)?.map_err(io::Error::other));
+    let stream = SyncIoBridge::new(StreamReader::new(Box::pin(data)));
     let incoming = spawn_blocking(move || {
         let _permit = permit;
         let point = Input {
