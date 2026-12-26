@@ -232,6 +232,67 @@ cudaError_t cudaMallocManaged(void **, size_t, unsigned) {
   return finish(cudaErrorNotSupported);
 }
 
+// Keep conditional managed-memory and pool paths loadable with eager ELF
+// binding. Protocol v1 has neither guest-page migration nor named pools.
+cudaError_t cudaMemAdvise(const void *, size_t, cudaMemoryAdvise, cudaMemLocation) {
+  return finish(cudaErrorNotSupported);
+}
+
+cudaError_t cudaMemPrefetchAsync(const void *, size_t, cudaMemLocation, unsigned, cudaStream_t) {
+  return finish(cudaErrorNotSupported);
+}
+
+cudaError_t cudaMemPrefetchAsync_ptsz(const void *p, size_t bytes, cudaMemLocation where,
+                                      unsigned flags, cudaStream_t stream) {
+  return cudaMemPrefetchAsync(p, bytes, where, flags, perThread(stream));
+}
+
+cudaError_t cudaStreamAttachMemAsync(cudaStream_t, void *, size_t, unsigned) {
+  return finish(cudaErrorNotSupported);
+}
+
+cudaError_t cudaStreamAttachMemAsync_ptsz(cudaStream_t stream, void *p, size_t bytes,
+                                         unsigned flags) {
+  return cudaStreamAttachMemAsync(perThread(stream), p, bytes, flags);
+}
+
+cudaError_t cudaDeviceGetDefaultMemPool(cudaMemPool_t *, int) {
+  return finish(cudaErrorNotSupported);
+}
+
+cudaError_t cudaDeviceGetMemPool(cudaMemPool_t *, int) {
+  return finish(cudaErrorNotSupported);
+}
+
+cudaError_t cudaDeviceSetMemPool(int, cudaMemPool_t) {
+  return finish(cudaErrorNotSupported);
+}
+
+cudaError_t cudaMemPoolCreate(cudaMemPool_t *, const cudaMemPoolProps *) {
+  return finish(cudaErrorNotSupported);
+}
+
+cudaError_t cudaMemPoolDestroy(cudaMemPool_t) { return finish(cudaErrorNotSupported); }
+
+cudaError_t cudaMemPoolTrimTo(cudaMemPool_t, size_t) { return finish(cudaErrorNotSupported); }
+
+cudaError_t cudaMemPoolGetAttribute(cudaMemPool_t, cudaMemPoolAttr, void *) {
+  return finish(cudaErrorNotSupported);
+}
+
+cudaError_t cudaMemPoolSetAttribute(cudaMemPool_t, cudaMemPoolAttr, void *) {
+  return finish(cudaErrorNotSupported);
+}
+
+cudaError_t cudaMallocFromPoolAsync(void **, size_t, cudaMemPool_t, cudaStream_t) {
+  return finish(cudaErrorNotSupported);
+}
+
+cudaError_t cudaMallocFromPoolAsync_ptsz(void **p, size_t bytes, cudaMemPool_t pool,
+                                         cudaStream_t stream) {
+  return cudaMallocFromPoolAsync(p, bytes, pool, perThread(stream));
+}
+
 cudaError_t cudaMallocAsync(void **out, size_t size, cudaStream_t stream) {
   if (!out)
     return finish(cudaErrorInvalidValue);

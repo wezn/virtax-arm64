@@ -40,6 +40,8 @@ static void driverLookup() {
   CUDA(cudaGetDriverEntryPointByVersion("cuMissingSymbol", &fn, CUDART_VERSION,
                                           cudaEnablePerThreadDefaultStream, &status));
   EXPECT(!fn && status == cudaDriverEntryPointSymbolNotFound);
+  int ordinal = 0;
+  CUDA(cudaSetValidDevices(&ordinal, 1));
   int access;
   CUDA(cudaDeviceCanAccessPeer(&access, 0, 0));
   EXPECT(!access);
@@ -196,12 +198,23 @@ static void memory() {
 }
 
 static void guestErrors() {
-  void *ptr;
+  void *ptr = nullptr;
   EXPECT(cudaMallocManaged(&ptr, 32) == cudaErrorNotSupported);
   EXPECT(cudaPeekAtLastError() == cudaErrorNotSupported);
   EXPECT(cudaGetLastError() == cudaErrorNotSupported);
   CUDA(cudaPeekAtLastError());
   EXPECT(cudaHostAlloc(&ptr, 32, cudaHostAllocMapped) == cudaErrorNotSupported);
+  cudaMemLocation location{cudaMemLocationTypeDevice, 0};
+  int host = 0;
+  EXPECT(cudaMemAdvise(&host, sizeof(host), cudaMemAdviseSetPreferredLocation, location) ==
+         cudaErrorNotSupported);
+  EXPECT(cudaMemPrefetchAsync(&host, sizeof(host), location, 0) == cudaErrorNotSupported);
+  cudaMemPool_t pool = nullptr;
+  EXPECT(cudaDeviceGetDefaultMemPool(&pool, 0) == cudaErrorNotSupported);
+  EXPECT(cudaMallocFromPoolAsync(&ptr, 32, pool, nullptr) == cudaErrorNotSupported);
+  EXPECT(!ptr);
+  size_t limit;
+  EXPECT(cudaDeviceGetLimit(&limit, cudaLimitStackSize) == cudaErrorUnsupportedLimit);
   EXPECT(cudaStreamBeginCapture(nullptr, cudaStreamCaptureModeGlobal) ==
          cudaErrorStreamCaptureUnsupported);
   EXPECT(cudaEventCreateWithFlags(nullptr, 0) == cudaErrorInvalidValue);

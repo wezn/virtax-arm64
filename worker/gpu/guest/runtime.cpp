@@ -390,6 +390,14 @@ cudaError_t cudaSetDevice(int ordinal) {
   return finish(activate(device, ctx));
 }
 
+cudaError_t cudaSetValidDevices(int *list, int count) {
+  // The only possible nonempty preference list is our single device.
+  if (count < 0 || count > 1 || (count && !list))
+    return finish(cudaErrorInvalidValue);
+  CUdevice device;
+  return finish(lookup(device, count ? list[0] : 0));
+}
+
 cudaError_t cudaDeviceReset() {
   CUcontext ctx;
   if (auto status = context(&ctx))
@@ -434,6 +442,22 @@ cudaError_t cudaDeviceReset() {
 }
 
 cudaError_t cudaDeviceSynchronize() { return call(cuCtxSynchronize); }
+
+cudaError_t cudaDeviceGetLimit(size_t *out, cudaLimit) {
+  return finish(out ? cudaErrorUnsupportedLimit : cudaErrorInvalidValue);
+}
+
+cudaError_t cudaDeviceSetLimit(cudaLimit, size_t) {
+  return finish(cudaErrorUnsupportedLimit);
+}
+
+cudaError_t cudaDeviceGetCacheConfig(cudaFuncCache *out) {
+  return finish(out ? cudaErrorNotSupported : cudaErrorInvalidValue);
+}
+
+cudaError_t cudaDeviceSetCacheConfig(cudaFuncCache) {
+  return finish(cudaErrorNotSupported);
+}
 
 cudaError_t cudaGetDeviceFlags(unsigned *flags) {
   if (!flags)
