@@ -16,7 +16,7 @@ export LD_LIBRARY_PATH
 if [ "$torch" = 1 ]; then
     # Some wheels use DT_RPATH to load their own CUDA runtime and cuBLAS.
     # Resolve those symbols through our guest libraries from process start.
-    LD_PRELOAD=$root/lib/libcuda.so.1:$root/lib/libcudart.so.13:$root/lib/libcublas.so.13${LD_PRELOAD:+:$LD_PRELOAD}
+    LD_PRELOAD=$root/lib/libcuda.so.1:$root/lib/libcudart.so.13:$root/lib/libcublas.so.13:$root/lib/libcublasLt.so.13${LD_PRELOAD:+:$LD_PRELOAD}
     # The host cuBLAS handle manages its own workspace.
     export LD_PRELOAD CUBLAS_WORKSPACE_CONFIG=:0:0
 fi

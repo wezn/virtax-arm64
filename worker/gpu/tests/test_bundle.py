@@ -12,7 +12,7 @@ sys.path.insert(0, str(GPU))
 from guest_install import read_bundle  # noqa: E402
 
 BUNDLE = Path(os.environ.get("VIRTAX_GPU_BUNDLE", GPU / ".build/vgpu"))
-OURS = {"libcuda.so.1", "libcudart.so.13", "libcublas.so.13", "libEGL.so.1", "libGLESv2.so.2"}
+OURS = {"libcuda.so.1", "libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13", "libEGL.so.1", "libGLESv2.so.2"}
 GLIBC = {"libc.so.6", "libm.so.6", "ld-linux-aarch64.so.1"}
 
 
@@ -65,6 +65,7 @@ class Bundle(unittest.TestCase):
             "libcuda.so.1": ("cu", "vxGpuCall"),
             "libcudart.so.13": ("cuda", "__cuda", "libcudart.so.13"),
             "libcublas.so.13": ("cublas", "libcublas.so.13"),
+            "libcublasLt.so.13": ("cublasLt", "libcublasLt.so.13"),
             "libEGL.so.1": ("egl",),
             "libGLESv2.so.2": ("gl", "vxGlControl", "vxGlCurrent"),
         }
@@ -73,7 +74,7 @@ class Bundle(unittest.TestCase):
             symbols = [line.split()[-1] for line in lines]
             self.assertGreater(len(symbols), 20, name)
             self.assertFalse([s for s in symbols if not s.startswith(allowed)], name)
-            if name in ("libcudart.so.13", "libcublas.so.13"):
+            if name in ("libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13"):
                 functions = [s for s in symbols if s != name]
                 self.assertTrue(all(s.endswith("@@" + name) for s in functions), name)
         driver = output("nm", "-D", "--defined-only", BUNDLE / "lib/libcuda.so.1")

@@ -74,10 +74,11 @@ enum class Op : u32 {
   BlasGemmEx,
   BlasGemmStridedBatchedEx,
   PriorityRange,
-  StreamPriority
+  StreamPriority,
+  BlasLtMatmul
 };
-constexpr Op LastOp = Op::StreamPriority;
-static_assert(static_cast<u32>(LastOp) == 40);
+constexpr Op LastOp = Op::BlasLtMatmul;
+static_assert(static_cast<u32>(LastOp) == 41);
 struct Header {
   u32 magic;
   Op op;

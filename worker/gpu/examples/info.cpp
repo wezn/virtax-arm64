@@ -38,8 +38,8 @@ int main(int argc, char **argv) {
     return 2;
   }
   void *driver = nullptr;
-  for (auto name : {"libEGL.so.1", "libGLESv2.so.2", "libcublas.so.13", "libcudart.so.13",
-                    "libcuda.so.1"}) {
+  for (auto name : {"libEGL.so.1", "libGLESv2.so.2", "libcublasLt.so.13", "libcublas.so.13",
+                    "libcudart.so.13", "libcuda.so.1"}) {
     driver = dlopen(name, RTLD_NOW | RTLD_LOCAL);
     if (!driver) {
       std::fprintf(stderr, "%s\n", dlerror());
