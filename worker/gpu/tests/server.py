@@ -171,6 +171,20 @@ class Server(unittest.TestCase):
             self.call(sock, 1, 6, SYNC, expected=INVALID)
             self.assertEqual(self.control()["sessions"], 0)
 
+    def test_owner_reap(self):
+        with self.running("--limit-mib", "4"), self.connect() as sock:
+            self.call(sock, 1, 1, OPEN)
+            for sid in range(2, 42):
+                self.call(sock, sid, 1, OPEN)
+                self.call(sock, sid, 2, NEW, words(MIB))
+                self.call(sock, sid, 0, CLOSE, b"x", INVALID)
+                self.call(sock, sid, 3, SYNC)
+                self.call(sock, sid, 0, CLOSE)
+                self.call(sock, sid, 0, CLOSE)
+                self.assertEqual(self.control()["allocated_bytes"], 0)
+            self.call(sock, 1, 2, SYNC)
+            self.assertEqual(self.control()["sessions"], 1)
+
     def test_replay_and_quota(self):
         with self.running("--limit-mib", "4"), self.connect() as sock:
             for sid in (1, 2, 3):
