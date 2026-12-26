@@ -1516,3 +1516,151 @@ CUresult cuGetErrorString(CUresult error, const char **out) {
   return *out ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
 }
 } // extern "C"
+
+extern "C" {
+// Legacy size-only queries have a narrower ABI. Never alias entry points
+// that would write a 64-bit device pointer into a 32-bit caller's storage.
+CUresult cuDeviceTotalMem(unsigned *bytes, CUdevice dev) {
+  if (!bytes)
+    return CUDA_ERROR_INVALID_VALUE;
+  size_t total;
+  auto result = cuDeviceTotalMem_v2(&total, dev);
+  if (result == CUDA_SUCCESS)
+    *bytes = std::min<size_t>(total, UINT_MAX);
+  return result;
+}
+
+CUresult cuMemGetInfo(unsigned *available, unsigned *total) {
+  size_t freeBytes, totalBytes;
+  auto result = cuMemGetInfo_v2(&freeBytes, &totalBytes);
+  if (result == CUDA_SUCCESS) {
+    if (available)
+      *available = std::min<size_t>(freeBytes, UINT_MAX);
+    if (total)
+      *total = std::min<size_t>(totalBytes, UINT_MAX);
+  }
+  return result;
+}
+
+CUresult cuMemAllocHost(void **out, unsigned bytes) { return cuMemAllocHost_v2(out, bytes); }
+
+// No v1 operations exist for these APIs. Keep commonly linked callers
+// loadable and let them detect the missing functionality at the call site.
+#define UNSUPPORTED(name, ...) CUresult name(__VA_ARGS__) { return CUDA_ERROR_NOT_SUPPORTED; }
+UNSUPPORTED(cuGetExportTable, const void **, const CUuuid *)
+UNSUPPORTED(cuDeviceGetDefaultMemPool, CUmemoryPool *, CUdevice)
+UNSUPPORTED(cuDeviceGetMemPool, CUmemoryPool *, CUdevice)
+UNSUPPORTED(cuMemAllocFromPoolAsync, CUdeviceptr *, size_t, CUmemoryPool, CUstream)
+UNSUPPORTED(cuCtxGetLimit, size_t *, CUlimit)
+UNSUPPORTED(cuCtxSetLimit, CUlimit, size_t)
+UNSUPPORTED(cuCtxGetCacheConfig, CUfunc_cache *)
+UNSUPPORTED(cuCtxSetCacheConfig, CUfunc_cache)
+UNSUPPORTED(cuCtxGetSharedMemConfig, CUsharedconfig *)
+UNSUPPORTED(cuCtxSetSharedMemConfig, CUsharedconfig)
+UNSUPPORTED(cuFuncSetAttribute, CUfunction, CUfunction_attribute, int)
+UNSUPPORTED(cuFuncSetCacheConfig, CUfunction, CUfunc_cache)
+UNSUPPORTED(cuFuncSetSharedMemConfig, CUfunction, CUsharedconfig)
+UNSUPPORTED(cuModuleGetFunctionCount, unsigned *, CUmodule)
+UNSUPPORTED(cuModuleEnumerateFunctions, CUfunction *, unsigned, CUmodule)
+UNSUPPORTED(cuPointerSetAttribute, const void *, CUpointer_attribute, CUdeviceptr)
+UNSUPPORTED(cuStreamBeginCapture, CUstream)
+UNSUPPORTED(cuStreamBeginCapture_v2, CUstream, CUstreamCaptureMode)
+UNSUPPORTED(cuStreamEndCapture, CUstream, CUgraph *)
+UNSUPPORTED(cuStreamAddCallback, CUstream, CUstreamCallback, void *, unsigned)
+UNSUPPORTED(cuLaunchHostFunc, CUstream, CUhostFn, void *)
+UNSUPPORTED(cuLaunchCooperativeKernelMultiDevice, CUDA_LAUNCH_PARAMS *, unsigned, unsigned)
+#undef UNSUPPORTED
+
+// All dispatch is serialized, so the per-thread stream variants may use
+// the same synchronous implementation. The header verifies each signature.
+#define ALIAS(name, target) \
+  __typeof__(target) name __attribute__((alias(#target), visibility("default")))
+ALIAS(cuCtxCreate, cuCtxCreate_v2);
+ALIAS(cuCtxDestroy, cuCtxDestroy_v2);
+ALIAS(cuCtxPushCurrent, cuCtxPushCurrent_v2);
+ALIAS(cuCtxPopCurrent, cuCtxPopCurrent_v2);
+ALIAS(cuDevicePrimaryCtxRelease, cuDevicePrimaryCtxRelease_v2);
+ALIAS(cuDevicePrimaryCtxReset, cuDevicePrimaryCtxReset_v2);
+ALIAS(cuDevicePrimaryCtxSetFlags, cuDevicePrimaryCtxSetFlags_v2);
+ALIAS(cuMemHostRegister, cuMemHostRegister_v2);
+ALIAS(cuStreamDestroy, cuStreamDestroy_v2);
+ALIAS(cuEventDestroy, cuEventDestroy_v2);
+ALIAS(cuEventElapsedTime, cuEventElapsedTime_v2);
+#define PTDS(name) ALIAS(name##_ptds, name)
+#define PTSZ(name) ALIAS(name##_ptsz, name)
+PTDS(cuMemcpy);
+PTDS(cuMemcpyHtoD_v2);
+PTDS(cuMemcpyDtoH_v2);
+PTDS(cuMemcpyDtoD_v2);
+PTDS(cuMemcpy2D_v2);
+PTDS(cuMemcpy2DUnaligned_v2);
+PTDS(cuMemcpy3D_v2);
+PTSZ(cuMemcpyAsync);
+PTSZ(cuMemcpyHtoDAsync_v2);
+PTSZ(cuMemcpyDtoHAsync_v2);
+PTSZ(cuMemcpyDtoDAsync_v2);
+PTSZ(cuMemcpy2DAsync_v2);
+PTSZ(cuMemcpy3DAsync_v2);
+PTDS(cuMemsetD8_v2);
+PTDS(cuMemsetD16_v2);
+PTDS(cuMemsetD32_v2);
+PTDS(cuMemsetD2D8_v2);
+PTDS(cuMemsetD2D16_v2);
+PTDS(cuMemsetD2D32_v2);
+PTSZ(cuMemsetD8Async);
+PTSZ(cuMemsetD16Async);
+PTSZ(cuMemsetD32Async);
+PTSZ(cuMemsetD2D8Async);
+PTSZ(cuMemsetD2D16Async);
+PTSZ(cuMemsetD2D32Async);
+PTSZ(cuMemAllocAsync);
+PTSZ(cuMemFreeAsync);
+PTSZ(cuMemAllocFromPoolAsync);
+PTSZ(cuStreamGetCtx);
+PTSZ(cuStreamGetCtx_v2);
+PTSZ(cuStreamGetDevice);
+PTSZ(cuStreamGetFlags);
+PTSZ(cuStreamGetId);
+PTSZ(cuStreamGetPriority);
+PTSZ(cuStreamWaitEvent);
+PTSZ(cuStreamQuery);
+PTSZ(cuStreamSynchronize);
+PTSZ(cuStreamIsCapturing);
+PTSZ(cuStreamBeginCapture);
+PTSZ(cuStreamBeginCapture_v2);
+PTSZ(cuStreamEndCapture);
+PTSZ(cuStreamAddCallback);
+PTSZ(cuEventRecord);
+PTSZ(cuEventRecordWithFlags);
+PTSZ(cuLaunchHostFunc);
+PTSZ(cuLaunchKernel);
+PTSZ(cuLaunchKernelEx);
+PTSZ(cuLaunchCooperativeKernel);
+#undef PTSZ
+#undef PTDS
+#undef ALIAS
+} // extern "C"
+
+#include "driver_proc.hpp"
+
+extern "C" {
+CUresult cuGetProcAddress_v2(const char *name, void **out, int version, cuuint64_t flags,
+                             CUdriverProcAddressQueryResult *status) {
+  if (!name || !out || version < 0 || version > CUDA_VERSION ||
+      flags & ~cuuint64_t(CU_GET_PROC_ADDRESS_LEGACY_STREAM |
+                          CU_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM))
+    return CUDA_ERROR_INVALID_VALUE;
+  auto state = lookupProcedure(name, *out, version,
+                               flags & CU_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM);
+  if (status)
+    *status = state;
+  return CUDA_SUCCESS;
+}
+
+CUresult cuGetProcAddress(const char *name, void **out, int version, cuuint64_t flags) {
+  auto result = cuGetProcAddress_v2(name, out, version, flags, nullptr);
+  if (result != CUDA_SUCCESS)
+    return result;
+  return *out ? CUDA_SUCCESS : CUDA_ERROR_NOT_FOUND;
+}
+} // extern "C"
