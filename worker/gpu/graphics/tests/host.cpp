@@ -78,6 +78,9 @@ int main(int argc, char **argv) {
   valid(buffer != 0);
   issue(source, request(Cmd::Bind, {u32(Kind::Buffer), GL_ARRAY_BUFFER, buffer}));
   issue(source, request(Cmd::BufferData, {GL_ARRAY_BUFFER, 12, GL_STATIC_DRAW, 1, 2, 3}));
+  issue(source, request(Cmd::BufferData, {GL_ARRAY_BUFFER, MaxBuffers + 1, GL_STATIC_DRAW}),
+        GL_OUT_OF_MEMORY);
+  valid(issue(source, request(Cmd::Error)) == GL_OUT_OF_MEMORY);
   issue(source, request(Cmd::BufferSubData, {GL_ARRAY_BUFFER, 4, 10, 0}), GL_INVALID_VALUE);
   issue(source, request(Cmd::Bind, {u32(Kind::Texture), GL_TEXTURE_2D, buffer}),
         GL_INVALID_OPERATION);
@@ -96,19 +99,44 @@ int main(int argc, char **argv) {
     valid(issue(*ctx, request(Cmd::GetBuffer, {GL_ARRAY_BUFFER, GL_BUFFER_SIZE})) == 12);
   }
 
-  // A syntactically valid, freshly checksummed file with a wrong pixel digest
-  // must fail without replacing the live context.
-  {
-    In input(path);
-    Bytes data(input.left);
-    input.raw(data.data(), data.size());
-    data.back() ^= 1;
+  // Change individual fields and recompute the outer checksum. Restore must
+  // reject semantic mismatches before replacing a live context.
+  In input(path);
+  Bytes data(input.left);
+  input.raw(data.data(), data.size());
+  auto corrupt = [&](View field) {
+    valid(!field.empty());
+    Bytes bad = data;
+    bad[field.data() - data.data()] ^= 0x80;
     Out output(path);
-    output.raw(data.data(), data.size());
+    output.raw(bad.data(), bad.size());
     output.finish();
+    rejected([&] { load(left, path); });
+    valid(pixel(left) == 0xffff0000);
+  };
+  Reader fields(data);
+  corrupt(fields.take(sizeof(u64))); // ABI
+  valid(fields.get() == 1);
+  corrupt(fields.take(fields.get())); // NVIDIA renderer/version
+  fields.get();                       // width
+  fields.get();                       // height
+  corrupt(fields.take(sizeof(u64)));  // pending GL error
+  auto count = fields.get();
+  bool changedName = false;
+  for (u64 i = 0; i < count; ++i) {
+    Reader entry(fields.take(fields.get()));
+    valid(entry.u() == Protocol);
+    auto command = entry.take(sizeof(u32));
+    auto reply = fields.take(fields.get());
+    if (Cmd(Reader(command).u()) == Cmd::Generate) {
+      corrupt(command); // unknown opcode
+      corrupt(reply);   // different virtual name
+      changedName = true;
+    }
   }
-  rejected([&] { load(left, path); });
-  valid(pixel(left) == 0xffff0000);
+  valid(changedName);
+  corrupt(fields.take(32)); // default framebuffer digest
+  fields.end();
   issue(left, request(Cmd::Stop));
   issue(right, request(Cmd::Stop));
 
