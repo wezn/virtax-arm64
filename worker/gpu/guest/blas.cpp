@@ -22,6 +22,9 @@ uintptr_t nextHandle = 0xB1A500000000ULL;
 State &lookup(cublasHandle_t h) {
   auto it = handles.find(h);
   require(it != handles.end(), CUBLAS_STATUS_NOT_INITIALIZED);
+  unsigned long long id;
+  check(cuCtxGetId(it->second.context, &id));
+  require(id == it->second.contextId, CUBLAS_STATUS_NOT_INITIALIZED);
   return it->second;
 }
 
@@ -85,9 +88,6 @@ State state(cublasHandle_t h) {
     s = lookup(h);
   }
   require(current() == s.context, CUBLAS_STATUS_NOT_INITIALIZED);
-  unsigned long long id;
-  check(cuCtxGetId(s.context, &id));
-  require(id == s.contextId, CUBLAS_STATUS_NOT_INITIALIZED);
   s.validateStream(s.stream);
   return s;
 }

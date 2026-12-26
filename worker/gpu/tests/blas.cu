@@ -166,5 +166,17 @@ int main(int argc, char **argv) {
   CHECK(cudaFree(x));
   CHECK(cudaFree(y));
   CHECK(cudaFree(z));
+  if (guest) {
+    // A reset can reactivate the same context address with a new lifetime.
+    CHECK(cublasCreate(&h));
+    CHECK(cudaDeviceReset());
+    CHECK(cudaFree(nullptr));
+    EXPECT(cublasGetVersion(h, &version) == CUBLAS_STATUS_NOT_INITIALIZED);
+    EXPECT(cublasSscal(h, 0, nullptr, nullptr, 1) == CUBLAS_STATUS_NOT_INITIALIZED);
+    CHECK(cublasDestroy(h));
+    CHECK(cublasCreate(&h));
+    CHECK(cublasGetVersion(h, &version));
+    CHECK(cublasDestroy(h));
+  }
   std::puts("Verified cuBLAS scalar modes, vector strides, GEMV and batched GEMM");
 }
