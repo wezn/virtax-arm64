@@ -141,6 +141,8 @@ pub enum Unresizable {
 }
 
 pub struct Vm {
+    /// Only GPU machines have to stop a device before acknowledging pause.
+    gpu: Option<UnboundedSender<Ending>>,
     processors: Processors,
     root: Arc<Mutex<pci::Root>>,
     serial: Arc<Mutex<serial::Port>>,
@@ -1223,6 +1225,18 @@ impl Built {
         if matches!(wanted, Wanted::Pause) {
             maker.joins.hold();
         }
+        let gpu = {
+            let mut root = lock(&root);
+            if let Some(gpu) = root.gpu() {
+                if wanted == Wanted::Run {
+                    gpu.thaw();
+                    anyhow::ensure!(!gpu.lost(), "the GPU cannot resume");
+                }
+                Some(endings.clone())
+            } else {
+                None
+            }
+        };
         gate.set(wanted);
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
         steps.mark("started");
@@ -1290,6 +1304,7 @@ impl Built {
         steps.mark("told");
         steps.log(how.said());
         Ok(Vm {
+            gpu,
             paused_us: std::sync::atomic::AtomicU64::new(0),
             processors,
             root,
@@ -1588,6 +1603,20 @@ impl Vm {
         let started = std::time::Instant::now();
         self.maker.joins.hold();
         let paused = self.processors.pause();
+        // The worker can request a renderer checkpoint as soon as pause
+        // returns, before it asks the VMM to serialize the machine.
+        if paused == vcpu::Paused::Whole
+            && let Some(endings) = &self.gpu
+        {
+            let result = lock(&self.root)
+                .gpu()
+                .context("missing GPU")
+                .and_then(|gpu| gpu.quiesce());
+            if let Err(error) = result {
+                let _ = endings.send(Ending::Crash(format!("cannot pause the GPU: {error:#}")));
+                return vcpu::Paused::Ended;
+            }
+        }
         self.paused_us.store(
             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
@@ -1606,12 +1635,7 @@ impl Vm {
     /// cannot be had back, and the machine stays paused.
     pub fn resume(&self) -> Result<(), Vec<String>> {
         self.maker.joins.let_go();
-        let lost = {
-            let mut root = lock(&self.root);
-            root.thaw();
-            root.repair_lost();
-            root.lost()
-        };
+        let lost = lock(&self.root).resume();
         if !lost.is_empty() {
             self.maker.joins.hold();
             return Err(lost);
@@ -1625,7 +1649,11 @@ impl Vm {
         Ok(())
     }
 
-    /// The blocks whose link went down and that could not be had back.
+    pub fn gpu_lost(&self) -> bool {
+        self.gpu.is_some() && lock(&self.root).gpu().is_some_and(|gpu| gpu.lost())
+    }
+
+    /// Devices that could not be resumed.
     pub fn lost(&self) -> Vec<String> {
         lock(&self.root).lost()
     }

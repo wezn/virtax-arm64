@@ -799,6 +799,10 @@ impl Transport {
                 }
                 Err(error) => return Err(error),
             }
+        } else if self.label.kind == saved::Kind::Gpu {
+            // Even a GPU with no active queues needs its live renderer to
+            // checkpoint. Keep any positions recorded at pause unchanged.
+            self.backend.quiesce()?;
         }
         Ok(())
     }
@@ -1051,12 +1055,17 @@ impl Transport {
         }
         self.unusable = self.status & (DRIVER_OK | NEEDS_RESET) == DRIVER_OK | NEEDS_RESET
             && self.queues_from(Activated::FromState, &positions).is_err();
-        if self.running() {
+        if self.running() && self.label.kind == saved::Kind::Gpu {
+            // A restored machine may stay paused. Validate the rings now,
+            // but leave pending commands untouched until it actually runs.
+            let queues = self.queues_from(Activated::FromState, &positions)?;
+            for (active, position) in queues.iter().zip(&positions) {
+                gpu::validate(&self.memory, active.as_ref().map(|a| &a.queue), *position)?;
+            }
+            self.held = Some(positions);
+        } else if self.running() {
             match self.start(Activated::FromState, &positions) {
                 Ok(()) => {}
-                Err(Unstarted::Queues(error)) if self.label.kind == saved::Kind::Gpu => {
-                    return Err(error.context("cannot restore the GPU queues"));
-                }
                 // Queues the driver set that cannot be taken up (as a driver
                 // could set them before writes were ignored once it started)
                 // leave the device needing a reset, and the machine comes back:

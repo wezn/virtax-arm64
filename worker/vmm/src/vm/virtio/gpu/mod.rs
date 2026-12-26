@@ -153,6 +153,33 @@ impl Drop for Gpu {
     }
 }
 
+/// A synchronous queue can only be saved between requests. Resuming
+/// elsewhere could repeat a command already in the renderer checkpoint.
+pub(super) fn validate(
+    memory: &GuestMemoryMmap,
+    queue: Option<&Queue>,
+    position: Option<Position>,
+) -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering::Acquire;
+    if let Some(queue) = queue {
+        let used = queue.used_idx(memory, Acquire)?.0;
+        ensure!(
+            position == Some(Position::settled(used)),
+            "inconsistent saved GPU queue position"
+        );
+        ensure!(
+            queue.avail_idx(memory, Acquire)?.0.wrapping_sub(used) <= queue.size(),
+            "invalid saved GPU ring"
+        );
+    } else {
+        ensure!(
+            position.is_none(),
+            "disabled GPU queue has a saved position"
+        );
+    }
+    Ok(())
+}
+
 fn run(
     renderer: &mut Renderer,
     mut activation: Activation,

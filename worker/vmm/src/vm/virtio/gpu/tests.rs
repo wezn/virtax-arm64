@@ -266,3 +266,73 @@ fn invalid_descriptors_never_reach_the_renderer() {
     }
     assert_eq!(fs::read(dir.path().join("ops")).unwrap(), [0]);
 }
+
+#[test]
+fn restore_requires_a_settled_position_matching_the_guest_ring() {
+    let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 65536)]).unwrap();
+    let mock = MockSplitQueue::new(&memory, 16);
+    let queue: Queue = mock.create_queue().unwrap();
+    mock.used().idx().store(u16::MAX);
+    mock.avail().idx().store(1);
+    let position = Some(Position::settled(u16::MAX));
+    validate(&memory, Some(&queue), position).unwrap();
+    assert!(validate(&memory, Some(&queue), None).is_err());
+    assert!(validate(&memory, None, position).is_err());
+    assert!(validate(&memory, Some(&queue), Some(Position::settled(0))).is_err());
+    assert!(
+        validate(
+            &memory,
+            Some(&queue),
+            Some(Position {
+                next_avail: 0,
+                next_used: u16::MAX
+            })
+        )
+        .is_err()
+    );
+    mock.avail().idx().store(16);
+    assert!(validate(&memory, Some(&queue), position).is_err());
+}
+
+#[test]
+fn renderer_rejects_the_wrong_file_or_map_before_launch() {
+    let (gpu, memory, dir) = device();
+    drop(gpu);
+    let binary = dir.path().join("fake");
+    let start = |backing: &Backing, memory| Renderer::start(&binary, dir.path(), backing, memory);
+    assert!(start(&Backing::Plain, &memory).is_err());
+    let wrong = Backing::File(Arc::new(tempfile::tempfile().unwrap()));
+    assert!(start(&wrong, &memory).is_err());
+    let file = File::open(dir.path().join("ram.raw")).unwrap();
+    let ram = Backing::File(Arc::new(file));
+    let plain = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 65536)]).unwrap();
+    assert!(start(&ram, &plain).is_err());
+    assert!(Renderer::start(std::path::Path::new("fake"), dir.path(), &ram, &memory).is_err());
+    assert_eq!(fs::read(dir.path().join("ops")).unwrap(), [0]);
+}
+
+#[test]
+fn disconnect_while_waiting_for_a_kick_ends_the_machine() {
+    let (mut gpu, memory, _dir) = device();
+    let (endings, mut events) = tokio::sync::mpsc::unbounded_channel();
+    gpu.endings = endings;
+    let socket = lock(&gpu.renderer).socket.try_clone().unwrap();
+    gpu.activate(Activation {
+        activated: Activated::ByDriver,
+        memory,
+        features: gpu.features(),
+        queues: vec![None, None],
+    })
+    .unwrap();
+    socket.shutdown(std::net::Shutdown::Both).unwrap();
+    let since = Instant::now();
+    loop {
+        if let Ok(event) = events.try_recv() {
+            assert!(matches!(event, vm::Ending::Crash(_)));
+            break;
+        }
+        assert!(since.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(gpu.quiesce().is_err());
+}
