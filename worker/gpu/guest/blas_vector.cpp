@@ -97,6 +97,7 @@ void scale(const State &s, int n, float alpha, const void *x, int incx) {
 } // namespace vx::blas
 
 using namespace vx::blas;
+#pragma GCC visibility push(default)
 extern "C" {
 #define DEFINE_VECTOR_API(I, suffix)                                                           \
 cublasStatus_t cublasSscal_v2##suffix(cublasHandle_t h, I n, const float *a, float *x, I dx) {    \
@@ -181,3 +182,4 @@ DEFINE_TRANSFER_API(Set, cudaMemcpyHostToDevice, int64_t, _64)
 DEFINE_TRANSFER_API(Get, cudaMemcpyDeviceToHost, int64_t, _64)
 #undef DEFINE_TRANSFER_API
 } // extern "C"
+#pragma GCC visibility pop

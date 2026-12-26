@@ -5,10 +5,6 @@
 #include <new>
 #include <utility>
 
-// Driver capabilities with no dedicated v1 request.
-#pragma weak cuCtxGetStreamPriorityRange
-#pragma weak cuGetErrorString
-
 namespace {
 using namespace vx::rt;
 thread_local cudaError_t lastError = cudaSuccess;
@@ -117,6 +113,7 @@ CUresult vx::rt::context(CUcontext *current) {
   return CUDA_SUCCESS;
 }
 
+#pragma GCC visibility push(default)
 extern "C" {
 cudaError_t cudaGetLastError() {
   return std::exchange(lastError, cudaSuccess);
@@ -284,8 +281,7 @@ const char *cudaGetErrorString(cudaError_t error) {
   case cudaErrorInvalidDeviceFunction: return "invalid device function";
   default:
     const char *message = nullptr;
-    if (cuGetErrorString)
-      cuGetErrorString(static_cast<CUresult>(error), &message);
+    cuGetErrorString(static_cast<CUresult>(error), &message);
     return message ? message : cudaGetErrorName(error);
   }
 }
@@ -381,8 +377,6 @@ cudaError_t cudaSetDeviceFlags(unsigned flags) {
 }
 
 cudaError_t cudaDeviceGetStreamPriorityRange(int *least, int *greatest) {
-  if (!cuCtxGetStreamPriorityRange)
-    return finish(cudaErrorNotSupported);
   return call(cuCtxGetStreamPriorityRange, least, greatest);
 }
 
@@ -500,7 +494,9 @@ cudaError_t cudaChooseDevice(int *device, const cudaDeviceProp *properties) {
   return finish(lookup(*device, 0));
 }
 } // extern "C"
+#pragma GCC visibility pop
 
+#pragma GCC visibility push(default)
 extern "C" {
 cudaError_t cudaStreamCreateWithPriority(cudaStream_t *stream, unsigned flags, int priority) {
   if (!stream || (flags & ~cudaStreamNonBlocking))
@@ -656,3 +652,4 @@ cudaError_t cudaStreamEndCapture_ptsz(cudaStream_t stream, cudaGraph_t *graph) {
   return cudaStreamEndCapture(perThread(stream), graph);
 }
 } // extern "C"
+#pragma GCC visibility pop

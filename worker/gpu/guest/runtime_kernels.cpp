@@ -165,6 +165,7 @@ void vx::rt::forgetModules(CUcontext ctx) {
     binary.modules.erase(ctx);
 }
 
+#pragma GCC visibility push(default)
 extern "C" {
 void **__cudaRegisterFatBinary(void *wrapper) try {
   auto *fatbin = static_cast<const __fatBinC_Wrapper_t *>(wrapper);
@@ -418,3 +419,4 @@ cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
   return cudaOccupancyMaxActiveBlocksPerMultiprocessor(out, host, threads, shared);
 }
 } // extern "C"
+#pragma GCC visibility pop

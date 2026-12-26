@@ -166,6 +166,7 @@ cublasStatus_t gemv(cublasHandle_t h, cublasOperation_t op, int64_t m, int64_t n
 }
 } // namespace
 
+#pragma GCC visibility push(default)
 extern "C" {
 cublasStatus_t cublasSgemm_v2(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,
     int m, int n, int k, const float *alpha, const float *a, int lda, const float *b, int ldb,
@@ -298,3 +299,4 @@ cublasStatus_t cublasSgemv_v2_64(cublasHandle_t h, cublasOperation_t op, int64_t
   return gemv(h, op, m, n, alpha, a, lda, x, dx, beta, y, dy);
 }
 } // extern "C"
+#pragma GCC visibility pop

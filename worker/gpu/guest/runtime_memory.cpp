@@ -2,14 +2,6 @@
 
 #include <cstdint>
 
-// Pinned host allocations and registrations are local driver facilities.
-// Keep the runtime usable with a guest driver that only offers device memory.
-#pragma weak cuMemHostAlloc
-#pragma weak cuMemFreeHost
-#pragma weak cuMemHostRegister_v2
-#pragma weak cuMemHostUnregister
-#pragma weak cuMemHostGetFlags
-
 namespace {
 using namespace vx::rt;
 
@@ -186,6 +178,7 @@ cudaError_t fill3D(Transfer transfer, cudaPitchedPtr ptr, int value, cudaExtent 
 }
 } // namespace
 
+#pragma GCC visibility push(default)
 extern "C" {
 cudaError_t cudaMemGetInfo(size_t *free, size_t *total) {
   size_t unused;
@@ -269,8 +262,6 @@ cudaError_t cudaHostAlloc(void **out, size_t bytes, unsigned flags) {
     return finish(cudaErrorInvalidValue);
   if (flags & cudaHostAllocMapped)
     return finish(cudaErrorNotSupported);
-  if (!cuMemHostAlloc)
-    return finish(cudaErrorNotSupported);
   return call(cuMemHostAlloc, out, bytes, flags);
 }
 
@@ -281,8 +272,6 @@ cudaError_t cudaMallocHost(void **out, size_t bytes) {
 cudaError_t cudaFreeHost(void *ptr) {
   if (!ptr)
     return cudaSuccess;
-  if (!cuMemFreeHost)
-    return finish(cudaErrorNotSupported);
   return call(cuMemFreeHost, ptr);
 }
 
@@ -292,14 +281,10 @@ cudaError_t cudaHostRegister(void *ptr, size_t bytes, unsigned flags) {
     return finish(cudaErrorInvalidValue);
   if (flags & (cudaHostRegisterMapped | cudaHostRegisterIoMemory))
     return finish(cudaErrorNotSupported);
-  if (!cuMemHostRegister)
-    return finish(cudaErrorNotSupported);
   return call(cuMemHostRegister, ptr, bytes, flags);
 }
 
 cudaError_t cudaHostUnregister(void *ptr) {
-  if (!cuMemHostUnregister)
-    return finish(cudaErrorNotSupported);
   return call(cuMemHostUnregister, ptr);
 }
 
@@ -308,8 +293,6 @@ cudaError_t cudaHostGetDevicePointer(void **, void *, unsigned) {
 }
 
 cudaError_t cudaHostGetFlags(unsigned *flags, void *ptr) {
-  if (!cuMemHostGetFlags)
-    return finish(cudaErrorNotSupported);
   return call(cuMemHostGetFlags, flags, ptr);
 }
 
@@ -489,3 +472,4 @@ cudaError_t cudaMemcpyFromSymbolAsync_ptsz(void *dst, const void *symbol, size_t
   return cudaMemcpyFromSymbolAsync(dst, symbol, bytes, offset, kind, perThread(stream));
 }
 } // extern "C"
+#pragma GCC visibility pop

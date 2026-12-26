@@ -140,6 +140,7 @@ void send(Op op, const Packet &packet, float *reply) {
 } // namespace vx::blas
 
 using namespace vx::blas;
+#pragma GCC visibility push(default)
 extern "C" {
 cublasStatus_t cublasCreate(cublasHandle_t *out) {
   return guarded([&] {
@@ -275,3 +276,4 @@ cublasStatus_t cublasSetWorkspace(cublasHandle_t h, void *workspace, size_t byte
   });
 }
 } // extern "C"
+#pragma GCC visibility pop
