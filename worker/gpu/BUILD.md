@@ -1,0 +1,114 @@
+# Build and use the GPU guest bundle
+
+This directory builds two things for Linux ARM64.
+
+* `virtax-gpud`, the backend that runs on the NVIDIA host, one process per machine.
+* A guest bundle with Virtax's own `libcuda`, `libcudart`, `libcublas`, `libEGL` and
+  `libGLESv2`. They forward calls to the backend over vsock. The bundle contains no NVIDIA
+  driver or library files.
+
+**Use this for trusted guests only.** A guest on a `--vgpu` network submits native GPU work to
+the host. See [protocol.md](protocol.md).
+
+## Install in a machine
+
+Install the GPU profile with `worker/local/install --gpu` and start it. Then create a machine
+from a glibc image on a `--vgpu` network. Alpine and other musl images cannot load the libraries.
+
+```sh
+vx-gpu network create --name trusted --vgpu
+vx-gpu disk from-image docker.io/library/ubuntu:24.04 --name gpu-boot
+vx-gpu machine create gpu-boot --name gpu --memory 2G --cpus 4 --net eth0=trusted \
+  --command /bin/sh --command -c -- 'trap "exit 0" TERM INT; while :; do sleep 86400 & wait "$!"; done'
+vx-gpu guest install gpu --test
+```
+
+`guest install MACHINE` copies the bundle to `/opt/virtax-gpu` in the guest. `--test` then runs
+the examples there and returns their exit status. Nothing is installed in a guest unless you
+run this command. Without `--test` it does not contact the GPU.
+
+The command exits with zero only if the new bundle is in place. It refuses a machine that is not
+running or that the worker does not report on a `--vgpu` network, before anything is copied. It
+checks the host files against `SHA256SUMS`, copies them to a new directory beside
+`/opt/virtax-gpu`, checks them again in the guest, loads every library, and only then replaces an
+earlier bundle. An earlier bundle stays in place if a step fails. Another directory or symlink at
+that path is never replaced. Programs already running keep the libraries they loaded. Guest output
+from these steps is discarded. Only exit statuses are used.
+
+To remove the bundle, run `vx-gpu exec gpu -- rm -rf /opt/virtax-gpu`.
+
+## Run programs in the guest
+
+```sh
+vx-gpu exec gpu -- /opt/virtax-gpu/bin/virtax-gpu-info
+vx-gpu exec gpu -- /opt/virtax-gpu/bin/virtax-gpu-run ./my-program --option
+vx-gpu exec gpu -- /opt/virtax-gpu/bin/orrery /tmp/orrery.ppm 180 100
+vx-gpu machine fs read gpu /tmp/orrery.ppm --output orrery.ppm
+```
+
+`virtax-gpu-run` puts the bundle first in `LD_LIBRARY_PATH` and replaces itself with your command.
+Child processes inherit the setting. To set it for a shell or a service, export
+`LD_LIBRARY_PATH=/opt/virtax-gpu/lib`.
+
+Build CUDA programs with `nvcc --cudart shared`. By default `nvcc` links its own static runtime,
+which this bundle does not support. Such a program fails with
+`cudaErrorCallRequiresNewerDriver`. Programs that link `-lcublas -lcudart` or `-lEGL -lGLESv2` on the
+host run unchanged. The supported calls are a subset, described in
+[graphics/README.md](graphics/README.md) for EGL and GLES2.
+
+## Layout
+
+The staged directory and the guest directory have the same layout.
+
+| Path | Contents |
+| --- | --- |
+| `lib/` | `libcuda.so.1`, `libcudart.so.13`, `libcublas.so.13`, `libEGL.so.1`, `libGLESv2.so.2` and a relative `.so` symlink for each |
+| `bin/virtax-gpu-run` | Run a command with the libraries |
+| `bin/virtax-gpu-info` | Show the GPU. `--load-only` checks the libraries without a backend |
+| `bin/virtax-gpu-test` | Run the three examples and check their results |
+| `bin/runtime`, `bin/blas`, `bin/orrery` | CUDA runtime, cuBLAS and GLES2 examples |
+| `SHA256SUMS` | Digests of the files above. The symlinks are not listed |
+
+Each library has NVIDIA's SONAME, and the runtime and cuBLAS have its symbol versions. Each uses
+an `$ORIGIN` RPATH. This makes all five share the one session in the `libcuda.so.1` beside them,
+even if another `libcuda` is on the search path. libstdc++ and libgcc are linked statically and
+hidden, so the guest needs only glibc 2.38 or later. Ubuntu 24.04 has 2.39. Installing also uses
+`sha256sum`, `realpath` and `mktemp`, which are in its base image.
+
+## Build
+
+On Ubuntu 24.04 ARM64 you need GCC 13, make, Python 3.11 or later, the CUDA 13 toolkit
+in `/usr/local/cuda`, OpenSSL and zstd development files, and the NVIDIA driver with its
+EGL and GLES libraries. The host uses cuBLAS and the toolkit's static PTX compiler
+(`libnvptxcompiler_static.a`). If the Khronos headers are missing, the build downloads
+three Ubuntu packages with `apt-get download` and extracts them below `graphics/.build`
+without installing them.
+
+```sh
+make -C worker/gpu -j4
+make -C worker/gpu install DESTDIR=/absolute/staging/bin
+```
+
+`install` is what `worker/local/install --gpu` calls. It writes `virtax-gpud`, `keeper.py`,
+`guest_install.py` and `vgpu/` to `DESTDIR`, and replaces an existing `vgpu/` there. `make bundle`
+builds only the guest side in `.build/vgpu`. Set `CUDA_HOME`, `CUDA_ARCH` (default `sm_121`),
+`CXX`, `CXXFLAGS` or `BUILD` to change the build.
+
+## Test
+
+| Target | Needs | Checks |
+| --- | --- | --- |
+| `test` | CUDA toolkit | Guest driver against a local peer, page keeper, bundle contents, and installation into a directory that stands in for a guest |
+| `test-python` | Python 3.11 | The keeper and installation tests only |
+| `test-native` | Host GPU | The examples on NVIDIA's libraries, then the guest runtime and cuBLAS on NVIDIA's driver |
+| `test-backend` | Host GPU | The backend tests, then the bundle and the driver, runtime, cuBLAS and Thrust tests through a private `virtax-gpud`. Compares the final orrery image with a native render |
+| `test-graphics` | Host GPU | The core targets in [graphics](graphics/README.md) |
+
+To run any program on the host through a private backend, without a VM, use the following.
+
+```sh
+cd worker/gpu
+python3 tests/run_backend.py .build/virtax-gpud .build/vgpu/bin/virtax-gpu-run ./my-program
+```
+
+These tests do not cover vsock or a VM. Use `vx-gpu guest install MACHINE --test` for that.
