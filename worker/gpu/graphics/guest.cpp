@@ -112,6 +112,20 @@ template <class T, class... Args> void get(T *data, u32 maximum, Cmd cmd, Args..
   });
 }
 
+void uploadRange(GLenum target, u32 offset, u32 size, const void *data) {
+  auto cursor = static_cast<const Byte *>(data);
+  do {
+    auto chunk = std::min(size, Transfer);
+    auto request = message(Cmd::BufferSubData, target, chunk, offset);
+    request.raw(cursor, chunk);
+    send(request);
+    offset += chunk;
+    size -= chunk;
+    if (chunk)
+      cursor += chunk;
+  } while (size);
+}
+
 void generate(Kind kind, GLsizei n, GLuint *ids) {
   invoke([&] {
     check(n >= 0 && (ids || !n));
@@ -229,19 +243,25 @@ void glBindBuffer(GLenum target, GLuint id) {
 void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage) {
   invoke([&] {
     check(size >= 0);
-    check(size <= Transfer, GL_OUT_OF_MEMORY);
+    check(size <= MaxBuffers, GL_OUT_OF_MEMORY);
     auto request = message(Cmd::BufferData, target, size, usage);
-    if (data)
+    if (data && size <= Transfer)
       request.raw(data, size);
     send(request);
+    if (data && size > Transfer)
+      uploadRange(target, 0, size, data);
   });
 }
 void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data) {
   invoke([&] {
-    check(offset >= 0 && offset <= Transfer && size >= 0 && size <= Transfer && (data || !size));
-    auto request = message(Cmd::BufferSubData, target, size, offset);
-    request.raw(data, size);
-    send(request);
+    check(offset >= 0 && offset <= MaxBuffers && size >= 0 && size <= MaxBuffers &&
+          (data || !size));
+    if (size > Transfer) {
+      // Reject a bad range before any prefix of a split write takes effect.
+      auto capacity = send(message(Cmd::GetBuffer, target, GL_BUFFER_SIZE), sizeof(u32)).word();
+      check(u64(offset) + size <= capacity);
+    }
+    uploadRange(target, offset, size, data);
   });
 }
 
@@ -447,10 +467,10 @@ void draw(GLenum mode, GLsizei count, u32 firstOrType, const void *indices, bool
     if (indexed) {
       u32 width = indexBytes(firstOrType);
       size_t bytes = size_t(count) * width;
-      check(bytes <= Transfer, GL_OUT_OF_MEMORY);
+      check(bytes <= (gl.element ? MaxBuffers : Transfer), GL_OUT_OF_MEMORY);
       if (gl.element) {
         auto offset = reinterpret_cast<uintptr_t>(indices);
-        check(offset <= Transfer, GL_INVALID_OPERATION);
+        check(offset <= MaxBuffers, GL_INVALID_OPERATION);
         request.u(offset);
         // With an element buffer and client attributes, only the backend has
         // the current indices. Ask for the required range before copying.
@@ -549,7 +569,7 @@ void glVertexAttribPointer(GLuint i, GLint size, GLenum type, GLboolean normaliz
     check(i < MaxAttributes && size >= 1 && size <= 4 && stride >= 0);
     componentBytes(type);
     auto addr = reinterpret_cast<uintptr_t>(pointer);
-    check(!gl.array || addr <= Transfer, GL_INVALID_OPERATION);
+    check(!gl.array || addr <= MaxBuffers, GL_INVALID_OPERATION);
     send(message(Cmd::VertexPointer, i, size, type, normalized, stride, gl.array ? addr : 0));
     gl.attributes[i] = {gl.attributes[i].enabled, gl.array, size, type, normalized, stride, addr};
   });

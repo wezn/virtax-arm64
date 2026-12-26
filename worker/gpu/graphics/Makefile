@@ -90,3 +90,10 @@ $(BUILD)/cuda: tests/cuda.cpp $(BUILD)/host.o
 	$(CXX) $(CPPFLAGS) -I$(CUDA_HOME)/include $(CXXFLAGS) $^ -o $@ $(HOST_LIBS) -l:libcuda.so.1
 test-cuda: $(BUILD)/cuda
 	$(BUILD)/cuda $(BUILD)/cuda.point
+
+.PHONY: test-transfers
+$(BUILD)/transfers: tests/transfers.cpp examples/pbuffer.hpp | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@ $(NATIVE_LIBS)
+test-transfers: $(BUILD)/transfers harness
+	$(BUILD)/transfers
+	$(BUILD)/run $(BUILD) replay $(BUILD)/transfers

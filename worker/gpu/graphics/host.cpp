@@ -260,9 +260,9 @@ void Context::State::objects(Cmd cmd, Reader &in, Packet &out) {
     check(id != 0, GL_INVALID_OPERATION);
     auto &data = lookup(Kind::Buffer, id).bytes;
     u32 size = in.u();
-    check(size <= Transfer, GL_OUT_OF_MEMORY);
     if (cmd == Cmd::BufferData) {
       GLenum usage = in.u();
+      check(in.data.empty() || size <= Transfer, GL_OUT_OF_MEMORY);
       check(usage == GL_STATIC_DRAW || usage == GL_DYNAMIC_DRAW || usage == GL_STREAM_DRAW,
             GL_INVALID_ENUM);
       check(bufferBytes - data.size() + size <= MaxBuffers, GL_OUT_OF_MEMORY);
@@ -278,6 +278,7 @@ void Context::State::objects(Cmd cmd, Reader &in, Packet &out) {
       data.swap(bytes);
     } else {
       u32 offset = in.u();
+      check(size <= Transfer, GL_OUT_OF_MEMORY);
       check(offset <= data.size() && size <= data.size() - offset);
       auto bytes = in.take(size);
       in.end();
@@ -699,7 +700,7 @@ void Context::State::draw(Cmd cmd, Reader &in, Packet &out) {
     auto [i, size, type, normalized, stride, offset] = words<6>(in);
     check(i < MaxAttributes && size >= 1 && size <= 4 && stride <= INT32_MAX);
     componentBytes(type);
-    check(array ? offset <= Transfer : !offset, GL_INVALID_OPERATION);
+    check(array ? offset <= MaxBuffers : !offset, GL_INVALID_OPERATION);
     glVertexAttribPointer(i, size, type, normalized, stride,
                           reinterpret_cast<const void *>(uintptr_t(offset)));
     checkDriver();
@@ -765,7 +766,7 @@ void Context::State::draw(Cmd cmd, Reader &in, Packet &out) {
   if (indexed) {
     u32 offset = in.u();
     u32 width = indexBytes(firstOrType);
-    check(count <= Transfer / width, GL_OUT_OF_MEMORY);
+    check(count <= (element ? MaxBuffers : Transfer) / width, GL_OUT_OF_MEMORY);
     size_t size = count * width;
     View data;
     if (element) {
