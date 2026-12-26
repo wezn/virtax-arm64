@@ -124,6 +124,9 @@ class Gateway:
             self.vgpu = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(self.vgpu)
             self.pages = self.vgpu.PagePool()
+        self.virgl = bool(self.config.get("virgl"))
+        if self.virgl and self.pages is None:
+            raise ValueError("a VirGL network requires vGPU")
         if self.config["gpu"]:
             self.lib = c.CDLL(str(home / "bin/libvirtax-gpu.so"))
             self.lib.multiply.argtypes = [c.c_int] * 3 + [c.POINTER(c.c_float)] * 3 + [c.c_char_p]
@@ -134,12 +137,23 @@ class Gateway:
             "network": self.config["name"],
             "gpu": self.config["gpu"],
             "vgpu": self.pages is not None,
+            "virgl": self.virgl,
             "gpu_cached_pages": len(self.pages.pages) if self.pages else 0,
             "gpu_page_references": sum(v[1] for v in self.pages.pages.values()) if self.pages else 0,
             "device": self.device,
             "jobs": self.jobs,
             "internet": self.uplink.peer is not None,
         }
+
+    def virgl_env(self, directory):
+        """The VMM adds the PCI device and starts its helper only given both."""
+        helper = self.home / "bin/virtax-virgl"
+        if not os.access(helper, os.X_OK) or not (self.home / "bin/libvirglrenderer.so.1").is_file():
+            raise ValueError("VirGL support is not installed")
+        # Left by a VMM which was killed. The previous one has exited by now.
+        for name in ("virgl.ctrl", "virgl.save"):
+            (directory / name).unlink(missing_ok=True)
+        return {"VIRTAX_VIRGL_BIN": str(helper), "VIRTAX_VIRGL_DIR": str(directory)}
 
     async def launch(self, name):
         if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
@@ -159,6 +173,8 @@ class Gateway:
             if name in self.children:
                 raise ValueError("VMM or GPU backend still running")
         env = {"PATH": "/usr/bin:/usr/sbin", "VIRTAX_LOG": "info", "TOKIO_WORKER_THREADS": "2"}
+        if self.virgl:
+            env.update(self.virgl_env(directory))
         backend = None
         if self.pages is not None:
             backend = self.vgpu.Backend(self.pages)

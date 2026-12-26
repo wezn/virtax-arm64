@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Build an initramfs using the matching Ubuntu ARM64 kernel modules, the
-# Virtax init binary, its shared library and their runtime dependencies.
+# Virtax init binary, its shared library and their runtime dependencies. With
+# --virgl also include the DRM driver, which only VirGL machines load.
 set -euo pipefail
 here=$(dirname "$(realpath "$0")")
 bin=$(realpath "${1:?supply the Cargo output directory}")
 out=$(realpath -m "${2:?supply the output cpio path}")
+virgl=${3:-}
+[[ $# -le 3 && ( -z $virgl || $virgl == --virgl ) ]] || { echo "Usage: prepare-guest CARGO_OUTPUT CPIO [--virgl]" >&2; exit 2; }
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 mkdir -p "$root"/{bin,dev,sys,proc,init/lib,kernel,tmp}
@@ -16,14 +19,32 @@ strip "$root"/init/{virtax-init,libvirtax_init.so}
 for lib in /lib/ld-linux-aarch64.so.1 /lib/aarch64-linux-gnu/{libgcc_s.so.1,libc.so.6,libm.so.6}; do
     cp -L "$lib" "$root/init/lib/"
 done
+unpack() {
+    case "$2" in
+        *.zst) zstd -qd -c "$2" > "$root/kernel/$1.ko" ;;
+        *.xz) xz -dc "$2" > "$root/kernel/$1.ko" ;;
+        *.ko) cp "$2" "$root/kernel/$1.ko" ;;
+        *) echo "Unsupported module format $2" >&2; exit 1 ;;
+    esac
+}
 for module in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
     path=$(modinfo -n "$module")
-    case "$path" in
-        '(builtin)') continue ;;
-        *.zst) zstd -qd -c "$path" > "$root/kernel/$module.ko" ;;
-        *.xz) xz -dc "$path" > "$root/kernel/$module.ko" ;;
-        *.ko) cp "$path" "$root/kernel/" ;;
-        *) echo "Unsupported module format $path" >&2; exit 1 ;;
-    esac
+    if [[ $path != '(builtin)' ]]; then unpack "$module" "$path"; fi
 done
+if [[ $virgl == --virgl ]]; then
+    # In load order, dependencies first. /start follows the same list.
+    modules=$(/usr/sbin/modprobe --show-depends virtio_gpu)
+    : > "$root/kernel/virgl"
+    while read -r action path _; do
+        case "$action" in
+            builtin) continue ;;
+            insmod) ;;
+            *) echo "Unsupported modprobe rule $action $path" >&2; exit 1 ;;
+        esac
+        module=$(basename "$path")
+        module=${module%%.ko*}
+        unpack "$module" "$path"
+        echo "$module" >> "$root/kernel/virgl"
+    done <<< "$modules"
+fi
 (cd "$root"; find . -print0 | cpio --null -o -H newc -R 0:0) > "$out"

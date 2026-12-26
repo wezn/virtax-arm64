@@ -68,8 +68,9 @@ def main(args):
   gpu MACHINE                     Verify the optional fixed matrix bridge
   device MACHINE                  Show the VM's GPU and memory use
   clone SNAPSHOT NAME [--network NETWORK]
-  network create --name NAME [--internet] [--gpu] [--vgpu]
+  network create --name NAME [--internet] [--gpu] [--vgpu [--virgl]]
                                   --vgpu runs host CUDA kernels. Trusted code only.
+                                  --virgl adds a PCI graphics device for Mesa.
   inventory                       Print JSON from the local worker
 
 Native vx commands use the private Unix socket. Run each with --help for options.
@@ -120,7 +121,7 @@ Use systemctl --user start virtax-local to start the local worker.""")
     elif (
         command == "network"
         and rest[:1] == ["create"]
-        and any(flag in rest for flag in ("--internet", "--gpu", "--vgpu", "--help", "-h"))
+        and any(flag in rest for flag in ("--internet", "--gpu", "--vgpu", "--virgl", "--help", "-h"))
     ):
         parser = argparse.ArgumentParser(prog="vx-local network create")
         parser.add_argument("--name", required=True)
@@ -131,7 +132,14 @@ Use systemctl --user start virtax-local to start the local worker.""")
             action="store_true",
             help="run native CUDA kernels on the host GPU, for trusted guest code only",
         )
+        parser.add_argument(
+            "--virgl",
+            action="store_true",
+            help="add a virtio-gpu device rendering on the host GPU, requires --vgpu",
+        )
         options = parser.parse_args(rest[1:])
+        if options.virgl and not options.vgpu:
+            parser.error("--virgl requires --vgpu")
         print(api("networks", vars(options))["name"])
     elif command == "device":
         parser = argparse.ArgumentParser(prog="vx-local device")

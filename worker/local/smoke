@@ -309,7 +309,9 @@ class Worker:
         self.api(auth=False, expect=401)
         self.api("disks", {"name": "../escape", "size_mib": 64}, expect=400)
         lab, = self.api()["networks"]
-        assert lab["name"] == "lab" and not (lab["gpu"] or lab["vgpu"] or lab["internet"])
+        assert lab["name"] == "lab"
+        assert not any(lab[access] for access in ("gpu", "vgpu", "virgl", "internet"))
+        assert "requires vGPU" in self.api("networks", {"name": "bad", "virgl": True}, expect=400)
         self.vx("network", "create", "--name", "control")
         assert {net["name"] for net in self.api()["networks"]} == {"lab", "control"}
         self.api("networks/control", delete=True)
