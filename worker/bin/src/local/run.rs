@@ -429,8 +429,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_virgl_machines_load_the_graphics_driver() {
-        let old = r#"{"name":"lab","index":0,"gpu":true,"vgpu":true,"created":123}"#;
+    fn the_boot_flags_follow_the_gpu_devices() {
+        let old = r#"{"name":"lab","index":0,"gpu":true,"created":123}"#;
         let mut net: Network = serde_json::from_str(old).unwrap();
         let ordinary = "console=ttyS0,115200n8 rdinit=/start panic=-1";
         assert_eq!(command_line(&net), ordinary);
