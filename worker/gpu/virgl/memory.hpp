@@ -29,6 +29,8 @@ public:
     return *this;
   }
   Byte *data() const { return data_; }
+  // Gives scratch memory back to the host. It reads as zeros afterwards.
+  void discard() const { madvise(data_, size_, MADV_DONTNEED); }
 
 private:
   Byte *data_ = nullptr;
@@ -110,6 +112,8 @@ public:
       copy.iov_.push_back({copy.memory_.data() + starts_[i], iov_[i].iov_len});
     return copy;
   }
+
+  void discard() const { memory_.discard(); } // Scratch only.
 
   iovec *data() { return iov_.data(); }
   int count() const { return int(iov_.size()); }

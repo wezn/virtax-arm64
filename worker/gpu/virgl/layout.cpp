@@ -46,6 +46,7 @@ std::optional<Layout> layout(const virgl_renderer_resource_create_args &a, const
   if (l.stride < l.row || l.layerStride < l.rows * l.stride)
     return {};
   l.size = (l.layers - 1) * l.layerStride + (l.rows - 1) * l.stride + l.row;
+  l.even = l.stride % f.bytes == 0 && l.layerStride % l.stride == 0;
   // Buffers move box.w bytes whatever their format is.
   if (a.target == Buffer)
     l.size = l.row = std::max<u64>(l.row, box.w);

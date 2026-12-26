@@ -25,7 +25,10 @@ enum Target : u32 { Buffer, Tex1D, Tex2D, Tex3D, Cube, Rect, Tex1DArray, Tex2DAr
 struct Layout {
   u64 row, rows, layers;  // Bytes per row of blocks, rows per layer.
   u64 stride, layerStride, size;
+  bool even; // The strides are multiples of the unit below them.
 };
+// One contiguous range.
+inline Layout plain(u64 size) { return {size, 1, 1, size, size, size, true}; }
 
 inline u64 minify(u32 size, u32 level) { return std::max<u64>(1, level < 32 ? size >> level : 0); }
 inline u64 blocks(u64 size, u32 block) { return (size + block - 1) / block; }

@@ -7,8 +7,8 @@ CPPFLAGS += -I$(DEPS)/usr/include
 CXXFLAGS ?= -O2 -g
 CXXFLAGS += -std=c++20 -Wall -Wextra -Wpedantic -pthread
 LDLIBS = $(VIRGL) -l:libEGL.so.1 -lcrypto -pthread
-SOURCES = main.cpp device.cpp display.cpp layout.cpp
-HEADERS = device.hpp display.hpp layout.hpp memory.hpp stream.hpp formats.inc \
+SOURCES = main.cpp device.cpp checkpoint.cpp display.cpp layout.cpp
+HEADERS = device.hpp display.hpp journal.hpp layout.hpp memory.hpp stream.hpp formats.inc \
 	../wire.hpp ../host/checkpoint.hpp
 
 .PHONY: all deps install clean
@@ -48,9 +48,10 @@ $(BUILD)/tests/%: tests/%.cpp $(BUILD)/layout.o tests/guest.hpp $(HEADERS)
 # A Unix socket path must fit in 108 bytes, so the tests work under /tmp.
 FRAMES ?= 60
 SCENE = $(BUILD)/tests/scene
-.PHONY: test test-protocol test-scene test-install
-test: test-protocol test-scene test-install
-test-protocol: $(BUILD)/tests/protocol all
+EVERY ?= 7
+.PHONY: test test-protocol test-checkpoint test-scene test-replay test-install
+test: test-protocol test-checkpoint test-scene test-replay test-install
+test-protocol test-checkpoint: test-%: $(BUILD)/tests/% all
 	d=$$(mktemp -d) && trap 'rm -rf "$$d"' EXIT && $< $(BUILD)/virtax-virgl "$$d"
 # The same application on NVIDIA's driver and on Mesa's virgl driver. Mesa
 # rewrites the shaders, which moves some results by a rounding step.
@@ -60,6 +61,11 @@ test-scene: $(SCENE) $(BUILD)/tests/bridge $(BUILD)/native.rgba all
 	d=$$(mktemp -d) && trap 'rm -rf "$$d"' EXIT && \
 		$(BUILD)/tests/bridge $(BUILD)/virtax-virgl "$$d" 0 $(SCENE) $(FRAMES) > $(BUILD)/virgl.rgba
 	$(SCENE) compare $(BUILD)/native.rgba $(BUILD)/virgl.rgba 8
+# Restored after every few frames, not a single bit may change.
+test-replay: test-scene
+	d=$$(mktemp -d) && trap 'rm -rf "$$d"' EXIT && \
+		$(BUILD)/tests/bridge $(BUILD)/virtax-virgl "$$d" $(EVERY) $(SCENE) $(FRAMES) > $(BUILD)/replay.rgba
+	cmp $(BUILD)/virgl.rgba $(BUILD)/replay.rgba
 test-install: $(BUILD)/tests/protocol
 	d=$$(mktemp -d) && trap 'rm -rf "$$d"' EXIT && $(MAKE) --no-print-directory install DESTDIR="$$d/bin" && \
 		ldd "$$d/bin/virtax-virgl" | grep "$$d/bin/libvirglrenderer.so.1" && \

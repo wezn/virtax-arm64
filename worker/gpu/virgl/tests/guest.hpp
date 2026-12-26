@@ -1,12 +1,15 @@
 #pragma once
 // A minimal guest and VMM: file-backed RAM, virtio-gpu requests and the
 // helper's pipes. Nothing here links against virglrenderer.
+#include "../layout.hpp"
 #include "../memory.hpp"
+#include "../stream.hpp"
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
 #include <linux/virtio_gpu.h>
 #include <map>
+#include <random>
 #include <string>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -225,6 +228,49 @@ inline Packet backing(u32 resource, const Pages &pages, u64 size) {
     p.put(page).u(n).u(0);
     size -= n;
   }
+  return p;
+}
+
+constexpr u32 Sampler = 1U << 3, Vertex = 1U << 4, Custom = 1U << 17, Staging = 1U << 19;
+constexpr u32 BGRA8 = 1, R8 = 64, RGBA8 = 67;
+constexpr u32 BadParameter = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+constexpr u32 BadResource = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+constexpr u32 BadContext = VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID;
+constexpr u32 Unspecified = VIRTIO_GPU_RESP_ERR_UNSPEC;
+constexpr u32 Full = VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+constexpr u32 OK = VIRTIO_GPU_RESP_OK_NODATA;
+
+inline Bytes noise(size_t size) {
+  static std::mt19937 generator(1);
+  Bytes data(size);
+  for (auto &b : data)
+    b = Byte(generator());
+  return data;
+}
+
+struct Shape {
+  u32 target, format, bind, width, height = 1, depth = 1, layers = 1, levels = 1, samples = 0;
+};
+// The body of RESOURCE_CREATE_3D.
+inline Packet create(u32 id, const Shape &s) {
+  return words({id, s.target, s.format, s.bind, s.width, s.height, s.depth, s.layers, s.levels - 1,
+                s.samples, 0, 0});
+}
+inline Packet transfer(u32 id, const Box &b, u64 offset = 0, u32 level = 0, u32 stride = 0, u32 layer = 0) {
+  return words({b.x, b.y, b.z, b.w, b.h, b.d}).put(offset).u(id).u(level).u(stride).u(layer);
+}
+inline Packet context(u32 length = 4) {
+  Packet p = words({length, 0});
+  Bytes name(64, 'a');
+  return p.raw(name.data(), name.size());
+}
+inline Packet stream(const Packet &commands) {
+  return words({u32(commands.data.size()), 0}).raw(commands.data.data(), commands.data.size());
+}
+inline Packet op(Op3D code, std::initializer_list<u32> args) {
+  auto p = words({u32(code) | u32(args.size()) << 16});
+  for (u32 a : args)
+    p.u(a);
   return p;
 }
 } // namespace vx::virgl::test

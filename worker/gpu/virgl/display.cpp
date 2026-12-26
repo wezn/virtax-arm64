@@ -63,7 +63,8 @@ void Display::destroy(EGLContext context) {
 
 bool Display::current(EGLContext context) {
   return eglBindAPI(EGL_OPENGL_API) &&
-         eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, context);
+         (context == eglGetCurrentContext() ||
+          eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, context));
 }
 
 void Display::identify() {

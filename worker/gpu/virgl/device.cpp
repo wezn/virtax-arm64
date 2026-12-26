@@ -1,8 +1,9 @@
 #include "device.hpp"
-#include "stream.hpp"
 #include <chrono>
-#include <cstdarg>
 #include <cstdio>
+#include <dlfcn.h>
+#include <fstream>
+#include <iterator>
 #include <thread>
 
 namespace vx::virgl {
@@ -10,6 +11,11 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto FenceTimeout = std::chrono::seconds(30);
 constexpr u32 RenderTarget = 1U << 1;
+constexpr u32 QueryObject = 9;
+
+// Queries whose results differ from run to run: timestamps, elapsed time, GPU
+// progress and pipeline statistics.
+bool timed(u32 type) { return (type >= 2 && type <= 4) || type == 9 || type == 10; }
 
 [[noreturn]] void refuse(u32 code) { throw Refused{code}; }
 
@@ -39,6 +45,31 @@ void message(virgl_log_level_flags level, const char *text, void *) {
   fprintf(stderr, "virgl: %.*s\n", int(n), text);
 }
 
+// Word offsets in virgl_caps_v2, which only ever grows at the end.
+constexpr size_t UniformBlocks = 74; // Also in virgl_caps_v1.
+constexpr size_t CapabilityBits = 98, CapabilityBits2 = 172, CapabilityRenderer = 174;
+// Shader clocks cannot be replayed. Copy transfers from the host share the
+// faults that Device::download works around. The others need blob resources,
+// untyped resources and GBM scanout, which this device does not offer.
+constexpr u32 HiddenBits = 1U << 11 | 1U << 31;
+constexpr u32 HiddenBits2 = 1U << 1 | 1U << 7 | 1U << 8;
+
+// The library in use, which a checkpoint depends on.
+std::array<Byte, 32> libraryDigest() {
+  Dl_info library{};
+  auto symbol = dlsym(RTLD_DEFAULT, "virgl_renderer_init");
+  std::ifstream file;
+  if (symbol && dladdr(symbol, &library))
+    file.open(library.dli_fname, std::ios::binary);
+  std::string text{std::istreambuf_iterator<char>(file), {}};
+  if (text.empty())
+    throw Fatal("cannot read virglrenderer's file");
+  Digest digest;
+  digest.add(text.data(), text.size());
+  return digest.finish();
+}
+} // namespace
+
 std::string quote(std::string_view text) {
   std::string out = "\"";
   for (unsigned char c : text) {
@@ -49,17 +80,7 @@ std::string quote(std::string_view text) {
   return out + '"';
 }
 
-// Word offsets in virgl_caps_v2, which only ever grows at the end.
-constexpr size_t UniformBlocks = 74; // Also in virgl_caps_v1.
-constexpr size_t CapabilityBits = 98, CapabilityBits2 = 172, CapabilityRenderer = 174;
-// Shader clocks cannot be replayed. Copy transfers from the host share the
-// faults that Device::download works around. The others need blob resources,
-// untyped resources and GBM scanout, which this device does not offer.
-constexpr u32 HiddenBits = 1U << 11 | 1U << 31;
-constexpr u32 HiddenBits2 = 1U << 1 | 1U << 7 | 1U << 8;
-} // namespace
-
-Device::Device(Reader memory) : memory_(memory) {
+Device::Device(Reader memory) : memory_(memory), library_(libraryDigest()) {
   callbacks_.version = 1;
   callbacks_.write_fence = [](void *self, uint32_t id) {
     static_cast<Device *>(self)->retired_ = id;
@@ -139,10 +160,18 @@ Context &Device::context(u32 id) {
 }
 
 Bytes Device::control(Bytes &request) {
+  std::lock_guard lock(mutex_);
+  return run(request);
+}
+
+Bytes Device::run(Bytes &request) {
   virtio_gpu_ctrl_hdr header{};
   Packet out;
   out.data.resize(sizeof(header));
   u32 code = VIRTIO_GPU_RESP_OK_NODATA;
+  captures_.clear();
+  changed_.reset();
+  closing_ = false;
   try {
     if (request.size() < sizeof(header))
       refuse(VIRTIO_GPU_RESP_ERR_UNSPEC);
@@ -161,10 +190,18 @@ Bytes Device::control(Bytes &request) {
     out.data.resize(sizeof(header));
     ++stats_.errors;
   }
+  // The renderer notices that a context is disabled when it switches to it. Make
+  // that happen at every command, so that a replay agrees.
+  virgl_renderer_force_ctx_0();
+  if (changed_) {
+    journal_.add(changed_, {code, Bytes(request), std::move(captures_)});
+    if (closing_)
+      journal_.close(changed_);
+  }
   virtio_gpu_ctrl_hdr answer{};
   answer.type = code;
   // Linux completes a fence by its ID, for failed commands too.
-  if (header.flags & VIRTIO_GPU_FLAG_FENCE) {
+  if (header.flags & VIRTIO_GPU_FLAG_FENCE && !replaying_) {
     fence();
     answer.flags = VIRTIO_GPU_FLAG_FENCE;
     answer.fence_id = header.fence_id;
@@ -257,9 +294,14 @@ void Device::execute(const virtio_gpu_ctrl_hdr &header, Bytes &request, Packet &
     auto &r = resource(body(virtio_gpu_resource_detach_backing{}).resource_id);
     if (!r.backing)
       refuse(VIRTIO_GPU_RESP_ERR_UNSPEC);
+    changed_ = r.group;
+    // The renderer now copies the pages to its own memory.
+    if (keptByHost(r))
+      capture(r.args.handle, r, 0, plain(std::min<u64>(r.args.width, r.backing->size())));
     virgl_renderer_resource_detach_iov(int(r.args.handle), nullptr, nullptr);
     segments_ -= u64(r.backing->count());
     r.backing.reset();
+    r.live.reset();
     break;
   }
   case VIRTIO_GPU_CMD_SET_SCANOUT: {
@@ -290,11 +332,16 @@ void Device::execute(const virtio_gpu_ctrl_hdr &header, Bytes &request, Packet &
       ch = ch < 32 || ch > 126 ? '?' : ch;
     if (virgl_renderer_context_create(header.ctx_id, u32(name.size()), name.c_str()))
       refuse(VIRTIO_GPU_RESP_ERR_UNSPEC);
-    contexts_[header.ctx_id].name = name;
+    {
+      auto &ctx = contexts_[header.ctx_id];
+      ctx.name = name;
+      changed_ = ctx.group = journal_.open();
+    }
     break;
   }
   case VIRTIO_GPU_CMD_CTX_DESTROY:
-    context(header.ctx_id);
+    changed_ = context(header.ctx_id).group;
+    closing_ = true;
     virgl_renderer_context_destroy(header.ctx_id);
     contexts_.erase(header.ctx_id);
     break;
@@ -302,13 +349,18 @@ void Device::execute(const virtio_gpu_ctrl_hdr &header, Bytes &request, Packet &
   case VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE: {
     u32 id = body(virtio_gpu_ctx_resource{}).resource_id;
     auto &ctx = context(header.ctx_id);
-    resource(id);
+    auto &r = resource(id);
     if (header.type == VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE) {
-      if (ctx.resources.insert(id).second)
-        virgl_renderer_ctx_attach_resource(int(header.ctx_id), int(id));
-    } else if (ctx.resources.erase(id)) {
+      if (!ctx.resources.insert(id).second)
+        break;
+      journal_.join(ctx.group, r.group);
+      virgl_renderer_ctx_attach_resource(int(header.ctx_id), int(id));
+    } else {
+      if (!ctx.resources.erase(id))
+        break;
       virgl_renderer_ctx_detach_resource(int(header.ctx_id), int(id));
     }
+    changed_ = ctx.group;
     break;
   }
   case VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D:
@@ -357,10 +409,13 @@ void Device::create(const virgl_renderer_resource_create_args &args) {
   }
   r.bytes = *bytes;
   bytes_ += *bytes;
+  changed_ = r.group = journal_.open();
 }
 
 void Device::unref(u32 id) {
   auto &r = resource(id);
+  changed_ = r.group;
+  closing_ = true;
   // Query objects can outlive the resource and must not see its old pages.
   if (r.backing) {
     virgl_renderer_resource_detach_iov(int(id), nullptr, nullptr);
@@ -390,10 +445,13 @@ void Device::attach(u32 id, Reader &in, u32 count) {
   }
   if (u64(backing->count()) > MaxLiveSegments - segments_)
     refuse(VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
+  if (replaying_)
+    r.live = std::exchange(backing, std::make_unique<Backing>(backing->scratch()));
   if (virgl_renderer_resource_attach_iov(int(id), backing->data(), backing->count()))
     refuse(VIRTIO_GPU_RESP_ERR_UNSPEC);
   segments_ += u64(backing->count());
   r.backing = std::move(backing);
+  changed_ = r.group;
 }
 
 void Device::transfer(u32 ctx, u32 id, const Box &box, u32 level, u32 stride, u32 layer,
@@ -404,6 +462,8 @@ void Device::transfer(u32 ctx, u32 id, const Box &box, u32 level, u32 stride, u3
   // Refuse what virglrenderer would. It answers by disabling the context.
   auto l = layout(r.args, box, level, stride, layer);
   valid(l && r.backing && offset <= r.backing->size() && l->size <= r.backing->size() - offset);
+  if (upload)
+    changed_ = r.group, capture(id, r, offset, *l);
   if (upload && r.args.target != Cube && Formats[r.args.format].width == 1) {
     Box b = box;
     if (virgl_renderer_transfer_write_iov(id, ctx, int(level), stride, layer, &b, offset, nullptr, 0))
@@ -416,8 +476,10 @@ void Device::transfer(u32 ctx, u32 id, const Box &box, u32 level, u32 stride, u3
     Box b{box.x, box.y, box.z + i, box.w, box.h, 1};
     if (upload ? virgl_renderer_transfer_write_iov(id, ctx, int(level), u32(l->stride), 0, &b, offset,
                                                    nullptr, 0)
-               : download(ctx, r, *l, b, level, offset))
+               : download(ctx, r, *l, b, level, offset)) {
+      changed_ = r.group; // A failure disables the context.
       refuse(VIRTIO_GPU_RESP_ERR_UNSPEC);
+    }
   }
 }
 
@@ -453,22 +515,99 @@ bool Device::readable(u32 format) const {
 }
 
 void Device::submit(u32 id, std::span<u32> words) {
+  auto &ctx = context(id);
+  valid(walk(words, supported), "unsupported command stream");
   ++stats_.submissions;
+  changed_ = ctx.group;
   bool results = false;
-  valid(walk(words, [&](Stream command) {
-          if (!supported(command))
-            return false;
-          results |= command.op == Op3D::GetQueryResult;
-          return true;
-        }),
-        "unsupported command stream");
+  auto obstacle = prepare(ctx, words, results);
   int error = virgl_renderer_submit_cmd(words.data(), int(id), int(words.size()));
   // Query results are written to guest memory once the GPU has them. Do not
   // return while such a write is outstanding.
   if (results)
     fence();
+  if (!obstacle.empty())
+    journal_.lose(ctx.group, obstacle);
   if (error)
     refuse(VIRTIO_GPU_RESP_ERR_UNSPEC);
+}
+
+// Captures the guest memory a stream reads and removes its dependence on timing.
+// Returns a reason if it cannot be replayed all the same.
+std::string Device::prepare(Context &ctx, std::span<u32> words, bool &results) {
+  std::string obstacle;
+  walk(words, [&](const Stream &c) {
+    const auto &a = c.args;
+    switch (c.op) {
+    case Op3D::Transfer:
+    case Op3D::CopyTransfer: {
+      auto image = resources_.find(a[0]);
+      bool copy = c.op == Op3D::CopyTransfer;
+      auto source = copy ? resources_.find(a[11]) : image;
+      if (image == resources_.end() || source == resources_.end() || !source->second.backing)
+        break; // The renderer refuses it.
+      const auto &backing = *source->second.backing;
+      u64 offset = a[copy ? 12 : 11];
+      auto l = layout(image->second.args, {a[5], a[6], a[7], a[8], a[9], a[10]}, a[1], a[3], a[4]);
+      if (l && offset <= backing.size() && l->size <= backing.size() - offset)
+        capture(source->first, source->second, offset, *l);
+      break;
+    }
+    case Op3D::SetSubContext:
+      if (!a.empty())
+        ctx.sub = a[0];
+      break;
+    case Op3D::DestroySubContext:
+      if (!a.empty())
+        std::erase_if(ctx.queries, [&](const auto &q) { return q.first.first == a[0]; });
+      break;
+    case Op3D::CreateObject:
+      if (c.object == QueryObject && a.size() >= 2)
+        ctx.queries[{ctx.sub, a[0]}] = a[1] & 0xffff;
+      break;
+    case Op3D::DestroyObject:
+      if (c.object == QueryObject && !a.empty())
+        ctx.queries.erase({ctx.sub, a[0]});
+      break;
+    case Op3D::GetQueryResult:
+      results = true;
+      break;
+    case Op3D::SetRenderCondition:
+      // The modes that do not wait draw or not depending on the GPU's progress.
+      if (a.size() >= 3)
+        a[2] &= ~1U;
+      break;
+    case Op3D::GetQueryResultBuffer:
+      if (a.size() >= 6) {
+        a[2] = 1; // Wait.
+        auto query = ctx.queries.find({ctx.sub, a[0]});
+        if (a[5] == ~0U)
+          obstacle = "a buffer holds the availability of a query";
+        else if (query == ctx.queries.end() || timed(query->second))
+          obstacle = "a buffer holds GPU times or statistics";
+      }
+      break;
+    default:
+      break;
+    }
+    return true;
+  });
+  return obstacle;
+}
+
+void Device::capture(u32 id, const Resource &source, u64 offset, const Layout &l) {
+  if (journal_.lost(changed_))
+    return;
+  // Take whole ranges unless that wastes much memory.
+  const u64 rows = l.row * l.rows * l.layers;
+  Capture c{id, offset, l.even && rows < l.size / 4 * 3 ? l : plain(l.size), {}};
+  c.data.resize(c.layout.row * c.layout.rows * c.layout.layers);
+  auto to = c.data.data();
+  c.each([&](u64 at, u64 n) {
+    source.backing->read(at, to, n);
+    to += n;
+  });
+  captures_.push_back(std::move(c));
 }
 
 void Device::fence() {
@@ -496,12 +635,18 @@ void Device::cursor(View request) {
 }
 
 void Device::reset() {
+  std::lock_guard lock(mutex_);
+  clear();
+}
+
+void Device::clear() {
   for (auto &[id, r] : resources_)
     if (r.backing)
       virgl_renderer_resource_detach_iov(int(id), nullptr, nullptr);
   virgl_renderer_reset();
   resources_.clear();
   contexts_.clear();
+  journal_.clear();
   bytes_ = segments_ = 0;
   publish();
 }
@@ -510,6 +655,9 @@ void Device::publish() {
   stats_.contexts = contexts_.size();
   stats_.resources = resources_.size();
   stats_.resourceBytes = bytes_;
+  stats_.journalBytes = journal_.bytes();
+  stats_.journalRecords = journal_.records();
+  stats_.blocked = journal_.blocked();
   std::lock_guard lock(publish_);
   published_ = stats_;
 }
@@ -528,8 +676,14 @@ std::string Device::info() {
                             {"commands", s.commands},
                             {"submissions", s.submissions},
                             {"fences", s.fences},
-                            {"errors", s.errors}})
+                            {"errors", s.errors},
+                            {"journal_bytes", s.journalBytes},
+                            {"journal_records", s.journalRecords},
+                            {"journal_limit", JournalLimit}})
     out += ",\"" + std::string(key) + "\":" + std::to_string(value);
+  out += ",\"checkpointable\":" + std::string(s.blocked.empty() ? "true" : "false");
+  if (!s.blocked.empty())
+    out += ",\"reason\":" + quote(s.blocked);
   return out + "}";
 }
 } // namespace vx::virgl

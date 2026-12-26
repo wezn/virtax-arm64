@@ -99,7 +99,53 @@ VMM. The other contexts continue. Reset clears everything.
 
 ## Checkpoints
 
-Not implemented yet. `S` and Restore fail.
+OpenGL state cannot be read back from the driver, so the program keeps a journal
+and replays it. [The journal](journal.hpp) holds every command that changed the
+renderer's state, and a copy of the guest memory that the command read.
+
+`S` writes `virgl.save` through a temporary file, with a SHA-256 checksum. Pause
+the VM and drain its queues first, because the file belongs to the RAM of that
+moment. The answer is `{"ok":true,"records":N,"bytes":N}` or
+`{"ok":false,"error":"..."}`. A failure leaves an earlier `virgl.save` alone.
+
+Command 4 reads `virgl.restore` into an empty device, before the VM runs. The
+replay renders everything again on the GPU, with scratch memory in place of
+guest pages. Guest RAM keeps its contents. The guest's pages are attached at the
+end. Every command must give the same response as the first time, and the final
+contexts and resources must match. Otherwise the restore fails, the device is
+empty, and the VMM must not resume the guest. The file is left in place.
+
+A restore needs the same NVIDIA driver and GPU name, the same virglrenderer
+file, the same capability sets and the same guest memory layout.
+
+### When a checkpoint is refused
+
+`I` reports `checkpointable`, and the reason if it is false. Rendering goes on.
+
+* The journal holds 512 MiB. Contexts and resources that were ever attached to
+  each other share their part of it, which is freed once they are all gone. If
+  the limit is reached, the largest part is discarded, and no checkpoint is
+  possible until its contexts and resources are gone or the device is reset. **An
+  application that renders forever gets there eventually.** The test scene needs
+  10 KiB per frame, which lasts for 15 minutes at 60 frames per second. Uploads
+  count in full.
+* A shader-visible buffer received the availability of a query, a GPU time or
+  pipeline statistics.
+
+### What a replay cannot promise
+
+Nothing checks pixels after a restore. These can differ from the original:
+
+* Contents that OpenGL leaves undefined, such as new textures that were never
+  cleared.
+* Shaders whose results depend on the order of invocations, for example through
+  atomics or unsynchronized image writes.
+* Times from queries that were still open or unread at the checkpoint.
+
+Restore time grows with all rendering in the journal. Conditional rendering and
+query buffers always wait for their query, because a replay could not repeat a
+decision that depends on timing. Every fenced command also waits for the GPU,
+which costs throughput compared with asynchronous fences.
 
 ## Tests
 
@@ -109,7 +155,9 @@ but no VM.
 | Target | Check |
 | --- | --- |
 | `test-protocol` | Hello and framing errors, malformed requests of every kind, limits, reset, and transfers on the GPU. Those cover all offered formats and every texture target, with offsets and strides, and compare all bytes including the padding. |
+| `test-checkpoint` | Uploads, staging copies, host-side buffers and disabled contexts through three restores, unchanged RAM, journal pruning and exhaustion, and refusal of damaged, foreign or diverging files. |
 | `test-scene` | [An OpenGL 4.3 application](tests/scene.cpp) runs on NVIDIA's driver and on Mesa's virgl driver. All frames must agree within 8 of 255 levels. |
+| `test-replay` | The scene again, killed and restored every seven command streams. All frames must be identical to the uninterrupted run. |
 | `test-install` | Runs the protocol test on an installed copy. |
 
 [tests/bridge.cpp](tests/bridge.cpp) connects Mesa to the program. Mesa's

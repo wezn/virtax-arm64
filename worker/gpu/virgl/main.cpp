@@ -98,7 +98,7 @@ private:
     case 'I':
       return device_.info();
     case 'S':
-      return R"({"ok":false,"error":"checkpoints are not supported yet"})";
+      return device_.save();
     default:
       return R"({"ok":false,"error":"unknown command"})";
     }
@@ -139,7 +139,9 @@ void serve(int out) {
           device->reset();
           break;
         case Command::Restore:
-          throw std::runtime_error("checkpoints are not supported yet");
+          valid(request.empty(), "unexpected Restore payload");
+          device->restore();
+          break;
         default:
           throw std::invalid_argument("unknown command");
         }
