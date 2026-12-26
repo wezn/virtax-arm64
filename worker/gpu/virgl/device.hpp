@@ -4,6 +4,7 @@
 // thread.
 #include "journal.hpp"
 #include "memory.hpp"
+#include "scanout.hpp"
 #include "stream.hpp"
 #include <linux/virtio_gpu.h>
 #include <mutex>
@@ -64,6 +65,9 @@ public:
   // Rebuilds the state in ./virgl.restore. Guest RAM stays as it is. After an
   // exception the device is empty.
   void restore();
+  // What the monitor shows, as a binary PPM file, or a JSON object with an error.
+  std::string frame();
+  bool monitor() const { return monitor_; }
 
 private:
   struct Capset {
@@ -74,6 +78,8 @@ private:
     u64 contexts = 0, resources = 0, resourceBytes = 0;
     u64 commands = 0, submissions = 0, fences = 0, errors = 0;
     u64 journalBytes = 0, journalRecords = 0;
+    u64 flushes = 0;
+    Scanout scanout;
     std::string blocked;
   };
 
@@ -85,6 +91,9 @@ private:
                 bool upload);
   int download(u32 context, Resource &r, const Layout &l, Box box, u32 level, u64 offset);
   bool readable(u32 format) const;
+  bool showable(const Scanout &s) const;
+  void setScanout(const Scanout &s);
+  void flush(u32 id, const virtio_gpu_rect &r);
   void submit(u32 context, std::span<u32> words);
   Bytes run(Bytes &request);
   std::string prepare(Context &ctx, std::span<u32> words, bool &results);
@@ -96,9 +105,11 @@ private:
   Bytes identity() const;
   Resource &resource(u32 id);
   Context &context(u32 id);
+  bool settle(std::chrono::milliseconds limit);
   void fence();
   void publish();
 
+  const bool monitor_ = monitorRequested();
   // Contexts must be destroyed before the display and the guest's memory.
   Memory memory_;
   std::array<Byte, 32> library_;
@@ -107,6 +118,7 @@ private:
   std::vector<Capset> capsets_;
   std::map<u32, Resource> resources_;
   std::map<u32, Context> contexts_;
+  Scanout scanout_;
   u64 bytes_ = 0, segments_ = 0;
   u32 fence_ = 0, retired_ = 0;
   Journal journal_;
