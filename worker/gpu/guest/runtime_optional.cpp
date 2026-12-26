@@ -18,19 +18,19 @@ UNSUPPORTED(cudaGraphAddNode, cudaGraphNode_t *, cudaGraph_t, const cudaGraphNod
             const cudaGraphEdgeData *, size_t, cudaGraphNodeParams *)
 UNSUPPORTED(cudaGraphConditionalHandleCreate, cudaGraphConditionalHandle *, cudaGraph_t,
             unsigned, unsigned)
-UNSUPPORTED(cudaGraphDestroy, cudaGraph_t)
-UNSUPPORTED(cudaGraphExecDestroy, cudaGraphExec_t)
-UNSUPPORTED(cudaGraphGetNodes, cudaGraph_t, cudaGraphNode_t *, size_t *)
-UNSUPPORTED(cudaGraphInstantiate, cudaGraphExec_t *, cudaGraph_t, unsigned long long)
-UNSUPPORTED(cudaGraphInstantiateWithFlags, cudaGraphExec_t *, cudaGraph_t, unsigned long long)
-UNSUPPORTED(cudaGraphLaunch, cudaGraphExec_t, cudaStream_t)
 UNSUPPORTED(cudaGraphNodeGetDependencies, cudaGraphNode_t, cudaGraphNode_t *,
             cudaGraphEdgeData *, size_t *)
 UNSUPPORTED(cudaGraphRetainUserObject, cudaGraph_t, cudaUserObject_t, unsigned, unsigned)
 UNSUPPORTED(cudaUserObjectCreate, cudaUserObject_t *, void *, cudaHostFn_t, unsigned, unsigned)
 UNSUPPORTED(cudaUserObjectRelease, cudaUserObject_t, unsigned)
-UNSUPPORTED(cudaStreamAddCallback, cudaStream_t, cudaStreamCallback_t, void *, unsigned)
-UNSUPPORTED(cudaLaunchHostFunc, cudaStream_t, cudaHostFn_t, void *)
+cudaError_t cudaLaunchHostFunc(cudaStream_t stream, cudaHostFn_t fn, void *data) {
+  return vx::rt::call(cuLaunchHostFunc, stream, fn, data);
+}
+
+cudaError_t cudaStreamAddCallback(cudaStream_t stream, cudaStreamCallback_t, void *, unsigned) {
+  // Neither callback ABI is executable here. Share capture invalidation.
+  return cudaLaunchHostFunc(stream, nullptr, nullptr);
+}
 UNSUPPORTED(cudaStreamUpdateCaptureDependencies, cudaStream_t, cudaGraphNode_t *,
             const cudaGraphEdgeData *, size_t, unsigned)
 

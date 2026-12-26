@@ -117,3 +117,38 @@ python3 tests/run_backend.py .build/virtax-gpud .build/vgpu/bin/virtax-gpu-run .
 ```
 
 These tests do not cover vsock or a VM. Use `vx-gpu guest install MACHINE --test` for that.
+
+## CUDA stream capture
+
+Use an explicit stream and warm up kernels and library handles before capture.
+The guest supports one linear capture per context. It records packed kernel
+arguments, device copies, fills, and supported host-scalar cuBLAS scale, AXPY,
+GEMM and Lt matmul commands. Keep device allocations and modules alive through
+replay. Scalar values are copied at capture time. Device pointers keep their
+addresses and read current device data on each launch.
+
+Graph and executable handles own the recorded packets in guest RAM, so regular
+guest checkpoints include them. Destroying the original graph or capture stream
+does not release an executable's packets. Launch submits each packet through
+the existing backend validation and GPU copy-on-write paths, using the launch
+stream for kernels and BLAS. Copies and fills retain their synchronous transport
+semantics. A replay error stops submission and earlier work may have completed.
+There is no native graph upload or reduction in RPC count.
+
+Host transfers, stream synchronization, event joins and records, callbacks,
+stream-ordered allocation/free and nested launches invalidate capture on that
+stream. End the failed capture to clear it. The three capture modes enforce
+end-thread ownership except in relaxed mode. CUDA's full cross-thread unsafe
+API restrictions are absent. Independent streams and ordinary allocator
+bookkeeping remain eager. Graph editing, allocation nodes, device launch and
+multi-stream capture are unsupported. Auto-free and node-priority flags are
+accepted for PyTorch. There are no graph allocations or parallel ready nodes,
+and scheduling uses the replay stream's priority.
+
+Run these from worker/gpu. Each process uses a private Unix backend with a
+1024 MiB CUDA allocation limit.
+
+```sh
+make -j2 test-graphs
+make -j2 test-torch-graphs TORCH_PYTHON=/path/to/torch/python
+```

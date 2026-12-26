@@ -107,6 +107,7 @@ extern "C" int vxGpuCall(unsigned op, const void *input, size_t size, void *outp
     *replySize = 0;
   return guarded([&] {
     require((!size || input) && size <= MaxMessage && (!capacity || output));
+    if (captureBlas(static_cast<Op>(op), {static_cast<const Byte *>(input), size})) return;
     auto bytes = request(static_cast<Op>(op), {static_cast<const Byte *>(input), size});
     if (replySize)
       *replySize = bytes.size();
