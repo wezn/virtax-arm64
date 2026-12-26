@@ -1,0 +1,11 @@
+#!/bin/sh
+# Run a program with the Virtax GPU libraries ahead of any others.
+set -eu
+if [ $# = 0 ]; then
+    echo "Usage: virtax-gpu-run COMMAND [ARGUMENT ...]" >&2
+    exit 2
+fi
+root=$(dirname "$(dirname "$(realpath "$0")")")
+LD_LIBRARY_PATH=$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export LD_LIBRARY_PATH
+exec "$@"
