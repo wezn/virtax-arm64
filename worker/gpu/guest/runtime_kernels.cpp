@@ -131,7 +131,7 @@ cudaError_t launch(const void *host, dim3 grid, dim3 block, void **args, size_t 
                    cudaStream_t stream, bool cooperative) {
   if (!grid.x || !grid.y || !grid.z || !block.x || !block.y || !block.z ||
       shared > UINT_MAX)
-    return finish(cudaErrorInvalidConfiguration);
+    return finish(cudaErrorInvalidValue);
   CUfunction fn;
   if (auto error = function(host, fn))
     return error;
