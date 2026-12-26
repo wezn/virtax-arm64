@@ -66,10 +66,8 @@ cudaError_t unsupported(void **handle) {
 template <class Resolve>
 cudaError_t resolve(const void *host, bool kernel, Resolve action) try {
   CUcontext ctx;
-  if (auto status = context(&ctx))
-    return finish(status);
   unsigned long long contextId;
-  if (auto status = cuCtxGetId(ctx, &contextId))
+  if (auto status = context(&ctx, &contextId))
     return finish(status);
   std::lock_guard guard(registryLock);
   for (auto &[_, binary] : binaries) {
@@ -181,6 +179,17 @@ void vx::rt::forgetModules(CUcontext ctx) {
   std::lock_guard guard(registryLock);
   for (auto &[_, binary] : binaries)
     binary.modules.erase(ctx);
+}
+
+void vx::rt::clearBindings(CUcontext ctx) {
+  std::lock_guard guard(registryLock);
+  for (auto &[_, binary] : binaries) {
+    auto it = binary.modules.find(ctx);
+    if (it != binary.modules.end()) {
+      it->second.functions.clear();
+      it->second.globals.clear();
+    }
+  }
 }
 
 #pragma GCC visibility push(default)

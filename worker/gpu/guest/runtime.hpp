@@ -11,8 +11,9 @@ inline cudaError_t finish(CUresult result) {
   return finish(static_cast<cudaError_t>(result));
 }
 
-CUresult context(CUcontext *current = nullptr);
+CUresult context(CUcontext *current = nullptr, unsigned long long *id = nullptr);
 void forgetModules(CUcontext current);
+void clearBindings(CUcontext current);
 
 template <class Fn, class... Args>
 cudaError_t call(Fn fn, Args... args) {

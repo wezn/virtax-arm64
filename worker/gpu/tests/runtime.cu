@@ -43,9 +43,17 @@ static void driverLookup() {
   int access;
   CUDA(cudaDeviceCanAccessPeer(&access, 0, 0));
   EXPECT(!access);
+  // A driver application can be the original owner of the primary context.
+  CUcontext installed, current;
+  EXPECT(cuDevicePrimaryCtxRetain(&installed, 0) == CUDA_SUCCESS);
+  EXPECT(cuCtxSetCurrent(installed) == CUDA_SUCCESS);
+  CUDA(cudaFree(nullptr));
+  CUDA(cudaDeviceReset());
+  EXPECT(cuCtxGetCurrent(&current) == CUDA_SUCCESS && current == installed);
   cudaStreamCaptureStatus capture;
   CUDA(cudaStreamGetCaptureInfo(nullptr, &capture));
   EXPECT(capture == cudaStreamCaptureStatusNone);
+  EXPECT(cuDevicePrimaryCtxRelease(0) == CUDA_SUCCESS);
 }
 
 static void launches() {
@@ -86,6 +94,10 @@ static void launches() {
     add<<<1, i>>>(a, b, c);
     CUDA(cudaGetLastError());
     EXPECT(readValue() == 6 * i);
+    if (i == 1) {
+      CUDA(cudaDeviceReset());
+      EXPECT(readValue() == 6);
+    }
     EXPECT(cuCtxDestroy(other) == CUDA_SUCCESS);
     CUcontext restored;
     EXPECT(cuCtxGetCurrent(&restored) == CUDA_SUCCESS && restored == primary);
@@ -93,6 +105,8 @@ static void launches() {
   EXPECT(readValue() == 13 + 6 * cooperative);
 
   CUDA(cudaDeviceReset());
+  CUcontext current;
+  EXPECT(cuCtxGetCurrent(&current) == CUDA_SUCCESS && current == primary);
   // NVCC caches a token for each kernel. It must resolve to a fresh module.
   noArgs<<<1, 1>>>();
   CUDA(cudaGetLastError());

@@ -33,6 +33,19 @@ CUresult retain(CUdevice device, CUcontext &current) try {
   auto &state = primaries();
   std::lock_guard guard(state.lock);
   auto &ctx = state.contexts[device];
+  if (ctx) {
+    unsigned long long id;
+    auto status = cuCtxGetId(ctx, &id);
+    if (status == CUDA_ERROR_CONTEXT_IS_DESTROYED || status == CUDA_ERROR_INVALID_CONTEXT) {
+      // A driver application can explicitly reset the primary context.
+      forgetModules(ctx);
+      if (auto error = cuDevicePrimaryCtxRelease(device))
+        return error;
+      ctx = nullptr;
+    } else if (status) {
+      return status;
+    }
+  }
   if (!ctx) {
     if (auto status = cuDevicePrimaryCtxRetain(&ctx, device)) {
       state.contexts.erase(device);
@@ -96,22 +109,28 @@ cudaError_t vx::rt::finish(cudaError_t error) {
   return error;
 }
 
-CUresult vx::rt::context(CUcontext *current) {
+CUresult vx::rt::context(CUcontext *current, unsigned long long *id) {
   if (auto status = cuInit(0))
     return status;
   CUcontext ctx;
   if (auto status = cuCtxGetCurrent(&ctx))
     return status;
-  if (!ctx) {
+  unsigned long long unused;
+  auto status = ctx ? cuCtxGetId(ctx, id ? id : &unused) : CUDA_SUCCESS;
+  if (!ctx || status == CUDA_ERROR_CONTEXT_IS_DESTROYED) {
+    // A reset deactivates the primary context without taking it off any
+    // thread's stack. The driver can still identify its device. A destroyed
+    // non-primary context has no such device and must remain an error.
     CUdevice device;
-    if (auto status = cuDeviceGet(&device, 0))
-      return status;
-    if (auto status = activate(device, ctx))
-      return status;
+    if (auto error = ctx ? cuCtxGetDevice(&device) : cuDeviceGet(&device, 0))
+      return ctx ? status : error;
+    if (auto error = activate(device, ctx))
+      return error;
+    status = id ? cuCtxGetId(ctx, id) : CUDA_SUCCESS;
   }
-  if (current)
+  if (!status && current)
     *current = ctx;
-  return CUDA_SUCCESS;
+  return status;
 }
 
 #pragma GCC visibility push(default)
@@ -381,16 +400,37 @@ cudaError_t cudaDeviceReset() {
   auto &state = primaries();
   std::lock_guard guard(state.lock);
   auto it = state.contexts.find(device);
-  if (it == state.contexts.end() || it->second != ctx)
-    return finish(cudaErrorIncompatibleDriverContext);
+  CUcontext primary = nullptr;
+  if (it != state.contexts.end()) {
+    primary = it->second;
+  } else {
+    // A driver caller may have retained and installed the primary itself.
+    unsigned flags;
+    int active;
+    if (auto status = cuDevicePrimaryCtxGetState(device, &flags, &active))
+      return finish(status);
+    if (active) {
+      if (auto status = cuDevicePrimaryCtxRetain(&primary, device))
+        return finish(status);
+      if (auto status = cuDevicePrimaryCtxRelease(device))
+        return finish(status);
+    }
+  }
+  if (ctx != primary) {
+    // Driver-owned contexts keep their allocations and module globals.
+    clearBindings(ctx);
+    return cudaSuccess;
+  }
   if (auto status = cuDevicePrimaryCtxReset(device))
     return finish(status);
   forgetModules(ctx);
-  state.contexts.erase(it);
-  // Reset destroys resources but leaves the runtime's retain outstanding.
-  if (auto status = cuDevicePrimaryCtxRelease(device))
-    return finish(status);
-  return finish(cuCtxSetCurrent(nullptr));
+  if (it != state.contexts.end()) {
+    // Reset destroys resources but leaves the runtime's retain outstanding.
+    if (auto status = cuDevicePrimaryCtxRelease(device))
+      return finish(status);
+    state.contexts.erase(it);
+  }
+  return cudaSuccess;
 }
 
 cudaError_t cudaDeviceSynchronize() { return call(cuCtxSynchronize); }
@@ -442,11 +482,10 @@ cudaError_t cudaDeviceCanAccessPeer(int *out, int ordinal, int peer) {
   CUdevice device;
   if (auto status = lookup(device, ordinal))
     return finish(status);
-  if (auto status = cuDeviceGet(&device, peer))
+  CUdevice other;
+  if (auto status = cuDeviceGet(&other, peer))
     return finish(status);
-  // A v1 session exposes one device and no peer mappings.
-  *out = 0;
-  return cudaSuccess;
+  return finish(cuDeviceCanAccessPeer(out, device, other));
 }
 
 cudaError_t cudaDeviceEnablePeerAccess(int peer, unsigned flags) {
