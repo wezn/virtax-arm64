@@ -30,7 +30,7 @@ int main(int argc, char **) {
   check(resolve, "missing eglGetProcAddress");
 #define PROC(symbol)                                                                               \
   auto symbol = reinterpret_cast<decltype(&::symbol)>(resolve(#symbol));                           \
-  check(symbol &&dlsym(library, #symbol) == reinterpret_cast<void *>(symbol), #symbol);
+  check(symbol && dlsym(library, #symbol) == reinterpret_cast<void *>(symbol), #symbol);
 #include "../procedures.inc"
 #undef PROC
   check(!eglGetProcAddress("glMapBufferOES") && !eglGetProcAddress("eglCreateImageKHR") &&

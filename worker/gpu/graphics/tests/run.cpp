@@ -9,11 +9,12 @@ using namespace vx;
 using namespace vx::graphics;
 
 int main(int argc, char **argv) {
-  valid(argc >= 4, "usage: run BUILD {direct|replay|draw} executable [args...]");
+  valid(argc >= 4, "usage: run BUILD {direct|replay|draw|compile|link} executable [args...]");
   std::string build = argv[1], mode = argv[2];
   bool replay = mode == "replay";
   bool afterDraw = mode == "draw";
-  valid(replay || afterDraw || mode == "direct");
+  bool afterCompile = mode == "compile", afterLink = mode == "link";
+  valid(replay || afterDraw || afterCompile || afterLink || mode == "direct");
   int sockets[2];
   valid(!socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), "socketpair");
   pid_t child = fork();
@@ -51,8 +52,10 @@ int main(int argc, char **argv) {
       Reader command(data);
       command.u();
       auto cmd = Cmd(command.u());
-      if ((replay && cmd == Cmd::Present) ||
-          (afterDraw && !restores && (cmd == Cmd::DrawArrays || cmd == Cmd::DrawElements))) {
+      bool boundary = (afterDraw && (cmd == Cmd::DrawArrays || cmd == Cmd::DrawElements)) ||
+                      (afterCompile && cmd == Cmd::CompileShader) ||
+                      (afterLink && cmd == Cmd::LinkProgram);
+      if ((replay && cmd == Cmd::Present) || (!restores && boundary)) {
         {
           Out file(point.c_str());
           context->save(file);
@@ -80,6 +83,7 @@ int main(int argc, char **argv) {
     valid(errno == EINTR);
   std::fprintf(stderr, "forwarded %lu graphics calls, restored %d times, child status %d\n",
                sequence, restores, status);
-  return failed || !sequence || ((replay || afterDraw) && !restores) || !WIFEXITED(status) ||
-         WEXITSTATUS(status);
+  if (failed || !sequence || (mode != "direct" && !restores) || !WIFEXITED(status))
+    return 2;
+  return WEXITSTATUS(status);
 }

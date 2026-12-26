@@ -104,3 +104,7 @@ $(BUILD)/egl: tests/egl.cpp procedures.inc | $(BUILD)
 test-egl: $(BUILD)/egl harness
 	env -u VX_TEST_FD LD_LIBRARY_PATH=$(GUEST):$(BUILD)/test $(BUILD)/egl offline
 	$(BUILD)/run $(BUILD) replay $(BUILD)/egl
+
+.PHONY: test-piglit-parity
+test-piglit-parity: harness
+	sh tests/piglit.sh $(BUILD) parity
