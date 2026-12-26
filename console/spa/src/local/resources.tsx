@@ -54,7 +54,9 @@ function internetStatus(network: Network | undefined) {
 }
 
 function gpuAccess(network: Network) {
-  if (network.vgpu) return network.gpu ? "vGPU + matrix" : "vGPU";
+  if (network.vgpu) {
+    return ["vGPU", network.virgl && "VirGL", network.gpu && "matrix"].filter(Boolean).join(" + ");
+  }
   return network.gpu ? "Matrix gateway" : "Off";
 }
 
@@ -517,6 +519,7 @@ function OtherInfo({ item, data, visit }: { item: Exclude<Item, Machine>; data: 
                 : "None",
             ],
             ["vGPU compute", item.vgpu ? "Enabled" : "Off"],
+            ["VirGL graphics", item.virgl ? "Enabled" : "Off"],
             ["Matrix gateway", item.gpu ? (item.info?.device ?? "Enabled") : "Off"],
             ["Matrix calls", item.gpu ? (item.info?.jobs ?? "Unavailable") : null],
             ["Created", when(item.created)],
@@ -539,6 +542,7 @@ function OtherInfo({ item, data, visit }: { item: Exclude<Item, Machine>; data: 
         ["/data", item.data_mib ? memory(item.data_mib) : "None"],
         ["Host space", bytes(item.allocated)],
         ["vGPU state", item.vgpu ? gpuBytes(item.gpu_bytes, " included in host space") : "None"],
+        ["VirGL state", item.virgl ? gpuBytes(item.virgl_bytes, " included in host space") : "None"],
         [
           "Network",
           network ? <Link kind="networks" name={network.name} visit={visit} /> : `${item.network} (removed)`,

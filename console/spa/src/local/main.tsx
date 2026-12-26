@@ -208,6 +208,7 @@ function App() {
             ? [item.source, item.image.reference]
             : [item.machine, item.image?.reference];
     if ("vgpu" in item && item.vgpu) related.push("vGPU");
+    if ("virgl" in item && item.virgl) related.push("VirGL");
     if ("gpu" in item && item.gpu) related.push("matrix gateway");
     return [item.name, ...related].join(" ").toLowerCase().includes(query.trim().toLowerCase());
   });
