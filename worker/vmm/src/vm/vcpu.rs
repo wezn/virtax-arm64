@@ -143,6 +143,8 @@ fn install() {
 }
 
 pub struct Buses {
+    #[cfg(target_arch = "aarch64")]
+    pub(super) affinity: Option<nix::sched::CpuSet>,
     pub ports: Bus,
     pub memory: Bus,
     pub psci: super::arch::Psci,
@@ -347,6 +349,15 @@ fn settle(vcpu: &mut VcpuFd) {
 }
 
 fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSender<Ending>) {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(allowed) = &buses.affinity
+        && let Err(error) = nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), allowed)
+    {
+        let _ = endings.send(Ending::Crash(format!(
+            "cannot place ARM vCPU {id}: {error}"
+        )));
+        return;
+    }
     RUN.with(|run| run.set(lock(&cell).get_kvm_run()));
     // SAFETY: pthread_self has no preconditions.
     buses.psci.here(id, unsafe { libc::pthread_self() });

@@ -1351,7 +1351,7 @@ impl Machine {
 
     async fn begin_now(
         self: &Arc<Self>,
-        request: BeginRequest,
+        mut request: BeginRequest,
         newer: Newer,
     ) -> Result<BeginAnswer, Status> {
         let (dropped, mounted, marks, stopping, known, before, earlier) = {
@@ -1376,6 +1376,14 @@ impl Machine {
             return Err(Status::unavailable("the machine is stopping"));
         }
         StopSignal::of(&request).map_err(|error| Status::invalid_argument(error.to_string()))?;
+        // A local boot or restore carries a one-use time and entropy sample.
+        // Keep it out of the saved request and later handoffs.
+        if let Some(wake) = request.wake.take() {
+            crate::comeback::wake(wake).map_err(internal)?;
+            if dropped && request.nets.iter().all(|net| net.name_servers.is_empty()) {
+                known.clear_name_servers(Path::new("/")).map_err(internal)?;
+            }
+        }
         let wanted: Vec<Mount> = request
             .mounts
             .iter()

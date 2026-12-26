@@ -6174,6 +6174,7 @@ dependencies = [
  "kvm-ioctls",
  "libc",
  "linux-loader",
+ "nix 0.32.0",
  "opentelemetry",
  "prost",
  "protox",
@@ -6220,8 +6221,10 @@ name = "virtax-worker"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "axum",
  "bytes",
  "clap",
+ "getrandom 0.4.3",
  "hickory-proto",
  "hyper-util",
  "libc",
@@ -6248,6 +6251,8 @@ dependencies = [
  "tracing-subscriber",
  "vhost",
  "virtax-cluster",
+ "virtax-cluster-proto",
+ "virtax-control-api",
  "virtax-fabric",
  "virtax-fabric-maps",
  "virtax-host-module",

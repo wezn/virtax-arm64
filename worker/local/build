@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Build the standalone worker and guest, vx and the ARM64 console.
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")/../.."
+if [[ $(uname -s) != Linux || $(uname -m) != aarch64 || $EUID == 0 ]]; then
+    echo "Build as an ordinary user on Linux ARM64" >&2
+    exit 1
+fi
+tools=$PWD/target/arm64-tools/usr
+if [[ -d $tools ]]; then
+    export PATH="$tools/bin:$tools/lib/go/bin:$PATH"
+fi
+export GOTOOLCHAIN=local
+go_version=$(sed -n 's/^go_version=//p' setup)
+if [[ $(go env GOVERSION 2>/dev/null || true) != "go$go_version" ]] ||
+    ! command -v bpf-linker >/dev/null || ! command -v bun >/dev/null || ! command -v node >/dev/null; then
+    echo "Go $go_version, bpf-linker, Bun and Node are required. On Ubuntu 24.04, run worker/local/prepare-tools." >&2
+    exit 1
+fi
+./setup --go-modules
+(cd worker/images && go mod verify)
+export CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-off}
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-2}
+export CARGO_BUILD_JOBS=${JOBS:-${CARGO_BUILD_JOBS:-4}}
+VIRTAX_NO_HOST_MODULE=1 cargo build --locked --release --target-dir target \
+    -p virtax-worker -p virtax-vmm -p virtax-init --features virtax-init/guest -p virtax-cli
+cd console/spa
+bun install --frozen-lockfile
+bun run build:arm64
+test -s dist/arm64/local.html && test -d dist/arm64/assets

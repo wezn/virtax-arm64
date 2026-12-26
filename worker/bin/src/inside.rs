@@ -138,6 +138,7 @@ pub fn begin(
         machine: machine.to_owned(),
         nets: Vec::new(),
         name: (!name.is_empty()).then(|| name.to_owned()),
+        wake: None,
     }
     .encode_to_vec();
     Begin {
@@ -265,7 +266,10 @@ pub fn unknown_to_init(error: &anyhow::Error) -> bool {
         .is_some_and(|status| status.code() == tonic::Code::Unimplemented)
 }
 
-async fn once(socket: &std::path::Path, begin: &[u8]) -> anyhow::Result<init::BeginAnswer> {
+pub(crate) async fn once(
+    socket: &std::path::Path,
+    begin: &[u8],
+) -> anyhow::Result<init::BeginAnswer> {
     let bytes = called(socket, BEGIN, "BeginAnswer", begin.to_vec()).await?;
     init::BeginAnswer::decode(bytes.as_slice())
         .context("init answered something that is no BeginAnswer")

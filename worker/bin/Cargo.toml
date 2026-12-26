@@ -7,17 +7,21 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+axum = { workspace = true, features = ["json", "ws"] }
 clap.workspace = true
+getrandom.workspace = true
 hickory-proto.workspace = true
 libc.workspace = true
-nix = { workspace = true, features = ["signal", "process", "socket"] }
+nix = { workspace = true, features = ["signal", "process", "socket", "user"] }
 prost.workspace = true
+prost-types.workspace = true
 bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "sync"] }
+tokio = { workspace = true, features = ["io-util", "sync", "fs"] }
 tokio-stream.workspace = true
 tokio-util.workspace = true
 hyper-util.workspace = true
@@ -26,6 +30,8 @@ tonic.workspace = true
 tonic-prost.workspace = true
 tracing.workspace = true
 virtax-cluster = { workspace = true, features = ["telemetry"] }
+virtax-cluster-proto.workspace = true
+virtax-control-api.workspace = true
 virtax-fabric.workspace = true
 virtax-fabric-maps.workspace = true
 virtax-host-module.workspace = true
@@ -46,9 +52,7 @@ tonic-prost-build.workspace = true
 
 [dev-dependencies]
 virtax-cluster = { workspace = true, features = ["counted", "from-rest", "rules-at", "rules-five", "telemetry"] }
-prost-types.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-tempfile.workspace = true
 tracing-subscriber.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
 virtax-images = { workspace = true, features = ["testing"] }

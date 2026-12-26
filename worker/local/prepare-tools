@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Stage the upstream ARM64 tools in this checkout without changing the host.
+set -euo pipefail
+umask 077
+cd "$(dirname "$(realpath "$0")")/../.."
+[[ $EUID != 0 && $(uname -s) == Linux && $(uname -m) == aarch64 ]] || {
+    echo "Run as an ordinary ARM64 Linux user." >&2
+    exit 1
+}
+tools=$PWD/target/arm64-tools
+setup=$PWD/setup
+mkdir -p target
+stage=$(mktemp -d "$PWD/target/.tools.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+cd "$stage"
+
+# Use the same pins and hashes as ./setup. Running the full setup would
+# install system packages and change the user's default tools.
+version() {
+    sed -n "s/^${1}_version=//p" "$setup"
+}
+download() {
+    local digest
+    digest=$(sed -n "/^aarch64)/,/^    ;;/s/^    ${1}_sha256=//p" "$setup")
+    [[ $digest =~ ^[0-9a-f]{64}$ ]] || { echo "No ARM64 hash for $1 in setup" >&2; exit 1; }
+    curl --fail --location --silent --show-error --retry 3 --proto '=https' "$2" -o "$3"
+    echo "$digest  $3" | sha256sum --check
+}
+
+mkdir -p tools/usr/{bin,lib}
+download go "https://go.dev/dl/go$(version go).linux-arm64.tar.gz" go.tar.gz
+tar -xzf go.tar.gz -C tools/usr/lib
+GOTOOLCHAIN=local tools/usr/lib/go/bin/go version
+
+download bpf_linker "https://github.com/aya-rs/bpf-linker/releases/download/v$(version bpf_linker)/bpf-linker-aarch64-unknown-linux-musl.tar.zst" bpf-linker.tar.zst
+tar --zstd -xf bpf-linker.tar.zst -C tools/usr/bin bpf-linker
+tools/usr/bin/bpf-linker --version
+
+download bun "https://github.com/oven-sh/bun/releases/download/bun-v$(version bun)/bun-linux-aarch64.zip" bun.zip
+unzip -q bun.zip bun-linux-aarch64/bun
+install -m700 bun-linux-aarch64/bun tools/usr/bin/
+tools/usr/bin/bun --version
+
+node=$(version node)
+archive=node-v$node-linux-arm64
+download node "https://nodejs.org/dist/v$node/$archive.tar.xz" node.tar.xz
+tar -xJf node.tar.xz -C tools/usr/bin --strip-components=2 "$archive/bin/node"
+tools/usr/bin/node --version
+
+# fsck.erofs is used by the VMM's asset tests.
+apt-get download erofs-utils
+dpkg-deb --extract erofs-utils_*.deb tools
+if [[ -d $tools ]]; then mv "$tools" old; fi
+mv tools "$tools"
+echo "Ready for worker/local/build."
