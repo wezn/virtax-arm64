@@ -206,3 +206,7 @@ test-graphics: $(BUILD)/khronos
 	$(MAKE) -C graphics test
 
 -include $(shell find $(BUILD)/obj -name '*.d' 2>/dev/null)
+
+# Static initramfs helper, staged only by the local GPU profile.
+$(BUILD)/virtax-gpu-owner: $(BUILD)/obj/guest/owner.o
+	$(CXX) -static -pthread -s $< -o $@

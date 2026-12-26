@@ -19,4 +19,8 @@ if [ "${VIRTAX_VIRGL:-}" = 1 ]; then
     done < /kernel/virgl
 fi
 unset VIRTAX_VIRGL
+if [ "${VIRTAX_GPU_OWNER:-}" = 1 ] && [ -x /init/virtax-gpu-owner ]; then
+    /init/virtax-gpu-owner --background
+fi
+unset VIRTAX_GPU_OWNER
 exec /init/virtax-init --library libvirtax_init.so

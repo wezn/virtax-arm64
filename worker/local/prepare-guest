@@ -6,14 +6,26 @@ set -euo pipefail
 here=$(dirname "$(realpath "$0")")
 bin=$(realpath "${1:?supply the Cargo output directory}")
 out=$(realpath -m "${2:?supply the output cpio path}")
-virgl=${3:-}
-[[ $# -le 3 && ( -z $virgl || $virgl == --virgl ) ]] || { echo "Usage: prepare-guest CARGO_OUTPUT CPIO [--virgl]" >&2; exit 2; }
+shift 2
+gpu=
+virgl=
+for option in "$@"; do
+    case "$option" in
+        --gpu) gpu=1 ;;
+        --virgl) virgl=--virgl ;;
+        *) echo "Usage: prepare-guest CARGO_OUTPUT CPIO [--gpu] [--virgl]" >&2; exit 2 ;;
+    esac
+done
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 mkdir -p "$root"/{bin,dev,sys,proc,init/lib,kernel,tmp}
 cp /usr/bin/busybox "$root/bin/"
 ln -s busybox "$root/bin/sh"
 cp "$here/start" "$root/start"
+if [[ -n $gpu ]]; then
+    make -j2 -C "$here/../gpu" .build/virtax-gpu-owner
+    cp "$here/../gpu/.build/virtax-gpu-owner" "$root/init/"
+fi
 cp "$bin"/{virtax-init,libvirtax_init.so} "$root/init/"
 strip "$root"/init/{virtax-init,libvirtax_init.so}
 for lib in /lib/ld-linux-aarch64.so.1 /lib/aarch64-linux-gnu/{libgcc_s.so.1,libc.so.6,libm.so.6}; do
