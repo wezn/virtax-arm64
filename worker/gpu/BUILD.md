@@ -51,7 +51,8 @@ Child processes inherit the setting. To set it for a shell or a service, export
 `LD_LIBRARY_PATH=/opt/virtax-gpu/lib`.
 
 Build CUDA programs with `nvcc --cudart shared`. By default `nvcc` links its own static runtime,
-which this bundle cannot replace. Programs that link `-lcublas -lcudart` or `-lEGL -lGLESv2` on the
+which this bundle does not support. Such a program fails with
+`cudaErrorCallRequiresNewerDriver`. Programs that link `-lcublas -lcudart` or `-lEGL -lGLESv2` on the
 host run unchanged. The supported calls are a subset, described in
 [graphics/README.md](graphics/README.md) for EGL and GLES2.
 
