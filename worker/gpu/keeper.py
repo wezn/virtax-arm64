@@ -3,8 +3,29 @@ import array
 import asyncio
 import contextlib
 import os
+import resource
 import socket
 import struct
+
+
+def page_capacity():
+    """Leave room for control connections, VMMs and in-flight descriptors."""
+    # One exported file per 2 MiB page. The usual 1024-file soft limit
+    # cannot even hold a single VM's default 8 GiB. Each local network
+    # allows 16 VMs. Only its private keeper needs this many files.
+    reserve = 512
+    target = 16 * (8192 // 2) + reserve
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY:
+        return target - reserve
+    goal = target if hard == resource.RLIM_INFINITY else min(target, hard)
+    if goal > soft:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (goal, hard))
+            soft = goal
+        except (OSError, ValueError):
+            pass  # A restricted keeper can still restore from disk.
+    return max(0, soft - reserve)
 
 
 class PagePool:
@@ -15,6 +36,7 @@ class PagePool:
     """
 
     def __init__(self):
+        self.capacity = page_capacity()
         self.pages = {}  # key -> [OS descriptor, holder count]
         self.holders = {}  # socket -> set of referenced keys
 
@@ -60,12 +82,16 @@ class PagePool:
             elif command == b'+' and len(handles) == 1 and key not in held:
                 # Two concurrent cold restores may race to publish the same
                 # page. Return the winner's descriptor in that case.
-                if key not in self.pages:
+                if key in self.pages:
+                    self._share(channel, key)
+                elif len(self.pages) >= self.capacity:
+                    # Decline just this page. Keep the channel usable for
+                    # releasing and importing pages we already hold.
+                    channel.send(b'0')
+                else:
                     self.pages[key] = [handles.pop(), 1]
                     held.add(key)
                     channel.send(b'1')
-                else:
-                    self._share(channel, key)
             elif command == b'?' and key not in held:
                 if key in self.pages:
                     self._share(channel, key)
