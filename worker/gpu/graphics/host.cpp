@@ -3,6 +3,7 @@
 #include "../host/checkpoint.hpp"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <GLES2/gl2ext.h>
 #include <tuple>
 #include <unordered_map>
 
@@ -991,6 +992,7 @@ u32 stateWidth(GLenum key) {
   case GL_IMPLEMENTATION_COLOR_READ_TYPE:
   case GL_LINE_WIDTH:
   case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS:
+  case GL_MAX_CLIP_DISTANCES_EXT: // Also queried by ES2 shader runners.
   case GL_MAX_CUBE_MAP_TEXTURE_SIZE:
   case GL_MAX_FRAGMENT_UNIFORM_VECTORS:
   case GL_MAX_RENDERBUFFER_SIZE:
