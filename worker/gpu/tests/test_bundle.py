@@ -12,7 +12,8 @@ sys.path.insert(0, str(GPU))
 from guest_install import read_bundle  # noqa: E402
 
 BUNDLE = Path(os.environ.get("VIRTAX_GPU_BUNDLE", GPU / ".build/vgpu"))
-OURS = {"libcuda.so.1", "libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13", "libEGL.so.1", "libGLESv2.so.2"}
+OURS = {"libcuda.so.1", "libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13", "libEGL.so.1", "libGLESv2.so.2",
+        "libvirtax_torch.so.1"}
 GLIBC = {"libc.so.6", "libm.so.6", "ld-linux-aarch64.so.1"}
 
 
@@ -48,10 +49,10 @@ class Bundle(unittest.TestCase):
             with self.subTest(path.name):
                 self.assertIn("AArch64", output("readelf", "-hW", path))
                 info = dynamic(path)
-                self.assertLessEqual(set(info["NEEDED"]), OURS | GLIBC)
+                self.assertLessEqual(set(info.get("NEEDED", [])), OURS | GLIBC)
                 versions = re.findall(r"GLIBC_(\d+)\.(\d+)", output("readelf", "-VW", path))
                 # The installer names this version when the libraries do not load.
-                self.assertLessEqual(max((int(a), int(b)) for a, b in versions), (2, 38))
+                self.assertLessEqual(max(((int(a), int(b)) for a, b in versions), default=(0, 0)), (2, 38))
                 if path.parent.name == "lib":
                     self.assertEqual(info["SONAME"], [path.name])
                     self.assertEqual(info["RPATH"], ["$ORIGIN"])
@@ -77,6 +78,10 @@ class Bundle(unittest.TestCase):
             if name in ("libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13"):
                 functions = [s for s in symbols if s != name]
                 self.assertTrue(all(s.endswith("@@" + name) for s in functions), name)
+        # A preload must override this one ATen function and nothing else.
+        gate = output("nm", "-D", "--defined-only", BUNDLE / "lib/libvirtax_torch.so.1")
+        self.assertEqual([line.split()[-1] for line in gate.splitlines()],
+                         ["_ZNK2at7Context16userEnabledCuDNNEv"])
         driver = output("nm", "-D", "--defined-only", BUNDLE / "lib/libcuda.so.1")
         self.assertIn(" vxGpuCall\n", driver)
 
