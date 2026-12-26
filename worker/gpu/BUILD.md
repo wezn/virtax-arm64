@@ -4,7 +4,8 @@ This directory builds two things for Linux ARM64.
 
 * `virtax-gpud`, the backend that runs on the NVIDIA host, one process per machine.
 * A guest bundle with Virtax's own `libcuda`, `libcudart`, `libcublas`, `libcublasLt`, `libEGL` and
-  `libGLESv2`. They forward calls to the backend over vsock. The bundle contains no NVIDIA
+  `libGLESv2`. They forward calls to the backend over vsock. A small `libvirtax_torch` selects
+  PyTorch's own convolution kernels in place of cuDNN. The bundle contains no NVIDIA
   driver or library files.
 
 **Use this for trusted guests only.** A guest on a `--vgpu` network submits native GPU work to
@@ -62,15 +63,15 @@ The staged directory and the guest directory have the same layout.
 
 | Path | Contents |
 | --- | --- |
-| `lib/` | `libcuda.so.1`, `libcudart.so.13`, `libcublas.so.13`, `libEGL.so.1`, `libGLESv2.so.2` and a relative `.so` symlink for each |
+| `lib/` | `libcuda.so.1`, `libcudart.so.13`, `libcublas.so.13`, `libcublasLt.so.13`, `libEGL.so.1`, `libGLESv2.so.2`, `libvirtax_torch.so.1` and a relative `.so` symlink for each |
 | `bin/virtax-gpu-run` | Run a command with the libraries. Add `--torch` before Python for the [PyTorch test](tests/torch.md) |
 | `bin/virtax-gpu-info` | Show the GPU. `--load-only` checks the libraries without a backend |
 | `bin/virtax-gpu-test` | Run the three examples and check their results |
 | `bin/runtime`, `bin/blas`, `bin/orrery` | CUDA runtime, cuBLAS and GLES2 examples |
 | `SHA256SUMS` | Digests of the files above. The symlinks are not listed |
 
-Each library has NVIDIA's SONAME, and the runtime and cuBLAS have its symbol versions. Each uses
-an `$ORIGIN` RPATH. This makes all six share the one session in the `libcuda.so.1` beside them,
+Each library except `libvirtax_torch` has NVIDIA's SONAME, and the runtime and cuBLAS have its symbol versions. Each uses
+an `$ORIGIN` RPATH. This makes them all share the one session in the `libcuda.so.1` beside them,
 even if another `libcuda` is on the search path. libstdc++ and libgcc are linked statically and
 hidden, so the guest needs only glibc 2.38 or later. Ubuntu 24.04 has 2.39. Installing also uses
 `sha256sum`, `realpath` and `mktemp`, which are in its base image.
@@ -105,6 +106,7 @@ builds only the guest side in `.build/vgpu`. Set `CUDA_HOME`, `CUDA_ARCH` (defau
 | `test-mixed` | Host GPU | Compare FP16 and BF16 products with native cuBLAS, check rejected requests and forked writes |
 | `test-lt` | Host GPU and CUDA PyTorch wheel | Check cuBLASLt bias, layout and replay behavior with [ordinary PyTorch layers](tests/mixed.md) |
 | `test-torch` | Host GPU and CUDA PyTorch wheel | Run [FP32 training](tests/torch.md) and a [mixed-precision transformer](tests/mixed.md) through the guest ABI. Set `TORCH_PYTHON` to the wheel’s Python interpreter |
+| `test-conv` | Host GPU and CUDA PyTorch wheel | Check [convolutions and a small CNN](tests/conv.md), and restore the backend between forward and backward |
 | `test-graphics` | Host GPU | The core targets in [graphics](graphics/README.md) |
 
 To run any program on the host through a private backend, without a VM, use the following.
