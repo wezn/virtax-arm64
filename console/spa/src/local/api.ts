@@ -1,11 +1,24 @@
 export type Image = { reference: string; digest: string; command: string[] };
 type Resource = { name: string; created: number };
+export type Device = {
+  ok: boolean;
+  name: string;
+  allocated_bytes: number;
+  mapped_bytes: number;
+  limit_bytes: number;
+  shared_bytes: number;
+  cow_bytes: number;
+  imported_bytes: number;
+  launches: number;
+  sessions: number;
+};
 export type Machine = Resource & {
   phase: string;
   address: string;
   gateway: string;
   network: string;
   vgpu: boolean;
+  device?: Device | null;
   cpus: number;
   memory_mib: number;
   disk: string;

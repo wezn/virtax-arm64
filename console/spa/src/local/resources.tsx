@@ -11,6 +11,7 @@ import {
   HardDrive,
   Layers3,
   LoaderCircle,
+  MemoryStick,
   Network as NetIcon,
   Pause,
   Play,
@@ -41,6 +42,7 @@ import { GpuWarning, type Change, type Edit } from "./editor";
 const Shell = lazy(() => import("./shell"));
 export const icons = { machines: Server, disks: HardDrive, networks: NetIcon, points: Camera };
 type Visit = (kind: Kind, name?: string) => void;
+type InventoryStatus = "ready" | "refreshing" | "offline";
 
 function Phase({ phase }: { phase: string }) {
   return <span className={`phase ${phase}`}>{phase}</span>;
@@ -54,6 +56,34 @@ function internetStatus(network: Network | undefined) {
 function gpuAccess(network: Network) {
   if (network.vgpu) return network.gpu ? "vGPU + matrix" : "vGPU";
   return network.gpu ? "Matrix gateway" : "Off";
+}
+
+function deviceReading(machine: Machine, status: InventoryStatus) {
+  if (status === "offline") return { label: "Offline", message: "The worker is offline. Refresh to retry." };
+  if (status === "refreshing") return { label: "Refreshing…", message: "Refreshing vGPU statistics…" };
+  if (machine.phase === "starting") return { label: "Starting…", message: "Waiting for the machine to start…" };
+  if (machine.phase === "stopped") return { label: "Stopped", message: "Start the machine to see vGPU statistics." };
+  if ((machine.phase === "running" || machine.phase === "paused") && machine.device?.ok === true) {
+    return { device: machine.device };
+  }
+  return { label: "Unavailable", message: "vGPU statistics are unavailable. The next inventory refresh will retry." };
+}
+
+const validCounter = (value: number) => Number.isSafeInteger(value) && value >= 0;
+const gpuCount = (value: number) => validCounter(value) ? value.toLocaleString() : "Unavailable";
+function gpuBytes(value: number, suffix = "") {
+  if (!validCounter(value)) return "Unavailable";
+  return (
+    <span title={`${value.toLocaleString()} bytes`}>
+      {bytes(value)}{suffix}
+    </span>
+  );
+}
+
+function Allocation({ machine, status }: { machine: Machine; status: InventoryStatus }) {
+  if (!machine.vgpu) return "—";
+  const reading = deviceReading(machine, status);
+  return reading.device ? gpuBytes(reading.device.allocated_bytes) : reading.label;
 }
 
 function Row({ item, data }: { item: Item; data: Inventory }) {
@@ -111,14 +141,17 @@ export function Table({
   data,
   active,
   visit,
+  status,
 }: {
   kind: Kind;
   rows: Item[];
   data: Inventory;
   active?: string;
   visit: Visit;
+  status: InventoryStatus;
 }) {
   const Icon = icons[kind];
+  const showAllocation = kind === "machines" && data.machines.some((m) => m.vgpu);
   const columns = {
     machines: ["State", "Image", "Resources", "Private IP"],
     disks: ["Type", "Machine", "Capacity", "Allocated"],
@@ -134,6 +167,7 @@ export function Table({
             {columns.map((c) => (
               <th key={c}>{c}</th>
             ))}
+            {showAllocation && <th className="gpu-allocation">vGPU allocated</th>}
             <th aria-label="Details" />
           </tr>
         </thead>
@@ -152,6 +186,11 @@ export function Table({
                 </button>
               </td>
               <Row item={item} data={data} />
+              {showAllocation && "phase" in item && (
+                <td className="gpu-allocation">
+                  <Allocation machine={item} status={status} />
+                </td>
+              )}
               <td>
                 <ChevronRight size={14} />
               </td>
@@ -242,7 +281,63 @@ function LogsView({ machine }: { machine: string }) {
     </div>
   );
 }
-function MatrixGateway({ machine }: { machine: Machine }) {
+function DeviceStats({ machine, status }: { machine: Machine; status: InventoryStatus }) {
+  const { device, message } = deviceReading(machine, status);
+  if (!device)
+    return (
+      <div className="pane">
+        <h3>vGPU device</h3>
+        <p role="status" className="hint">
+          {message}
+        </p>
+      </div>
+    );
+  return (
+    <div className="facts-grid">
+      <section>
+        <h3>
+          <Cpu />
+          vGPU device
+        </h3>
+        <Facts
+          entries={[
+            ["Name", device.name || "Unavailable"],
+            ["Sessions", gpuCount(device.sessions)],
+            ["Launches", gpuCount(device.launches)],
+          ]}
+        />
+      </section>
+      <section>
+        <h3>
+          <MemoryStick />
+          GPU memory
+        </h3>
+        <Facts
+          entries={[
+            ["Allocated", gpuBytes(device.allocated_bytes)],
+            ["Mapped", gpuBytes(device.mapped_bytes)],
+            ["Limit", gpuBytes(device.limit_bytes)],
+          ]}
+        />
+      </section>
+      <section>
+        <h3>
+          <Layers3 />
+          Memory sharing
+        </h3>
+        <Facts
+          entries={[
+            ["Shared", gpuBytes(device.shared_bytes)],
+            ["Copy-on-write", gpuBytes(device.cow_bytes)],
+            ["Imported", gpuBytes(device.imported_bytes)],
+          ]}
+        />
+      </section>
+    </div>
+  );
+}
+
+function MatrixGateway({ machine, disabled }: { machine: Machine; disabled: boolean }) {
   const [answer, write] = useState("");
   const [pending, set] = useState(false);
   async function test() {
@@ -260,11 +355,12 @@ function MatrixGateway({ machine }: { machine: Machine }) {
     }
   }
   return (
-    <div className="pane">
+    <div className="pane matrix-gateway">
       <div className="vx-between">
         <h3>CUDA matrix gateway</h3>
-        <button className="vx-btn primary" disabled={pending} onClick={test}>
-          {pending ? <LoaderCircle className="animate-spin" /> : <Play />}Test GPU
+        <button className="vx-btn primary" disabled={pending || disabled} onClick={test}>
+          {pending ? <LoaderCircle className="animate-spin" /> : <Play />}
+          {machine.vgpu ? "Test matrix" : "Test GPU"}
         </button>
       </div>
       <p className="hint">
@@ -281,26 +377,35 @@ function MatrixGateway({ machine }: { machine: Machine }) {
   );
 }
 
-function MachineInfo({ item: m, data, visit }: { item: Machine; data: Inventory; visit: Visit }) {
+function MachineInfo({
+  item: m,
+  data,
+  visit,
+  status,
+}: {
+  item: Machine;
+  data: Inventory;
+  visit: Visit;
+  status: InventoryStatus;
+}) {
   const [tab, select] = useState("Overview");
   const network = data.networks.find((n) => n.name === m.network);
-  const gpu = network?.gpu;
   const running = m.phase === "running";
-  const active = running ? tab : "Overview";
   const tabs = [
-    { name: "Overview", Icon: Layers3 },
-    { name: "Shell", Icon: SquareTerminal },
-    { name: "Logs", Icon: FileText },
-    ...(gpu ? [{ name: "GPU", Icon: Cpu }] : []),
+    { name: "Overview", Icon: Layers3, disabled: false },
+    { name: "Shell", Icon: SquareTerminal, disabled: !running },
+    { name: "Logs", Icon: FileText, disabled: !running },
+    ...(m.vgpu || network?.gpu ? [{ name: "GPU", Icon: Cpu, disabled: !running && !m.vgpu }] : []),
   ];
+  const active = tabs.find((t) => t.name === tab && !t.disabled)?.name ?? "Overview";
   const snapshots = data.points.filter((p) => p.source === m.name);
   return (
     <>
       <div className="vx-tabs">
-        {tabs.map(({ name, Icon }) => (
+        {tabs.map(({ name, Icon, disabled }) => (
           <button
             key={name}
-            disabled={!running && name !== "Overview"}
+            disabled={disabled}
             aria-pressed={name === active}
             onClick={() => select(name)}
           >
@@ -375,7 +480,8 @@ function MachineInfo({ item: m, data, visit }: { item: Machine; data: Inventory;
         </Suspense>
       )}
       {active === "Logs" && <LogsView machine={m.name} />}
-      {active === "GPU" && <MatrixGateway machine={m} />}
+      {active === "GPU" && m.vgpu && <DeviceStats machine={m} status={status} />}
+      {active === "GPU" && network?.gpu && <MatrixGateway machine={m} disabled={!running || status === "offline"} />}
     </>
   );
 }
@@ -432,7 +538,7 @@ function OtherInfo({ item, data, visit }: { item: Exclude<Item, Machine>; data: 
         ["Boot disk", memory(item.disk_mib)],
         ["/data", item.data_mib ? memory(item.data_mib) : "None"],
         ["Host space", bytes(item.allocated)],
-        ["vGPU state", item.vgpu ? `${bytes(item.gpu_bytes)} included in host space` : "None"],
+        ["vGPU state", item.vgpu ? gpuBytes(item.gpu_bytes, " included in host space") : "None"],
         [
           "Network",
           network ? <Link kind="networks" name={network.name} visit={visit} /> : `${item.network} (removed)`,
@@ -450,6 +556,7 @@ export function Details({
   edit,
   change,
   busy,
+  status,
 }: {
   kind: Kind;
   item: Item;
@@ -458,6 +565,7 @@ export function Details({
   edit: (e: Edit) => void;
   change: Change;
   busy: string;
+  status: InventoryStatus;
 }) {
   const id = item.name;
   const ask = (action: Edit["action"]) => edit({ kind, id, action });
@@ -523,7 +631,7 @@ export function Details({
         </div>
       </div>
       {"phase" in item ? (
-        <MachineInfo item={item} data={data} visit={visit} />
+        <MachineInfo item={item} data={data} visit={visit} status={status} />
       ) : (
         <div className="pane">
           <OtherInfo item={item} data={data} visit={visit} />

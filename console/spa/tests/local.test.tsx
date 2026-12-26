@@ -3,7 +3,7 @@ import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import type { Inventory, Kind, Machine, Network, Point } from "../src/local/api";
 import { Editor, type Edit, type Mutation } from "../src/local/editor";
-import { Details } from "../src/local/resources";
+import { Details, Table } from "../src/local/resources";
 
 const image = { reference: "alpine:3.22", digest: "sha256:abc", command: ["/bin/sh"] };
 const compute: Network = {
@@ -49,8 +49,13 @@ const change = async (request: Mutation) => {
 const show = (element: ReactElement) => act(async () => root.render(element));
 const edit = (edit: Edit, data = inventory) =>
   show(<Editor edit={edit} data={data} close={() => {}} change={change} busy="" error="" />);
-const details = (kind: Kind, data = inventory) =>
-  show(<Details kind={kind} item={data[kind][0]} data={data} visit={() => {}} edit={() => {}} change={change} busy="" />);
+const details = (kind: Kind, data = inventory, status: "ready" | "refreshing" | "offline" = "ready") =>
+  show(
+    <Details
+      kind={kind} item={data[kind][0]} data={data} visit={() => {}} edit={() => {}}
+      change={change} busy="" status={status}
+    />,
+  );
 const input = (name: string) => page.querySelector<HTMLInputElement>(`input[name=${name}]`)!;
 const network = () => page.querySelector<HTMLSelectElement>("select[name=network]")!;
 const submit = () => page.querySelector<HTMLButtonElement>("button[type=submit]")!;
@@ -142,6 +147,12 @@ describe("Local vGPU snapshots", () => {
     expect(submit().disabled).toBe(true);
   });
 
+  test("zero checkpoint allocation does not make a vGPU snapshot compatible with the matrix gateway", async () => {
+    await edit(clone, { ...inventory, networks: [matrix], points: [{ ...point, gpu_bytes: 0 }] });
+    expect(submit().disabled).toBe(true);
+    expect(network().options).toHaveLength(1);
+  });
+
   test("an ordinary snapshot can still use its original network with an empty serial", async () => {
     await edit(clone, {
       ...inventory,
@@ -150,5 +161,90 @@ describe("Local vGPU snapshots", () => {
     });
     await act(async () => submit().click());
     expect(sent[0].body).toEqual({ name: "work-copy", network: "matrix", network_serial: "" });
+  });
+});
+
+describe("Local vGPU device readings", () => {
+  const device = {
+    ok: true, name: "Device one", allocated_bytes: 11 * 1024 ** 2, mapped_bytes: 12 * 1024 ** 2,
+    limit_bytes: 4 * 1024 ** 3, shared_bytes: 4096, cow_bytes: 512, imported_bytes: 0, launches: 42, sessions: 2,
+  };
+  const paused = { ...machine, device };
+  const button = (name: string) => [...page.querySelectorAll("button")].find((b) => b.textContent === name);
+  const openGpu = () => act(async () => button("GPU")!.click());
+
+  test("the list reports each VM's allocation in bytes, independent of host RAM and other counters", async () => {
+    const machines = [
+      paused,
+      { ...paused, name: "idle", phase: "running", device: { ...device, allocated_bytes: 0 } },
+      { ...paused, name: "busy", device: null },
+      { ...machine, name: "ordinary", network: matrix.name, vgpu: false },
+    ];
+    await show(<Table kind="machines" rows={machines} data={{ ...inventory, machines }} visit={() => {}} status="ready" />);
+    const cells = [...page.querySelectorAll("td.gpu-allocation")];
+    expect(cells.map((cell) => cell.textContent)).toEqual(["11 MiB", "0 B", "Unavailable", "—"]);
+  });
+
+  test("paused vGPU machines show all device counters without exposing a matrix test", async () => {
+    await details("machines", { ...inventory, machines: [paused] });
+    expect(button("Shell")?.disabled).toBe(true);
+    await openGpu();
+    expect(field("Name")).toBe(device.name);
+    expect(field("Allocated")).toBe("11 MiB");
+    expect(field("Mapped")).toBe("12 MiB");
+    expect(field("Limit")).toBe("4 GiB");
+    expect(field("Shared")).toBe("4 KiB");
+    expect(field("Copy-on-write")).toBe("512 B");
+    expect(field("Imported")).toBe("0 B");
+    expect(field("Launches")).toBe("42");
+    expect(field("Sessions")).toBe("2");
+    expect(page.textContent).not.toContain("matmul");
+  });
+
+  test("a refresh, failure or missing report never leaves old numbers on screen", async () => {
+    const data = { ...inventory, machines: [paused] };
+    await details("machines", data);
+    await openGpu();
+    await details("machines", data, "refreshing");
+    expect(page.textContent).toContain("Refreshing vGPU statistics");
+    expect(field("Allocated")).toBeUndefined();
+    await details("machines", data, "offline");
+    expect(page.textContent).toContain("offline");
+    expect(field("Allocated")).toBeUndefined();
+    for (const report of [undefined, null, { ...device, ok: false }]) {
+      await details("machines", { ...inventory, machines: [{ ...paused, device: report }] });
+      expect(page.textContent).toContain("statistics are unavailable");
+      expect(field("Allocated")).toBeUndefined();
+    }
+    await details("machines", { ...inventory, machines: [{ ...paused, phase: "stopped" }] });
+    expect(page.textContent).toContain("Start the machine");
+    expect(field("Allocated")).toBeUndefined();
+    await details("machines", data);
+    expect(field("Allocated")).toBe("11 MiB");
+  });
+
+  test("the matrix gateway stays distinct when enabled alongside vGPU", async () => {
+    const data = { ...inventory, networks: [{ ...compute, gpu: true }], machines: [paused] };
+    await details("machines", data);
+    await openGpu();
+    expect(field("Name")).toBe(device.name);
+    expect(button("Test matrix")?.disabled).toBe(true);
+    await details("machines", { ...data, machines: [{ ...paused, phase: "running" }] });
+    expect(button("Test matrix")?.disabled).toBe(false);
+    await details("machines", {
+      ...inventory, networks: [matrix], machines: [{ ...machine, phase: "running", network: matrix.name, vgpu: false }],
+    });
+    expect(button("Test GPU")?.disabled).toBe(false);
+    expect(field("Name")).toBeUndefined();
+  });
+
+  test("invalid counters do not produce invented values or hide genuine zeros", async () => {
+    const report = { ...device, allocated_bytes: -1, limit_bytes: 0, launches: 0, sessions: NaN };
+    await details("machines", { ...inventory, machines: [{ ...machine, device: report }] });
+    await openGpu();
+    expect(field("Allocated")).toBe("Unavailable");
+    expect(field("Limit")).toBe("0 B");
+    expect(field("Launches")).toBe("0");
+    expect(field("Sessions")).toBe("Unavailable");
   });
 });

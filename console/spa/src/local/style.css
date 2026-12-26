@@ -94,6 +94,7 @@
 .detail-footer { display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; }
 .vx-extra > div { margin-top:12px; }
 .pane { padding:22px; }
+.facts-grid + .matrix-gateway, .pane + .matrix-gateway { border-top:1px solid var(--line); }
 .pane > .vx-facts > div { grid-template-columns:130px 1fr; }
 .vx-output { margin-top:12px; padding:18px; border-radius:8px; background:var(--terminal); color:var(--terminal-text); white-space:pre-wrap; overflow-wrap:anywhere; max-height:55dvh; overflow:auto; }
 .shell-wrapper { height:clamp(460px,56dvh,760px); padding:14px; }
@@ -134,6 +135,10 @@
   .facts-grid dt { font-size:12px; }
   .vx-table :is(td,th) { padding-inline:12px; }
 }
+@media (min-width:861px) and (max-width:1150px) {
+  .brand { gap:4px; margin-inline:5px; }
+  .brand > span:first-child svg { height:34px; align-self:center; }
+}
 @media (max-width:860px) {
   .vx-local { display:block; }
   .vx-local aside { position:static; height:auto; padding:0 18px 10px; border:0; border-bottom:1px solid var(--line); }
@@ -144,6 +149,7 @@
   .node-summary, .worker-status { display:none; }
   .topbar { height:44px; }
   .vx-table :is(td,th):nth-child(4) { display:none; }
+  .vx-table .gpu-allocation { display:none; }
 }
 @media (max-width:620px) {
   .vx-local aside { padding-inline:12px; }
@@ -161,7 +167,7 @@
   .detail-header { padding:16px 14px; gap:14px; }
   .detail-header .vx-btn { padding-inline:7px; font-size:12px; gap:4px; }
   .vx-tabs { padding-inline:8px; gap:3px; }
-  .vx-tabs button { gap:4px; font-size:12px; }
+  .vx-tabs button { gap:4px; font-size:12px; padding-inline:5px; }
   .facts-grid { display:block; padding:0; }
   .facts-grid section { padding:16px; }
   .facts-grid section + section { border:0; border-top:1px solid var(--line); }

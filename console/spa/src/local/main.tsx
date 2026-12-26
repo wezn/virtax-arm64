@@ -98,9 +98,11 @@ function App() {
   const [[kind, name], select] = useState(selection);
   const [dark, theme] = useState(localStorage.getItem("virtax-local-theme") === "dark");
   const sequence = useRef(0);
+  const refreshing = useRef(false);
   const lock = useRef(false);
   function logout(message = "") {
     sequence.current++;
+    refreshing.current = false;
     remember("");
     store(undefined);
     editor(undefined);
@@ -111,6 +113,7 @@ function App() {
   const refresh = useCallback(async (manual = false) => {
     if (!token()) return;
     const id = ++sequence.current;
+    refreshing.current = true;
     if (manual) load(true);
     try {
       const result = await api<Inventory>("inventory");
@@ -123,7 +126,10 @@ function App() {
       if (e instanceof AccessDenied) logout(e.message);
       else showOffline(`Cannot refresh the worker. ${(e as Error).message}`);
     } finally {
-      if (id === sequence.current) load(false);
+      if (id === sequence.current) {
+        refreshing.current = false;
+        load(false);
+      }
     }
   }, []);
   useEffect(() => {
@@ -140,7 +146,8 @@ function App() {
     addEventListener("popstate", back);
     void refresh();
     const every = setInterval(() => {
-      if (!lock.current && document.visibilityState === "visible") void refresh();
+      // Device queries can take longer than a poll interval across several VMs.
+      if (!lock.current && !refreshing.current && document.visibilityState === "visible") void refresh();
     }, 5000);
     return () => {
       clearInterval(every);
@@ -180,13 +187,17 @@ function App() {
   if (!data) {
     if (loading && token())
       return (
-        <div className="login">
-          <LoaderCircle className="animate-spin" />
+        <div className="login" role="status">
+          <div className="vx-actions">
+            <LoaderCircle className="animate-spin" />
+            Loading worker inventory…
+          </div>
         </div>
       );
     return <Login error={offline} enter={() => void refresh(true)} loading={loading} />;
   }
   const { node } = data;
+  const status = loading ? "refreshing" : offline ? "offline" : "ready";
   const rows = data[kind].filter((item) => {
     const related =
       "phase" in item
@@ -328,12 +339,13 @@ function App() {
           )}
           {active ? (
             <>
-              <Table kind={kind} rows={rows} data={data} active={active.name} visit={visit} />
+              <Table kind={kind} rows={rows} data={data} active={active.name} visit={visit} status={status} />
               <Details
                 key={kind + "/" + active.name}
                 kind={kind}
                 item={active}
                 data={data}
+                status={status}
                 visit={visit}
                 edit={open}
                 change={change}
