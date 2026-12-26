@@ -67,6 +67,7 @@ def main(args):
   exec MACHINE -- COMMAND ...     Run a guest command
   gpu MACHINE                     Verify the optional fixed matrix bridge
   device MACHINE                  Show the VM's GPU and memory use
+  guest install MACHINE [--test]  Copy the GPU libraries into a trusted --vgpu machine
   clone SNAPSHOT NAME [--network NETWORK]
   network create --name NAME [--internet] [--gpu] [--vgpu [--virgl]]
                                   --vgpu runs host CUDA kernels. Trusted code only.
@@ -151,6 +152,13 @@ Use systemctl --user start virtax-local to start the local worker.""")
         if not machine.get("device"):
             raise SystemExit("The GPU backend is not running or is busy")
         print(json.dumps(machine["device"], indent=2))
+    elif command == "guest":
+        # Only the GPU profile installs this helper and its bundle.
+        if not (HOME / "bin/guest_install.py").is_file():
+            raise SystemExit("Guest GPU libraries need the profile from worker/local/install --gpu")
+        import guest_install
+
+        guest_install.main(rest, HOME, api)
     elif command == "inventory":
         print(json.dumps(api("inventory"), indent=2))
     elif command == "_stop-guests":

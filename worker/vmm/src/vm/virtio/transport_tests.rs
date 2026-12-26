@@ -450,6 +450,7 @@ fn a_device_is_shown_by_its_kind_and_name_and_the_only_one_of_its_kind_by_its_na
     assert_eq!(shown(saved::Kind::Block, "root"), "block root");
     assert_eq!(shown(saved::Kind::Vsock, "vsock"), "vsock");
     assert_eq!(shown(saved::Kind::Balloon, "balloon"), "balloon");
+    assert_eq!(shown(saved::Kind::Gpu, "gpu"), "gpu");
 }
 
 /// Where each activation of a device started its ring 0: how it was

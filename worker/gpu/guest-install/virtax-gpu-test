@@ -1,0 +1,11 @@
+#!/bin/sh
+# Run each bundled example through the GPU backend and check its results.
+set -eu
+bin=$(dirname "$(realpath "$0")")
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+"$bin/virtax-gpu-run" "$bin/virtax-gpu-info"
+"$bin/virtax-gpu-run" "$bin/runtime"
+"$bin/virtax-gpu-run" "$bin/blas"
+"$bin/virtax-gpu-run" "$bin/orrery" "$out/orrery.ppm" 3
+echo "All guest GPU checks passed."

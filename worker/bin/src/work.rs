@@ -24,6 +24,10 @@ use crate::state::{
 use crate::vmm::{Orders, Processes};
 use crate::waiting;
 
+/// How soon a volume the record still has this worker hold after its let-go
+/// is let go again by [`Worker::drop_never_served`].
+const NEVER_SERVED_AGAIN: Duration = Duration::from_secs(10);
+
 const TICK: Duration = Duration::from_secs(5);
 const ASKING: Duration = Duration::from_secs(2);
 const FREEZING: Duration = Duration::from_secs(30);
@@ -1365,6 +1369,11 @@ pub struct Worker<C, P> {
     /// Machines running here whose view has a volume of theirs not open here,
     /// and how often their phase was reported again for it.
     healing: BTreeMap<MachineId, Healing>,
+    /// When [`Self::drop_never_served`] last ordered each volume let go: one
+    /// the record still has this worker hold after its let-go (a plug that
+    /// landed before the worker's word of it, which the record then left) is
+    /// let go again, no sooner than [`NEVER_SERVED_AGAIN`] after.
+    never_served_dropped: BTreeMap<VolumeName, Instant>,
     /// Machines that moved here and run, or are held paused, here while the
     /// view still has them arriving, and how often their phase was told for
     /// it.
@@ -2482,7 +2491,20 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// it does not serve before Local, which says what it holds): a worker
     /// started again knows nothing of them until then. A disk it does not
     /// serve is kept, unless its machine is `removed`.
+    /// [`Self::letting_go`] of a volume no machine uses, ordered by a sweep:
+    /// what its storage server answers is told the record only if no machine
+    /// has been given the volume meanwhile ([`crate::link::Hearing::unused_drop`]).
+    fn letting_go_unused(&self, volume: &VolumeName) -> LettingGo {
+        let letting_go = self.letting_go(volume, false);
+        if matches!(letting_go, LettingGo::By(Order::Drop { .. })) {
+            self.parts.link.heard.unused_drop(volume);
+        }
+        letting_go
+    }
+
     fn letting_go(&self, volume: &VolumeName, removed: bool) -> LettingGo {
+        // A mark of an earlier let-go as unused answers that one alone.
+        self.parts.link.heard.was_unused_drop(volume);
         let (held, given_up, refused, server_holds, behind) = self.parts.link.heard.read(|heard| {
             (
                 heard.held.contains(volume),
@@ -3149,6 +3171,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             send_again: BTreeMap::new(),
             gone_copies: BTreeMap::new(),
             healing: BTreeMap::new(),
+            never_served_dropped: BTreeMap::new(),
             arrived: BTreeMap::new(),
             held: None,
             #[cfg(test)]
@@ -4994,8 +5017,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     /// Lets go each volume the record gives this worker that it never came
     /// to serve, as soon as no machine of its own has it and its storage
-    /// server has nothing of it: open nowhere, a block of no machine of the
-    /// record nor of this worker's own, not warm, followed, taken over,
+    /// server has nothing of it: open nowhere, a block of no machine on,
+    /// arriving at or moving to this worker, nor of this worker's own, not warm, followed, taken over,
     /// given up, coming here or not served here, and, with the storage
     /// server's store known to it, its live layer not among the layers the
     /// server said on this conversation that it keeps. A plug and an unplug
@@ -5006,8 +5029,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// is read again right before each Drop; below the eleventh rules a
     /// let-go that comes late still clears the hold, so this look is what
     /// guards a plug agreed meanwhile there.
-    fn drop_never_served(&self, state: &State) {
+    fn drop_never_served(&mut self, state: &State) {
         let first = self.never_served(state);
+        self.never_served_dropped
+            .retain(|volume, _| first.contains(volume));
         if first.is_empty() {
             return;
         }
@@ -5020,11 +5045,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     &|order| matches!(order, Order::Drop { volume: of, .. } if of == volume),
                 )
                 .is_empty();
-            if ordered {
+            let lately = self
+                .never_served_dropped
+                .get(volume)
+                .is_some_and(|at| at.elapsed() < NEVER_SERVED_AGAIN);
+            if ordered || lately {
                 continue;
             }
-            if let LettingGo::By(order) = self.shared.letting_go(volume, false) {
+            if let LettingGo::By(order) = self.shared.letting_go_unused(volume) {
                 tracing::info!(%volume, "a volume this worker holds and never came to serve, which no machine of its own has and of which its storage server has nothing, is let go");
+                self.never_served_dropped
+                    .insert(volume.clone(), Instant::now());
                 self.shared.parts.link.order(order);
             }
         }
@@ -5042,9 +5073,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .values()
             .flat_map(|machine| machine.volumes.iter().cloned())
             .collect();
+        // The blocks of this worker's machines: those on it, arriving or
+        // moving to it. A stopped machine elsewhere is served nowhere, and a
+        // plug onto another worker's machine is refused while this one holds
+        // the volume.
+        let mine = Some(node.clone());
         let blocks: BTreeSet<&VolumeName> = state
             .machines
             .values()
+            .filter(|machine| {
+                machine.on == mine || machine.arriving == mine || machine.moving == mine
+            })
             .flat_map(|machine| machine.disks.iter().map(|disk| &disk.volume))
             .collect();
         // What the storage server said it keeps, on its present conversation:
@@ -5080,7 +5119,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         && !state.making.contains_key(*name)
                         && !heard.warm.contains(*name)
                         && !heard.behind.contains_key(*name)
-                        && !heard.dropped.contains(*name)
                         && !heard.released.contains_key(*name)
                         && !heard.held.contains(*name)
                         && !heard.given_up.contains(*name)
@@ -5102,7 +5140,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .heard
             .read(|heard| idle_volumes(&heard.warm, &heard.dropped, &used));
         for volume in idle {
-            if let LettingGo::By(order) = self.shared.letting_go(&volume, false) {
+            if let LettingGo::By(order) = self.shared.letting_go_unused(&volume) {
                 tracing::info!(%volume, "no machine here uses this warm volume; it is dropped");
                 self.shared.parts.link.order(order);
             }

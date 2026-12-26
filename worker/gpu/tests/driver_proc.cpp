@@ -38,6 +38,7 @@ int main() {
   expect("cuCtxGetDevice", 12080, "cuCtxGetDevice");
   expect("cuCtxGetDevice", 13000, "cuCtxGetDevice_v2");
   expect("cuCtxSynchronize", 13000, "cuCtxSynchronize_v2");
+  expect("cuCtxGetStreamPriorityRange", 5050, "cuCtxGetStreamPriorityRange");
   expect("cuCtxRecordEvent", 12050, "cuCtxRecordEvent");
   expect("cuCtxWaitEvent", 12050, "cuCtxWaitEvent");
   expect("cuStreamGetGreenCtx", 12040, "cuStreamGetGreenCtx", 2);

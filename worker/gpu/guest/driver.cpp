@@ -73,7 +73,6 @@ struct Function {
 
 struct Stream {
   unsigned flags;
-  int priority;
 };
 
 // Streams and event handles remain usable by the other guest DSOs.
@@ -604,10 +603,18 @@ CUresult cuCtxDisablePeerAccess(CUcontext peer) {
   });
 }
 
-CUresult cuCtxGetStreamPriorityRange(int *, int *) {
-  // StreamNew accepts a requested priority. The wire exposes neither the
-  // hardware's priority range nor the priority after driver clamping.
-  return CUDA_ERROR_NOT_SUPPORTED;
+CUresult cuCtxGetStreamPriorityRange(int *least, int *greatest) {
+  return guarded([&] {
+    context();
+    auto data = request(Op::PriorityRange);
+    Reader r(data);
+    int low = r.value<int>(), high = r.value<int>();
+    r.end();
+    if (least)
+      *least = low;
+    if (greatest)
+      *greatest = high;
+  });
 }
 } // extern "C"
 
@@ -654,7 +661,7 @@ CUresult cuStreamCreateWithPriority(CUstream *out, unsigned flags, int priority)
     auto s = handle<CUstream>(Op::StreamNew, Packet{}.u(flags).u(priority));
     require(id(s) > 2, CUDA_ERROR_UNKNOWN);
     remember(Op::StreamDrop, id(s), [&] {
-      return ctx.streams.emplace(s, Stream{flags, priority}).second;
+      return ctx.streams.emplace(s, Stream{flags}).second;
     });
     *out = s;
   });
@@ -674,7 +681,10 @@ CUresult cuStreamGetFlags(CUstream stream, unsigned *flags) {
 CUresult cuStreamGetPriority(CUstream stream, int *priority) {
   return guarded([&] {
     require(priority);
-    *priority = context(streamOwner(stream)).stream(stream).priority;
+    // CUDA clamps requests to the supported range. Report the priority the
+    // host actually assigned, including after reconstruction from a point.
+    auto handle = context(streamOwner(stream)).streamId(stream);
+    *priority = scalar<int>(Op::StreamPriority, Packet{}.put(handle));
   });
 }
 
