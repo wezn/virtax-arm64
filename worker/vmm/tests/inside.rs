@@ -365,6 +365,7 @@ async fn reaches_inside_a_machine_through_its_vmm() {
         machine: "virtax-inside".into(),
         nets: Vec::new(),
         name: Some("virtax-inside".into()),
+        wake: None,
     };
     let data = || {
         vec![init::Mount {
