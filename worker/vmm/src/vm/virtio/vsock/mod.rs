@@ -1356,6 +1356,7 @@ mod tests {
             queue.set_ready(true);
             let vsock = Vsock::new().unwrap();
             let mut device = super::super::Device {
+                gpu: None,
                 memory: memory.clone(),
                 rx: Some(Active {
                     queue,
