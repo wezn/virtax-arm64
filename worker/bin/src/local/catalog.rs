@@ -107,6 +107,10 @@ pub struct Network {
     /// Adds a virtio-gpu PCI device to every machine. Only together with vgpu.
     #[serde(default)]
     pub virgl: bool,
+    /// Bounds the CUDA memory of each machine, only together with vgpu. A vGPU
+    /// network from before this field existed has the default limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vgpu_memory_mib: Option<u64>,
     #[serde(default)]
     pub internet: bool,
     pub created: u64,
@@ -173,6 +177,10 @@ pub struct Point {
     pub created: u64,
     pub kernel: String,
     pub format: u32,
+    /// The CUDA limit its checkpoint was saved with. A point with CUDA state
+    /// from before this field existed has the default limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vgpu_memory_mib: Option<u64>,
     #[serde(default)]
     pub serial: u64,
 }
@@ -244,7 +252,7 @@ impl Catalog {
         Ok((network.name, host))
     }
     pub fn add_network(&self, id: &str, gpu: bool, internet: bool) -> Result<Network> {
-        self.add_network_with_device(id, gpu, internet, false, false)
+        self.add_network_with_device(id, gpu, internet, false, false, None)
     }
 
     pub fn add_network_with_device(
@@ -254,8 +262,11 @@ impl Catalog {
         internet: bool,
         vgpu: bool,
         virgl: bool,
+        vgpu_memory_mib: Option<u64>,
     ) -> Result<Network> {
         ensure!(!virgl || vgpu, "VirGL requires vGPU, enable both");
+        // Save the default too. It must not change for an existing network.
+        let vgpu_memory_mib = super::gpu::limit(vgpu, vgpu_memory_mib)?;
         ensure!(!vgpu || self.has_vgpu(), "install the vGPU backend first");
         ensure!(
             !virgl || self.has_virgl(),
@@ -277,6 +288,7 @@ impl Catalog {
             gpu,
             vgpu,
             virgl,
+            vgpu_memory_mib,
             internet,
             created: now(),
         };
@@ -458,14 +470,14 @@ mod tests {
         let (_temp, store) = catalog();
         assert!(
             store
-                .add_network_with_device("lab", false, false, true, false)
+                .add_network_with_device("lab", false, false, true, false, None)
                 .is_err()
         );
         fs::create_dir(store.home.join("bin"))?;
         File::create(store.home.join("bin/virtax-gpud"))?;
         assert!(!store.has_vgpu());
         File::create(store.home.join("bin/keeper.py"))?;
-        let lab = store.add_network_with_device("lab", false, false, true, false)?;
+        let lab = store.add_network_with_device("lab", false, false, true, false, None)?;
         assert!(store.attachment(None, None).is_err());
         assert_eq!(store.attachment(Some("lab"), Some(&lab.serial))?.1, 2);
         Ok(())
@@ -474,7 +486,8 @@ mod tests {
     #[test]
     fn a_virgl_network_needs_vgpu_and_every_installed_part() -> Result<()> {
         let (_temp, store) = catalog();
-        let create = |name, vgpu| store.add_network_with_device(name, false, false, vgpu, true);
+        let create =
+            |name, vgpu| store.add_network_with_device(name, false, false, vgpu, true, None);
         for dir in ["bin", "guest"] {
             fs::create_dir(store.home.join(dir))?;
         }
@@ -495,8 +508,38 @@ mod tests {
         assert!(!store.dir("networks", "lab")?.exists());
         assert!(create("lab", true)?.virgl && store.network("lab")?.virgl);
         assert!(store.attachment(None, None).is_err());
-        let ordinary = store.add_network_with_device("cuda", false, false, true, false)?;
+        let ordinary = store.add_network_with_device("cuda", false, false, true, false, None)?;
         assert!(ordinary.vgpu && !ordinary.virgl);
+        Ok(())
+    }
+
+    #[test]
+    fn a_vgpu_network_keeps_a_valid_memory_limit() -> Result<()> {
+        let (_temp, store) = catalog();
+        fs::create_dir(store.home.join("bin"))?;
+        for part in ["virtax-gpud", "keeper.py"] {
+            File::create(store.home.join("bin").join(part))?;
+        }
+        let create =
+            |name, vgpu, mib| store.add_network_with_device(name, true, false, vgpu, false, mib);
+        for mib in [0, 1, 3, 4095, 8193, 8194, 16384, u64::MAX] {
+            assert!(create("lab", true, Some(mib)).is_err(), "{mib} MiB");
+        }
+        let error = create("lab", false, Some(4096)).unwrap_err();
+        assert!(error.to_string().contains("requires vGPU"), "{error}");
+        assert!(!store.dir("networks", "lab")?.exists());
+        for (name, asked, kept) in [
+            ("default", None, 8192),
+            ("small", Some(2), 2),
+            ("half", Some(4096), 4096),
+            ("full", Some(8192), 8192),
+        ] {
+            create(name, true, asked)?;
+            assert_eq!(store.network(name)?.vgpu_memory_mib, Some(kept));
+        }
+        create("matrix", false, None)?;
+        let saved = fs::read_to_string(store.dir("networks", "matrix")?.join("config.json"))?;
+        assert!(!saved.contains("vgpu_memory_mib"));
         Ok(())
     }
 

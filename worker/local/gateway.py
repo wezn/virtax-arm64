@@ -18,6 +18,24 @@ import sys
 from pathlib import Path
 
 LIMIT = 256 * 1024
+# Networks from before the setting existed ran with this limit. The page
+# keeper is sized for 16 machines of the same size, so it is also the maximum.
+DEFAULT_GPU_MIB = MAX_GPU_MIB = 8192
+
+
+def gpu_limit(config):
+    """The CUDA limit in MiB passed to every backend, or None without vGPU."""
+    mib = config.get("vgpu_memory_mib")
+    if not config.get("vgpu"):
+        if mib is not None:
+            raise ValueError("a CUDA memory limit requires vGPU")
+        return None
+    if mib is None:
+        return DEFAULT_GPU_MIB
+    # CUDA memory is mapped in 2 MiB pages.
+    if type(mib) is not int or not 2 <= mib <= MAX_GPU_MIB or mib % 2:
+        raise ValueError("invalid CUDA memory limit")
+    return mib
 
 
 def matrix(value):
@@ -116,6 +134,7 @@ class Gateway:
         self.jobs = 0
         self.device = None
         self.pages = None
+        self.gpu_limit = gpu_limit(self.config)
         if self.config.get("vgpu"):
             # Import only from the privately installed worker directory.
             import importlib.util
@@ -178,7 +197,7 @@ class Gateway:
         backend = None
         if self.pages is not None:
             backend = self.vgpu.Backend(self.pages)
-            env["VIRTAX_GPU_SOCKET"] = await backend.start(self.home, directory)
+            env["VIRTAX_GPU_SOCKET"] = await backend.start(self.home, directory, self.gpu_limit)
         try:
             with (directory / "vmm.log").open("wb") as log:
                 child = await asyncio.create_subprocess_exec(

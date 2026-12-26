@@ -97,6 +97,18 @@ Select `trusted` when creating the machine. The worker sets `VIRTAX_VGPU=vsock:2
 
 A snapshot of a machine on a `--vgpu` network includes the backend checkpoint. Restore requires a `--vgpu` network and the saved GPU state. For the same network use `vx-gpu clone SNAPSHOT NAME`. To choose another trusted network, add `--network NETWORK`.
 
+### CUDA memory limit
+
+Each machine on a `--vgpu` network can map up to 8192 MiB of CUDA memory, summed over all its processes. Choose a smaller limit for every machine on a network when you create it.
+
+```sh
+vx-gpu network create --name small --vgpu --vgpu-memory-mib 4096
+```
+
+The limit is a multiple of the 2 MiB page size from 2 to 8192 MiB. It bounds the mapped CUDA allocations of each machine, which include module globals. It does not bound all GPU use: CUDA contexts, kernel code, GLES and VirGL graphics and the matrix gateway use additional GPU memory. It does not reserve memory either, so machines can still exhaust the GPU together. An allocation above the limit fails in the guest with `CUDA_ERROR_OUT_OF_MEMORY`.
+
+The limit cannot be changed on an existing network. Networks and snapshots from before this option have a limit of 8192 MiB. A snapshot records the limit it was saved with and restores only on a network with the same or a larger limit, even if it uses less memory. A clone keeps the limit of its snapshot until you stop it. Its next start uses the limit of its network. `vx-gpu device NAME` shows the limit in effect as `limit_bytes`.
+
 ### VirGL graphics
 
 `--virgl` adds a virtio-gpu PCI device to every machine on a trusted `--vgpu` network. Linux applications using Mesa can then render on the host GPU through `/dev/dri`. It is a separate choice when you install and again when you create a network. Other machines keep the same devices and kernel command line.
@@ -139,7 +151,7 @@ Use an `Authorization` header with a Bearer token read from the private `token` 
 | Method and path | Operation |
 | --- | --- |
 | `GET /inventory` | Host, machine, network, disk and snapshot inventory |
-| `POST /networks` | `{"name":"team","gpu":false,"vgpu":false,"virgl":false,"internet":false}`. `virgl` requires `vgpu` |
+| `POST /networks` | `{"name":"team","gpu":false,"vgpu":false,"virgl":false,"internet":false}`. `virgl` and the optional `vgpu_memory_mib` require `vgpu` |
 | `POST /disks` | `{"name":"work","size_mib":512}` with optional `image` |
 | `POST /machines` | `{"name":"test","image":"docker.io/library/alpine:3.22","network":"team","data":"work","command":["/bin/sleep","3600"]}` |
 | `POST /machines/ID/exec` | `{"command":["uname","-m"],"timeout":10}` |
@@ -181,7 +193,7 @@ Run as an ordinary account with existing noninteractive sudo access. The install
 
 Add `--writes` to capture a machine while it repeatedly writes a file to the data disk and its SHA-256 digest to the boot disk. The test checks that the restored process keeps writing, then pauses the writer in the clone and checks the digest. Use `--cpus 1` through `--cpus 8` to check another CPU count. Optional switches exercise outbound HTTPS and the GPU. To check the dashboard, install Playwright and Chromium in your test environment and add `--console`. Set `VIRTAX_TEST_CHROMIUM` to a Chromium executable to use a specific local browser.
 
-`python3 worker/local/tests/test_virgl.py` checks the VirGL options, the VMM environment and the guest image without a VM or a GPU.
+`python3 worker/local/tests/test_virgl.py` checks the VirGL options, the VMM environment and the guest image without a VM or a GPU. `python3 worker/local/tests/test_limits.py` checks the CUDA limit from the CLI to the GPU backend's arguments.
 
 ```sh
 worker/local/smoke --control-only

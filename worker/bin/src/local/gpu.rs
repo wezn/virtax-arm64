@@ -1,7 +1,7 @@
 //! These administrative channels are never forwarded to guests. Each kind of
 //! GPU state has a distinct point format, so that a worker which does not know
 //! about it cannot resume the machine without it.
-use super::catalog::Network;
+use super::catalog::{MIB, Network};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
@@ -19,6 +19,32 @@ use tokio::{
 pub(super) const FORMAT: u32 = 2;
 /// A point with CUDA state and a VirGL PCI device.
 pub(super) const VIRGL_FORMAT: u32 = 3;
+
+/// The CUDA limit of each machine unless its network has another one. Networks
+/// and points from before the setting existed ran with this limit.
+const DEFAULT_LIMIT_MIB: u64 = 8192;
+/// The network keeper reserves page handles for 16 machines of this size.
+const MAX_LIMIT_MIB: u64 = 8192;
+/// CUDA memory is mapped in pages of this size.
+const PAGE_MIB: u64 = 2;
+
+pub(super) fn saved_limit(mib: Option<u64>) -> u64 {
+    mib.unwrap_or(DEFAULT_LIMIT_MIB)
+}
+
+/// Check a requested or saved limit. It has a value exactly on vGPU networks.
+pub(super) fn limit(vgpu: bool, mib: Option<u64>) -> Result<Option<u64>> {
+    ensure!(vgpu || mib.is_none(), "a CUDA memory limit requires vGPU");
+    if !vgpu {
+        return Ok(None);
+    }
+    let mib = saved_limit(mib);
+    ensure!(
+        (PAGE_MIB..=MAX_LIMIT_MIB).contains(&mib) && mib.is_multiple_of(PAGE_MIB),
+        "the CUDA memory limit must be {PAGE_MIB}–{MAX_LIMIT_MIB} MiB in steps of {PAGE_MIB} MiB"
+    );
+    Ok(Some(mib))
+}
 
 /// A backend with state outside the VMM. Its files share one stem. The backend
 /// writes STEM.save beside a paused machine, a point keeps it as STEM.bin, and
@@ -68,8 +94,14 @@ fn has_state(path: &Path) -> bool {
 }
 
 /// The saved VMM state names its PCI devices. It fits only a machine with the
-/// same ones, so a VirGL point and a VirGL network always go together.
-pub(super) fn validate_point(point: &Path, format: u32, net: &Network) -> Result<()> {
+/// same ones, so a VirGL point and a VirGL network always go together. Its
+/// CUDA backend refuses a checkpoint saved with a larger limit than its own.
+pub(super) fn validate_point(
+    point: &Path,
+    format: u32,
+    saved_mib: Option<u64>,
+    net: &Network,
+) -> Result<()> {
     let parts = parts(format)?;
     ensure!(
         parts.is_empty() || net.vgpu,
@@ -84,6 +116,15 @@ pub(super) fn validate_point(point: &Path, format: u32, net: &Network) -> Result
         ensure!(
             !net.virgl,
             "this point has no VirGL device, choose a network without VirGL"
+        );
+    }
+    if !parts.is_empty() {
+        let saved = limit(true, saved_mib)?.unwrap_or_default();
+        let allowed = limit(net.vgpu, net.vgpu_memory_mib)?.unwrap_or_default();
+        ensure!(
+            saved <= allowed,
+            "this point needs a vGPU network with a CUDA limit of at least {saved} MiB, {} has {allowed} MiB",
+            net.name
         );
     }
     for part in parts {
@@ -193,7 +234,9 @@ async fn request(machine: &Path, part: Part, command: &[u8], wait: Duration) -> 
 }
 
 /// The machine must be paused. Every backend has to save, or none counts.
-pub(super) async fn capture(machine: &Path, format: u32) -> Result<()> {
+/// Returns the CUDA limit in the checkpoint. A restored machine keeps its
+/// point's limit, which can be smaller than the limit of its network.
+pub(super) async fn capture(machine: &Path, format: u32) -> Result<Option<u64>> {
     let parts = parts(format)?;
     // A file of an earlier attempt must never pass for this one.
     discard(machine)?;
@@ -205,7 +248,15 @@ pub(super) async fn capture(machine: &Path, format: u32) -> Result<()> {
             part.label()
         );
     }
-    Ok(())
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let status = request(machine, Part::Cuda, b"I", Duration::from_secs(5)).await?;
+    let bytes = status["limit_bytes"]
+        .as_u64()
+        .filter(|n| n.is_multiple_of(MIB))
+        .context("the vGPU backend did not report its memory limit")?;
+    limit(true, Some(bytes / MIB))
 }
 
 pub(super) async fn stats(machine: &Path) -> Result<Value> {
@@ -240,6 +291,7 @@ mod tests {
             gpu: false,
             vgpu,
             virgl,
+            vgpu_memory_mib: None,
             internet: false,
             created: 0,
         }
@@ -320,7 +372,7 @@ mod tests {
         assert_eq!(nets.each_ref().map(format), [1, FORMAT, VIRGL_FORMAT]);
         let fits = |format| {
             nets.each_ref()
-                .map(|net| validate_point(point, format, net).is_ok())
+                .map(|net| validate_point(point, format, None, net).is_ok())
         };
         assert_eq!(fits(1), [true, true, false]);
         assert_eq!(fits(FORMAT), [false; 3]);
@@ -337,21 +389,93 @@ mod tests {
         Ok(())
     }
 
-    /// Answers one request per entry. A backend may claim success and write
+    #[test]
+    fn a_point_never_restores_below_its_saved_limit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let point = temp.path();
+        for f in ["gpu.bin", "virgl.bin"] {
+            fs::write(point.join(f), b"state")?;
+        }
+        for (format, virgl) in [(FORMAT, false), (VIRGL_FORMAT, true)] {
+            for (saved, allowed, fits) in [
+                (None, None, true),
+                (None, Some(8192), true),
+                (None, Some(8190), false),
+                (Some(8192), None, true),
+                (Some(4096), Some(4096), true),
+                (Some(4096), Some(4094), false),
+                (Some(2), Some(4096), true),
+                (Some(3), None, false),
+                (Some(2), Some(3), false),
+            ] {
+                let mut net = network(true, virgl);
+                net.vgpu_memory_mib = allowed;
+                assert_eq!(
+                    validate_point(point, format, saved, &net).is_ok(),
+                    fits,
+                    "{saved:?} on {allowed:?}"
+                );
+            }
+        }
+        // Without CUDA state any limit will do.
+        let mut net = network(true, false);
+        net.vgpu_memory_mib = Some(2);
+        validate_point(point, 1, None, &net)
+    }
+
+    /// Answers one save request per entry and reports a limit in between. A backend may claim success and write
     /// nothing, so what it writes is separate from what it says.
     fn backend(machine: &Path, part: Part, turns: Vec<(&'static str, Option<&'static [u8]>)>) {
         let listener = UnixListener::bind(part.file(machine, "ctrl")).unwrap();
         let save = part.file(machine, "save");
         tokio::spawn(async move {
             for (answer, contents) in turns {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                assert_eq!(stream.read_u8().await.unwrap(), b'S');
+                let mut stream = loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    match stream.read_u8().await.unwrap() {
+                        b'I' => stream.write_all(STATS.as_bytes()).await.unwrap(),
+                        command => {
+                            assert_eq!(command, b'S');
+                            break stream;
+                        }
+                    }
+                };
                 if let Some(contents) = contents {
                     fs::write(&save, contents).unwrap();
                 }
                 stream.write_all(answer.as_bytes()).await.unwrap();
             }
+            while let Ok((mut stream, _)) = listener.accept().await {
+                assert_eq!(stream.read_u8().await.unwrap(), b'I');
+                stream.write_all(STATS.as_bytes()).await.unwrap();
+            }
         });
+    }
+
+    const STATS: &str = r#"{"ok":true,"limit_bytes":2147483648}"#;
+
+    #[tokio::test]
+    async fn a_capture_records_the_limit_of_the_running_backend() -> Result<()> {
+        const OK: &str = r#"{"ok":true}"#;
+        let temp = tempfile::tempdir()?;
+        assert_eq!(capture(temp.path(), 1).await?, None);
+        backend(temp.path(), Part::Cuda, vec![(OK, Some(b"cuda")); 2]);
+        assert_eq!(capture(temp.path(), FORMAT).await?, Some(2048));
+        // Without a known limit the point could not be checked on restore.
+        fs::remove_file(temp.path().join("gpu.ctrl"))?;
+        let listener = UnixListener::bind(temp.path().join("gpu.ctrl"))?;
+        let save = temp.path().join("gpu.save");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.read_u8().await.unwrap();
+                fs::write(&save, b"cuda").unwrap();
+                stream.write_all(OK.as_bytes()).await.unwrap();
+            }
+        });
+        let error = capture(temp.path(), FORMAT).await.unwrap_err();
+        assert!(error.to_string().contains("memory limit"), "{error:#}");
+        Ok(())
     }
 
     #[tokio::test]
@@ -390,7 +514,7 @@ mod tests {
         collect(&machine, &point, VIRGL_FORMAT)?;
         assert_eq!(fs::read(point.join("gpu.bin"))?, b"cuda");
         assert_eq!(fs::read(point.join("virgl.bin"))?, b"virgl");
-        validate_point(&point, VIRGL_FORMAT, &network(true, true))?;
+        validate_point(&point, VIRGL_FORMAT, None, &network(true, true))?;
         Ok(())
     }
 

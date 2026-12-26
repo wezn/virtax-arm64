@@ -18,7 +18,7 @@ class PagePool:
     pages = {}
 class Backend:
     def __init__(self, pool): pass
-    async def start(self, home, directory): return str(directory / 'gpu.sock')
+    async def start(self, home, directory, limit_mib): return str(directory / 'gpu.sock')
     async def close(self): pass
 """
 VMM = """#!/bin/sh
