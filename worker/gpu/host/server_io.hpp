@@ -3,6 +3,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <new>
 #include <optional>
 #include <poll.h>
 #include <sys/file.h>
@@ -77,7 +78,7 @@ struct Peer {
   bool control;
   Clock::time_point deadline;
   Header header{};
-  Bytes input;
+  std::unique_ptr<Byte[]> input;
   size_t offset = 0;
   bool writing = false;
   Reply reply{};
@@ -100,8 +101,8 @@ struct Peer {
     } else {
       const bool prefix = offset < sizeof(header);
       void *dst = prefix ? reinterpret_cast<Byte *>(&header) + offset
-                         : input.data() + (offset - sizeof(header));
-      size_t left = prefix ? sizeof(header) - offset : sizeof(header) + input.size() - offset;
+                         : input.get() + (offset - sizeof(header));
+      size_t left = prefix ? sizeof(header) - offset : sizeof(header) + header.size - offset;
       auto n = recv(fd.n, dst, left, 0);
       if (n <= 0)
         return n < 0 && retry();
@@ -112,12 +113,17 @@ struct Peer {
       if (prefix) {
         if (header.magic != Magic || header.reserved || header.size > MaxMessage)
           return false;
-        input.resize(header.size);
+        // An announced length alone should not fault in MaxMessage bytes.
+        if (header.size) {
+          input.reset(new (std::nothrow) Byte[header.size]);
+          if (!input)
+            return false;
+        }
       }
       if (offset < sizeof(header) + header.size)
         return true;
-      auto response = backend.request(header, input);
-      Bytes{}.swap(input);
+      auto response = backend.request(header, {input.get(), header.size});
+      input.reset();
       body = std::move(response.body);
       reply = {Magic, response.status, header.sequence, body ? u32(body->data.size()) : 0, 0};
     }

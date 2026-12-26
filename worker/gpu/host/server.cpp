@@ -3,6 +3,7 @@
 #include "../graphics/host.hpp"
 #include <cuda.h>
 #include <charconv>
+#include <climits>
 #include <sstream>
 
 namespace vx::server {
@@ -205,7 +206,6 @@ struct Backend {
       if (!s)
         continue;
       auto m = s->compute.stats();
-      valid(m.allocated <= limit - total.allocated, "GPU quota exceeded");
       total.allocated += m.allocated;
       total.mapped += m.mapped;
       total.shared += m.shared;
@@ -213,6 +213,11 @@ struct Backend {
       total.imported += m.imported;
     }
     return total;
+  }
+
+  bool fits() const {
+    auto m = totals();
+    return m.allocated <= limit && m.mapped <= limit;
   }
 
   u64 count() const {
@@ -244,7 +249,7 @@ struct Backend {
       s = std::make_unique<Session>(id, slot, pool, limit);
       s->last.restore(in);
       s->compute.restore(in);
-      totals(); // enforce the VM-wide quota before restoring another session
+      valid(fits(), "GPU point exceeds VM quota");
       s->gl.restore(in);
     }
     in.end();
@@ -257,6 +262,7 @@ struct Backend {
     try {
       Out out(path);
       gpu.run([&] {
+        valid(fits(), "GPU quota exceeded");
         out.put(PointVersion);
         out.put(limit);
         out.put(launches);
@@ -310,10 +316,20 @@ struct Backend {
         Reader size = in;
         u64 bytes = size.get();
         size.end();
-        if (bytes > limit - totals().allocated)
+        auto used = totals().allocated;
+        if (used > limit || bytes > limit - used)
           throw CUDA_ERROR_OUT_OF_MEMORY;
       }
       s.compute.dispatch(op, in, out);
+      // New can round up to a page and Load can allocate module globals.
+      // Only Compute knows the resulting footprint. Both operations return
+      // exactly the handle needed to undo them before exposing the reply.
+      if ((op == Op::New || op == Op::Load) && !fits()) {
+        Reader handle(out.data);
+        Packet ignored;
+        s.compute.dispatch(op == Op::New ? Op::Free : Op::Unload, handle, ignored);
+        throw CUDA_ERROR_OUT_OF_MEMORY;
+      }
     }
     in.end();
   }

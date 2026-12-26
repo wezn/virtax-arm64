@@ -195,6 +195,19 @@ class Server(unittest.TestCase):
             self.call(sock, 3, 4, CLOSE)
             self.assertEqual(self.control()["allocated_bytes"], 0)
 
+    def test_page_quota_across_sessions(self):
+        # Each session needs a separate 2 MiB page, even for one byte.
+        with self.running("--limit-mib", "2"), self.connect() as sock:
+            for sid in (1, 2):
+                self.call(sock, sid, 1, OPEN)
+            self.call(sock, 1, 2, NEW, words(1))
+            self.call(sock, 2, 2, NEW, words(1), OOM)
+            stats = self.control()
+            self.assertEqual(stats["allocated_bytes"], 1)
+            self.assertEqual(stats["mapped_bytes"], 2 * MIB)
+            self.call(sock, 1, 3, CLOSE)
+            self.call(sock, 2, 3, NEW, words(1))
+
     def test_slow_reader_and_restore(self):
         with self.running(), self.connect() as sock, self.connect() as slow:
             self.call(sock, 1, 1, OPEN)
