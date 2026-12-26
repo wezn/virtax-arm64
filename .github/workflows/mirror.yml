@@ -1,0 +1,36 @@
+# Copies main to wezn/virtax-gpu, which is not a fork, so that its commits count
+# on GitHub profiles. The push is fast-forward only: if the copy has commits of
+# its own, the job fails and overwrites nothing. The deploy key can write to that
+# one repository.
+name: Mirror
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  mirror:
+    if: github.repository == 'wezn/virtax-arm64' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Push main to wezn/virtax-gpu
+        env:
+          DEPLOY_KEY: ${{ secrets.MIRROR_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/key"
+          trap 'rm -f "$RUNNER_TEMP/key"' EXIT
+          # GitHub's own host key, from https://api.github.com/meta
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          git clone --quiet --bare --single-branch --branch main "https://github.com/$GITHUB_REPOSITORY.git" "$RUNNER_TEMP/main.git"
+          git -C "$RUNNER_TEMP/main.git" push git@github.com:wezn/virtax-gpu.git refs/heads/main:refs/heads/main
