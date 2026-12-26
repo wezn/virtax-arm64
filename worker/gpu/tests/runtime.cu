@@ -27,6 +27,27 @@ static int readValue() {
   return result;
 }
 
+static void driverLookup() {
+  void *fn;
+  cudaDriverEntryPointQueryResult status;
+  CUDA(cudaGetDriverEntryPointByVersion("cuDeviceGetCount", &fn, CUDART_VERSION,
+                                          cudaEnableDefault, &status));
+  EXPECT(fn && status == cudaDriverEntryPointSuccess);
+  int count;
+  EXPECT(reinterpret_cast<decltype(&cuDeviceGetCount)>(fn)(&count) == CUDA_SUCCESS && count > 0);
+  CUDA(cudaGetDriverEntryPointByVersion("cuCtxGetId", &fn, 11000, cudaEnableLegacyStream, &status));
+  EXPECT(!fn && status == cudaDriverEntryPointVersionNotSufficent);
+  CUDA(cudaGetDriverEntryPointByVersion("cuMissingSymbol", &fn, CUDART_VERSION,
+                                          cudaEnablePerThreadDefaultStream, &status));
+  EXPECT(!fn && status == cudaDriverEntryPointSymbolNotFound);
+  int access;
+  CUDA(cudaDeviceCanAccessPeer(&access, 0, 0));
+  EXPECT(!access);
+  cudaStreamCaptureStatus capture;
+  CUDA(cudaStreamGetCaptureInfo(nullptr, &capture));
+  EXPECT(capture == cudaStreamCaptureStatusNone);
+}
+
 static void launches() {
   cudaKernel_t kernel;
   cudaFunction_t fn;
@@ -180,6 +201,7 @@ static void guestErrors() {
 }
 
 int main(int argc, char **argv) {
+  driverLookup();
   launches();
   threads();
   memory();

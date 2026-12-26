@@ -1,5 +1,6 @@
 #include "runtime.hpp"
 
+#include <climits>
 #include <map>
 #include <mutex>
 #include <new>
@@ -299,6 +300,39 @@ cudaError_t cudaDriverGetVersion(int *version) {
   return finish(cuDriverGetVersion(version));
 }
 
+cudaError_t cudaGetDriverEntryPointByVersion(const char *name, void **out, unsigned version,
+                                             unsigned long long flags,
+                                             cudaDriverEntryPointQueryResult *status) {
+  if (!name || !out || version > INT_MAX)
+    return finish(cudaErrorInvalidValue);
+  if (auto error = cuInit(0))
+    return finish(error);
+  CUdriverProcAddressQueryResult result;
+  if (auto error = cuGetProcAddress(name, out, version, flags, &result))
+    return finish(error);
+  if (status)
+    *status = static_cast<cudaDriverEntryPointQueryResult>(result);
+  return cudaSuccess;
+}
+
+cudaError_t cudaGetDriverEntryPointByVersion_ptsz(const char *name, void **out, unsigned version,
+                                                  unsigned long long flags,
+                                                  cudaDriverEntryPointQueryResult *status) {
+  if (flags == cudaEnableDefault)
+    flags = cudaEnablePerThreadDefaultStream;
+  return cudaGetDriverEntryPointByVersion(name, out, version, flags, status);
+}
+
+cudaError_t cudaGetDriverEntryPoint(const char *name, void **out, unsigned long long flags,
+                                    cudaDriverEntryPointQueryResult *status) {
+  return cudaGetDriverEntryPointByVersion(name, out, CUDART_VERSION, flags, status);
+}
+
+cudaError_t cudaGetDriverEntryPoint_ptsz(const char *name, void **out, unsigned long long flags,
+                                         cudaDriverEntryPointQueryResult *status) {
+  return cudaGetDriverEntryPointByVersion_ptsz(name, out, CUDART_VERSION, flags, status);
+}
+
 cudaError_t cudaGetDeviceCount(int *count) {
   if (!count)
     return finish(cudaErrorInvalidValue);
@@ -400,6 +434,35 @@ cudaError_t cudaDeviceGetByPCIBusId(int *device, const char *id) {
   if (auto status = cuInit(0))
     return finish(status);
   return finish(cuDeviceGetByPCIBusId(device, id));
+}
+
+cudaError_t cudaDeviceCanAccessPeer(int *out, int ordinal, int peer) {
+  if (!out)
+    return finish(cudaErrorInvalidValue);
+  CUdevice device;
+  if (auto status = lookup(device, ordinal))
+    return finish(status);
+  if (auto status = cuDeviceGet(&device, peer))
+    return finish(status);
+  // A v1 session exposes one device and no peer mappings.
+  *out = 0;
+  return cudaSuccess;
+}
+
+cudaError_t cudaDeviceEnablePeerAccess(int peer, unsigned flags) {
+  if (flags)
+    return finish(cudaErrorInvalidValue);
+  CUdevice device;
+  if (auto status = lookup(device, peer))
+    return finish(status);
+  return finish(cudaErrorPeerAccessUnsupported);
+}
+
+cudaError_t cudaDeviceDisablePeerAccess(int peer) {
+  CUdevice device;
+  if (auto status = lookup(device, peer))
+    return finish(status);
+  return finish(cudaErrorPeerAccessNotEnabled);
 }
 
 cudaError_t cudaGetDeviceProperties(cudaDeviceProp *out, int ordinal) {
@@ -596,6 +659,13 @@ cudaError_t cudaStreamIsCapturing(cudaStream_t stream, cudaStreamCaptureStatus *
   return cudaSuccess;
 }
 
+cudaError_t cudaStreamGetCaptureInfo(cudaStream_t stream, cudaStreamCaptureStatus *status,
+                                     unsigned long long *, cudaGraph_t *, const cudaGraphNode_t **,
+                                     const cudaGraphEdgeData **, size_t *) {
+  // Additional outputs are only defined during an active capture.
+  return cudaStreamIsCapturing(stream, status);
+}
+
 cudaError_t cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode) {
   return finish(cudaErrorStreamCaptureUnsupported);
 }
@@ -642,6 +712,13 @@ cudaError_t cudaStreamWaitEvent_ptsz(cudaStream_t stream, cudaEvent_t event, uns
 
 cudaError_t cudaStreamIsCapturing_ptsz(cudaStream_t stream, cudaStreamCaptureStatus *status) {
   return cudaStreamIsCapturing(perThread(stream), status);
+}
+
+cudaError_t cudaStreamGetCaptureInfo_ptsz(cudaStream_t stream, cudaStreamCaptureStatus *status,
+                                          unsigned long long *id, cudaGraph_t *graph,
+                                          const cudaGraphNode_t **deps,
+                                          const cudaGraphEdgeData **edges, size_t *count) {
+  return cudaStreamGetCaptureInfo(perThread(stream), status, id, graph, deps, edges, count);
 }
 
 cudaError_t cudaStreamBeginCapture_ptsz(cudaStream_t stream, cudaStreamCaptureMode mode) {
