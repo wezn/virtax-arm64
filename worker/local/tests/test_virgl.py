@@ -158,6 +158,7 @@ class Guest(Temporary):
             ("/bin/busybox", f"{self.home}/busybox"),
             ("/kernel/", f"{self.home}/kernel/"),
             ("/init/virtax-init", f"{self.home}/init"),
+            ("/init/virtax-gpu-owner", f"{self.home}/owner"),
         ):
             self.assertIn(old, text)
             text = text.replace(old, new)
@@ -170,6 +171,11 @@ class Guest(Temporary):
         )
         lines = log.read_text().replace(f"insmod {self.home}/kernel/", "").splitlines()
         return result.returncode, [line.strip() for line in lines]
+
+    def test_only_an_enabled_machine_starts_the_gpu_monitor(self):
+        script(self.home / "owner", f'#!/bin/sh\necho "$@" >> {self.home}/log\n')
+        self.assertEqual(self.start(), (0, ["init"]))
+        self.assertEqual(self.start(VIRTAX_GPU_OWNER="1"), (0, ["--background", "init"]))
 
     def test_only_an_enabled_machine_loads_the_driver_in_order(self):
         kernel = self.home / "kernel"

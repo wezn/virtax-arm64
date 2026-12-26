@@ -23,12 +23,14 @@ const VIRGL_START: Duration = Duration::from_secs(90);
 /// The kernel hands a parameter it does not know to /start as a variable, and
 /// only a VirGL machine loads the graphics driver.
 fn command_line(net: &Network) -> String {
-    let base = "console=ttyS0,115200n8 rdinit=/start panic=-1";
-    if net.virgl {
-        format!("{base} VIRTAX_VIRGL=1")
-    } else {
-        base.to_owned()
+    let mut line = "console=ttyS0,115200n8 rdinit=/start panic=-1".to_owned();
+    if net.vgpu {
+        line.push_str(" VIRTAX_GPU_OWNER=1");
     }
+    if net.virgl {
+        line.push_str(" VIRTAX_VIRGL=1");
+    }
+    line
 }
 
 pub(super) fn call(method: &str, request: impl Message) -> vm::CallRequest {
@@ -432,8 +434,11 @@ mod tests {
         let mut net: Network = serde_json::from_str(old).unwrap();
         let ordinary = "console=ttyS0,115200n8 rdinit=/start panic=-1";
         assert_eq!(command_line(&net), ordinary);
+        net.vgpu = true;
+        let cuda = format!("{ordinary} VIRTAX_GPU_OWNER=1");
+        assert_eq!(command_line(&net), cuda);
         net.virgl = true;
-        assert_eq!(command_line(&net), format!("{ordinary} VIRTAX_VIRGL=1"));
+        assert_eq!(command_line(&net), format!("{cuda} VIRTAX_VIRGL=1"));
     }
 
     #[test]
