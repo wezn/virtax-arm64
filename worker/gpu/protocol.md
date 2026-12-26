@@ -27,6 +27,8 @@ Below, q is a uint64 (Packet::put, Reader::get), u a uint32 (u), f float32 (f), 
 | FuncAttribute | q function, u CUfunction_attribute | u value |
 | Occupancy | q function, u blockSize, q sharedBytes | u blocksPerSM |
 | StreamNew | u flags, u priority | q stream |
+| PriorityRange (39) | – | u least priority, u greatest priority |
+| StreamPriority (40) | q stream | u effective priority |
 | StreamDrop, StreamSync | q stream | – |
 | EventNew | u flags | q event |
 | EventDrop, EventSync | q event | – |

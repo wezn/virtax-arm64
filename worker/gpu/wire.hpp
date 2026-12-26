@@ -72,10 +72,12 @@ enum class Op : u32 {
   DriverVersion,
   Gl,
   BlasGemmEx,
-  BlasGemmStridedBatchedEx
+  BlasGemmStridedBatchedEx,
+  PriorityRange,
+  StreamPriority
 };
-constexpr Op LastOp = Op::BlasGemmStridedBatchedEx;
-static_assert(static_cast<u32>(LastOp) == 38);
+constexpr Op LastOp = Op::StreamPriority;
+static_assert(static_cast<u32>(LastOp) == 40);
 struct Header {
   u32 magic;
   Op op;

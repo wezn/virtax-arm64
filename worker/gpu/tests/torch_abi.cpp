@@ -2,7 +2,9 @@
 #include <cublas_v2.h>
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <cassert>
+#include <climits>
 #include <initializer_list>
 #include <thread>
 
@@ -10,12 +12,14 @@ int main() {
   int least = 1, greatest = -1, supported = 1;
   assert(cudaDeviceGetAttribute(&supported, cudaDevAttrStreamPrioritiesSupported, 0) == cudaSuccess);
   assert(cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess);
-  assert(!supported && least == 0 && greatest == 0);
-  for (int requested : {-1, 1}) {
+  assert(greatest <= 0 && least >= 0);
+  assert(supported || (least == 0 && greatest == 0));
+  for (int requested : {INT_MIN, -1, 0, 1, INT_MAX}) {
     cudaStream_t stream;
     assert(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, requested) == cudaSuccess);
     int actual = requested;
-    assert(cudaStreamGetPriority(stream, &actual) == cudaSuccess && actual == 0);
+    assert(cudaStreamGetPriority(stream, &actual) == cudaSuccess);
+    assert(actual == std::clamp(requested, greatest, least));
     assert(cudaStreamDestroy(stream) == cudaSuccess);
   }
 

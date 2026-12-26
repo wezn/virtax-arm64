@@ -82,8 +82,8 @@ snapshot and clone in the catalog.
   the target process. A wheel's DT_RPATH can otherwise select its own
   libraries. The wrapper sets `CUBLAS_WORKSPACE_CONFIG=:0:0` because the
   host backend manages its own cuBLAS scratch space.
-* The runtime advertises default-priority streams. Direct driver stream
-  creation still passes the requested priority to the GPU.
+* The driver reports the GPU's priority range and each stream's effective
+  priority. The backend still completes requests synchronously.
 * This check covers eager FP32 with default math. It does not exercise
   cuDNN, TF32, mixed precision, graph capture, cross-process handles or
   runtime library loading. Optional unsupported imports return errors.

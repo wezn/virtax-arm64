@@ -162,7 +162,7 @@ $(IMAGES): $(BUILD)/tests/kernel.%: tests/driver_kernel.cu
 $(BUILD)/tests/driver_native: $(BUILD)/obj/tests/driver_native.o $(LIB)/libcuda.so.1
 	@mkdir -p $(@D)
 	$(CXX) $(PROGRAM) $< -o $@ -l:libcuda.so.1
-$(CUDA_TESTS:%=$(BUILD)/tests/%) $(BUILD)/tests/torch_abi: $(BUILD)/tests/%: $(BUILD)/obj/tests/%.o $(LIB)/libcublas.so.13
+$(CUDA_TESTS:%=$(BUILD)/tests/%) $(BUILD)/tests/torch_abi $(BUILD)/tests/mixed: $(BUILD)/tests/%: $(BUILD)/obj/tests/%.o $(LIB)/libcublas.so.13
 	@mkdir -p $(@D)
 	$(CXX) $(PROGRAM) $< -o $@ $(CUDA_USES)
 BACKEND = $(PYTHON) tests/run_backend.py $(BUILD)/virtax-gpud
@@ -178,11 +178,21 @@ test-backend: host bundle $(IMAGES) $(BUILD)/tests/driver_native $(CUDA_TESTS:%=
 	$(BACKEND) $(VGPU)/bin/orrery $(BUILD)/forwarded.ppm 5
 	cmp $(BUILD)/native.ppm $(BUILD)/forwarded.ppm
 
+# Run one binary against both implementations. Its inexact products must
+# have the same bits as the host library's, including strided batches.
+.PHONY: test-mixed
+test-mixed: host $(BUILD)/tests/mixed
+	LD_LIBRARY_PATH=$(NATIVE) $(BUILD)/tests/mixed --output $(BUILD)/mixed-native.bin
+	$(BACKEND) $(BUILD)/tests/mixed --guest --output $(BUILD)/mixed-guest.bin
+	cmp $(BUILD)/mixed-native.bin $(BUILD)/mixed-guest.bin
+	$(PYTHON) tests/mixed_wire.py $(abspath $(BUILD)/virtax-gpud)
+
 # Preload only in the guest process. The backend uses the native driver.
 .PHONY: test-torch
 TORCH_PYTHON ?= $(PYTHON)
 test-torch: host bundle
 	$(BACKEND) $(VGPU)/bin/virtax-gpu-run --torch "$(TORCH_PYTHON)" -B tests/torch_cuda.py --guest "$(abspath $(VGPU)/lib)"
+	$(BACKEND) $(VGPU)/bin/virtax-gpu-run --torch "$(TORCH_PYTHON)" -B tests/mixed_torch.py --guest "$(abspath $(VGPU)/lib)"
 
 test-graphics: $(BUILD)/khronos
 	$(MAKE) -C graphics test

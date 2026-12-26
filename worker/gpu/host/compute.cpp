@@ -818,6 +818,19 @@ void Compute::Impl::dispatch(Op op, Reader &in, Packet &out) {
   }
   case Op::StreamSync:
     return check(cuStreamSynchronize(stream(id())));
+  case Op::PriorityRange: {
+    in.end();
+    int least, greatest;
+    check(cuCtxGetStreamPriorityRange(&least, &greatest));
+    out.u(least).u(greatest);
+    return;
+  }
+  case Op::StreamPriority: {
+    int priority;
+    check(cuStreamGetPriority(stream(id()), &priority));
+    out.u(priority);
+    return;
+  }
   case Op::EventNew: {
     u32 flags = in.u();
     in.end();

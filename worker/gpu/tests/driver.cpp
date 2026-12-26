@@ -171,6 +171,13 @@ struct Server {
     case Op::StreamSync:
       assert(streams && r.get() == streamId);
       break;
+    case Op::PriorityRange:
+      out.u(0).u(-1);
+      break;
+    case Op::StreamPriority:
+      assert(streams && r.get() == streamId);
+      out.u(-1);
+      break;
     case Op::StreamDrop:
       assert(streams && r.get() == streamId);
       --streams;
@@ -549,7 +556,11 @@ void events(CUcontext primary) {
   int priority = 0;
   CUcontext ctx;
   assert(cuStreamGetFlags(stream, &flags) == 0 && flags == CU_STREAM_NON_BLOCKING);
-  assert(cuStreamGetPriority(stream, &priority) == 0 && priority == -2);
+  int least = 5, greatest = 5;
+  assert(cuCtxGetStreamPriorityRange(&least, &greatest) == 0 && least == 0 && greatest == -1);
+  assert(cuCtxGetStreamPriorityRange(nullptr, &greatest) == 0 && greatest == -1);
+  assert(cuCtxGetStreamPriorityRange(&least, nullptr) == 0 && least == 0);
+  assert(cuStreamGetPriority(stream, &priority) == 0 && priority == -1);
   CUgreenCtx green = reinterpret_cast<CUgreenCtx>(1);
   assert(cuStreamGetGreenCtx(stream, &green) == 0 && !green);
   assert(cuCtxRecordEvent(nullptr, start) == CUDA_ERROR_INVALID_CONTEXT);
