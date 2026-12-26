@@ -144,6 +144,9 @@ class Gateway:
             spec.loader.exec_module(self.vgpu)
             self.pages = self.vgpu.PagePool()
         self.virgl = bool(self.config.get("virgl"))
+        self.display = bool(self.config.get("display"))
+        if self.display and not self.virgl:
+            raise ValueError("a virtual monitor requires VirGL")
         if self.virgl and self.pages is None:
             raise ValueError("a VirGL network requires vGPU")
         if self.config["gpu"]:
@@ -157,6 +160,7 @@ class Gateway:
             "gpu": self.config["gpu"],
             "vgpu": self.pages is not None,
             "virgl": self.virgl,
+            "display": self.display,
             "gpu_cached_pages": len(self.pages.pages) if self.pages else 0,
             "gpu_page_references": sum(v[1] for v in self.pages.pages.values()) if self.pages else 0,
             "device": self.device,
@@ -170,8 +174,10 @@ class Gateway:
         if not os.access(helper, os.X_OK) or not (self.home / "bin/libvirglrenderer.so.1").is_file():
             raise ValueError("VirGL support is not installed")
         # Left by a VMM which was killed. The previous one has exited by now.
-        for name in ("virgl.ctrl", "virgl.save"):
+        for name in ("virgl.ctrl", "virgl.save", "virgl.display"):
             (directory / name).unlink(missing_ok=True)
+        if self.display:
+            (directory / "virgl.display").touch(mode=0o600, exist_ok=False)
         return {"VIRTAX_VIRGL_BIN": str(helper), "VIRTAX_VIRGL_DIR": str(directory)}
 
     async def launch(self, name):

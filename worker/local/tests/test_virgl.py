@@ -89,6 +89,17 @@ class Keeper(Temporary):
         self.assertEqual(env["VIRTAX_VIRGL_DIR"], str(self.vm))
         self.assertIn("VIRTAX_GPU_SOCKET", env)
 
+    def test_a_monitor_is_opt_in_and_does_not_survive_a_different_setting(self):
+        self.install()
+        display = self.vm / "virgl.display"
+        with self.assertRaisesRegex(ValueError, "monitor requires VirGL"):
+            self.launch(vgpu=True, display=True)
+        self.launch(vgpu=True, virgl=True, display=True)
+        self.assertEqual(display.read_bytes(), b"")
+        self.assertEqual(display.stat().st_mode & 0o777, 0o600)
+        self.launch(vgpu=True, virgl=True)
+        self.assertFalse(display.exists())
+
     def test_a_virgl_machine_does_not_start_without_every_part(self):
         with self.assertRaisesRegex(ValueError, "requires vGPU"):
             self.launch(virgl=True)
@@ -123,6 +134,10 @@ class Command(unittest.TestCase):
         self.assertFalse(self.create("--vgpu")["virgl"])
         body = self.create("--vgpu", "--virgl")
         self.assertTrue(body["vgpu"] and body["virgl"])
+        self.assertFalse(body["display"])
+        self.assertTrue(self.create("--vgpu", "--virgl", "--display")["display"])
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            self.create("--vgpu", "--display")
         self.assertFalse(body["gpu"] or body["internet"])
         for options in (["--virgl"], ["--gpu", "--virgl"]):
             with mock.patch("sys.stderr") as stderr, self.assertRaises(SystemExit):

@@ -61,15 +61,16 @@ fence. The answer repeats the fence's flag, ID and context, for failed commands
 too, because Linux waits for those as well.
 
 `virgl.ctrl` in the machine directory is a Unix socket for the host's user. A
-connection carries one byte and returns one line of JSON. `I` reports the
-renderer and its counters. `S` saves a checkpoint.
+connection carries one byte. The answer ends with the connection. `I` and `S`
+return one line of JSON: `I` reports the renderer and its counters, and `S` saves
+a checkpoint. `P` returns [a picture of the monitor](#monitor).
 
 ## Device
 
 The VMM should offer `VIRTIO_GPU_F_VIRGL` with one scanout and two capability
-sets, VIRGL and VIRGL2. The scanout is always disabled. Rendering is headless,
-through a render node or surfaceless EGL. `SET_SCANOUT` and `RESOURCE_FLUSH` are
-accepted and show nothing.
+sets, VIRGL and VIRGL2. Guests render through a render node or surfaceless
+EGL. The scanout is disabled unless the machine has [a monitor](#monitor).
+Without one, `SET_SCANOUT` and `RESOURCE_FLUSH` are accepted and show nothing.
 
 With Mesa 25.2 the guest sees OpenGL 4.3 core. Mesa needs 14 uniform blocks per
 stage for that. NVIDIA has 14 and virglrenderer uses one itself in most vertex
@@ -78,11 +79,18 @@ shaders, so a vertex shader that really has 14 blocks fails to link.
 OpenGL contexts come from NVIDIA's EGL device, without `/dev/dri`. The program
 refuses to start on any other vendor's driver.
 
+virglrenderer restarts primitives with an NVIDIA extension that a core profile
+rejects, and then disables the guest's context. [display.cpp](display.cpp)
+replaces those three OpenGL calls with the core ones.
+
 These features are hidden from the guest:
 
 * Buffer storage (persistent mappings), untyped resources and GBM scanout. They
   need blob resources, which the device does not offer.
 * Shader clocks, which a checkpoint cannot replay.
+* Separable host programs. NVIDIA rejects the shaders that virglrenderer writes
+  for them. Guest applications can still use separable programs. Mesa has them
+  linked together on the host.
 * Copy transfers from the host. virglrenderer 1.0 reads only one layer of a box
   and returns stale memory for the rest. Downloads use virtio-gpu commands,
   where this program reads one layer at a time.
@@ -96,6 +104,38 @@ These features are hidden from the guest:
 
 The renderer disables a context after an invalid command, as it does under any
 VMM. The other contexts continue. Reset clears everything.
+
+## Monitor
+
+An empty regular file `virgl.display` in the machine directory, owned by the
+helper's user and with no access for others, connects one monitor of 1280x720.
+The program looks for it once, at Hello, which fails if the file is anything
+else. The guest may choose another mode.
+
+`P` on `virgl.ctrl` returns what the monitor shows as a binary PPM file (`P6`) of
+at most 8 MiB, or a JSON object with `"ok":false` and an error. The picture is the
+guest's framebuffer, with the top row first and without alpha. It is read
+from the live resource when a viewer asks, not copied at every flush. A guest that
+draws into its visible buffer can therefore be caught halfway, as on a real
+monitor. Reading leaves guest memory and the journal alone.
+
+`I` reports `"display":{"enabled":true,"width":1280,"height":720,"flushes":N}`. The
+size is 0x0 while the guest shows nothing. `flushes` counts the guest's updates of
+the visible buffer since the program started.
+
+The GL thread takes a picture between two commands, for all waiting viewers at
+once and at most every 15 ms. It gives up if the GPU needs more than 250 ms to
+finish earlier work.
+Viewers have their own threads. They wait up to 2 seconds for a picture and
+must read it within 5. There can be four at a time.
+
+* Only the primary plane is visible. Cursor commands are accepted and ignored,
+  so compositors should draw the cursor themselves.
+* The buffer must be a 2D texture with 8 bits per color in BGRA, BGRX, ARGB,
+  XRGB, RGBA or RGBX order. `SET_SCANOUT` refuses others.
+* virglrenderer 1.0 ignores the orientation of dumb buffers (`Y_0_TOP`) in plain
+  copies. A guest that copies between one and a texture of its own on the GPU gets
+  the image upside down.
 
 ## Checkpoints
 
@@ -114,6 +154,10 @@ guest pages. Guest RAM keeps its contents. The guest's pages are attached at the
 end. Every command must give the same response as the first time, and the final
 contexts and resources must match. Otherwise the restore fails, the device is
 empty, and the VMM must not resume the guest. The file is left in place.
+
+With a monitor, the file also says which part of which resource is visible, and
+has its own format version. A restore needs `virgl.display` exactly if the
+checkpoint was saved with it. Checkpoints without a monitor keep the old format.
 
 A restore needs the same NVIDIA driver and GPU name, the same virglrenderer
 file, the same capability sets and the same guest memory layout.
@@ -147,6 +191,11 @@ query buffers always wait for their query, because a replay could not repeat a
 decision that depends on timing. Every fenced command also waits for the GPU,
 which costs throughput compared with asynchronous fences.
 
+One slow case is known. The test scene counts a histogram with shader atomics in a
+buffer that it reads back every frame. That pass takes 35 ms here, while a whole
+frame takes about 1 ms on NVIDIA's driver. The driver probably moves the buffer
+to host memory after the first read.
+
 ## Tests
 
 `make test` needs the NVIDIA GPU and Mesa's virgl driver (`libgl1-mesa-dri`),
@@ -156,9 +205,16 @@ but no VM.
 | --- | --- |
 | `test-protocol` | Hello and framing errors, malformed requests of every kind, limits, reset, and transfers on the GPU. Those cover all offered formats and every texture target, with offsets and strides, and compare all bytes including the padding. |
 | `test-checkpoint` | Uploads, staging copies, host-side buffers and disabled contexts through three restores, unchanged RAM, journal pruning and exhaustion, and refusal of damaged, foreign or diverging files. |
+| `test-display` | The marker file, pictures in all formats and both orientations, slow and simultaneous viewers, unchanged RAM and journal, and the visible buffer through checkpoints. |
 | `test-scene` | [An OpenGL 4.3 application](tests/scene.cpp) runs on NVIDIA's driver and on Mesa's virgl driver. All frames must agree within 8 of 255 levels. |
 | `test-replay` | The scene again, killed and restored every seven command streams. All frames must be identical to the uninterrupted run. |
 | `test-install` | Runs the protocol test on an installed copy. |
+
+`make test-piglit` is not part of `make test`. It downloads Ubuntu's Piglit, which
+unpacks to about 2 GiB, and runs a sample of it twice: plainly, and with the
+program killed and restored after every command stream. Both runs must report the
+same. Programs that take more than two minutes with that many restores are listed
+as slow. `PIGLIT_STEP=1` runs every shader test, which takes many hours.
 
 [tests/bridge.cpp](tests/bridge.cpp) connects Mesa to the program. Mesa's
 `virpipe` winsys sends the same command streams as a guest, and the bridge

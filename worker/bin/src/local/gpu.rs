@@ -19,6 +19,12 @@ use tokio::{
 pub(super) const FORMAT: u32 = 2;
 /// A point with CUDA state and a VirGL PCI device.
 pub(super) const VIRGL_FORMAT: u32 = 3;
+/// A point with a connected monitor. An older worker must refuse it.
+pub(super) const DISPLAY_FORMAT: u32 = 4;
+
+pub(super) fn has_graphics(format: u32) -> bool {
+    matches!(format, VIRGL_FORMAT | DISPLAY_FORMAT)
+}
 
 /// The CUDA limit of each machine unless its network has another one. Networks
 /// and points from before the setting existed ran with this limit.
@@ -73,6 +79,9 @@ impl Part {
 }
 
 pub(super) fn format(net: &Network) -> u32 {
+    if net.display {
+        return DISPLAY_FORMAT;
+    }
     match (net.vgpu, net.virgl) {
         (_, true) => VIRGL_FORMAT,
         (true, false) => FORMAT,
@@ -84,7 +93,7 @@ fn parts(format: u32) -> Result<&'static [Part]> {
     Ok(match format {
         1 => &[],
         FORMAT => &PARTS[..1],
-        VIRGL_FORMAT => &PARTS,
+        VIRGL_FORMAT | DISPLAY_FORMAT => &PARTS,
         _ => bail!("this worker does not support snapshot format {format}"),
     })
 }
@@ -107,7 +116,11 @@ pub(super) fn validate_point(
         parts.is_empty() || net.vgpu,
         "a GPU point requires a vGPU-enabled network"
     );
-    if format == VIRGL_FORMAT {
+    ensure!(
+        net.display == (format == DISPLAY_FORMAT),
+        "the network and snapshot must have the same virtual monitor setting"
+    );
+    if has_graphics(format) {
         ensure!(
             net.virgl,
             "this point has a VirGL device, choose a network with both vGPU and VirGL"
@@ -259,17 +272,27 @@ pub(super) async fn capture(machine: &Path, format: u32) -> Result<Option<u64>> 
     limit(true, Some(bytes / MIB))
 }
 
+pub(super) async fn graphics(machine: &Path) -> Result<Value> {
+    request(machine, Part::Virgl, b"I", Duration::from_millis(350)).await
+}
+
 pub(super) async fn stats(machine: &Path) -> Result<Value> {
     request(machine, Part::Cuda, b"I", Duration::from_millis(350)).await
 }
 
 /// The VMM starts the VirGL helper together with the PCI device. Without an
 /// answer the guest would run without the graphics device it was promised.
-pub(super) async fn virgl_ready(machine: &Path) -> Result<()> {
+pub(super) async fn virgl_ready(machine: &Path, display: bool) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match request(machine, Part::Virgl, b"I", Duration::from_secs(2)).await {
-            Ok(_) => return Ok(()),
+            Ok(info) => {
+                ensure!(
+                    info["display"]["enabled"].as_bool().unwrap_or(false) == display,
+                    "the renderer did not apply the requested virtual monitor setting"
+                );
+                return Ok(());
+            }
             Err(e) if Instant::now() >= deadline => {
                 return Err(e.context("the VirGL device did not start"));
             }
@@ -291,6 +314,7 @@ mod tests {
             gpu: false,
             vgpu,
             virgl,
+            display: false,
             vgpu_memory_mib: None,
             internet: false,
             created: 0,
@@ -383,9 +407,15 @@ mod tests {
         assert_eq!(fits(VIRGL_FORMAT), [false; 3]);
         fs::write(point.join("virgl.bin"), b"virgl")?;
         assert_eq!(fits(VIRGL_FORMAT), [false, false, true]);
+        let mut screen = network(true, true);
+        screen.display = true;
+        assert_eq!(format(&screen), DISPLAY_FORMAT);
+        assert_eq!(fits(DISPLAY_FORMAT), [false; 3]);
+        assert!(validate_point(point, VIRGL_FORMAT, None, &screen).is_err());
+        validate_point(point, DISPLAY_FORMAT, None, &screen)?;
         fs::remove_file(point.join("gpu.bin"))?;
         assert_eq!(fits(VIRGL_FORMAT), [false; 3]);
-        assert_eq!(fits(4), [false; 3]);
+        assert_eq!(fits(99), [false; 3]);
         Ok(())
     }
 
@@ -522,7 +552,7 @@ mod tests {
     async fn a_missing_virgl_helper_is_an_error() {
         let temp = tempfile::tempdir().unwrap();
         tokio::time::pause();
-        let error = virgl_ready(temp.path()).await.unwrap_err();
+        let error = virgl_ready(temp.path(), false).await.unwrap_err();
         assert!(format!("{error:#}").contains("VirGL device did not start"));
     }
 }

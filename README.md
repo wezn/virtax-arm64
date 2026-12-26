@@ -22,6 +22,16 @@
 
 <br>
 
+## ARM64 GPU fork
+
+This fork adds a local ARM64 worker that can snapshot a running VM with CUDA and OpenGL state. Resume several copies from the same point, give each different inputs, and inspect their results in the console. **Use trusted guests only.** They submit native work to the host GPU.
+
+Start with the [GPU worker and virtual monitor](worker/local/README.md#native-gpu-profile-for-trusted-guests) and [guest libraries](worker/gpu/BUILD.md). The CUDA libraries implement a subset of the NVIDIA APIs. For desktop OpenGL, guests use Mesa with a virtual PCI graphics device.
+
+* [One seed, three fates](worker/gpu/tests/display.md) branches a scene with water and particles on the GPU.
+* [CUDA fork test](worker/gpu/tests/fork.md) checks each branch against an uninterrupted run and transfers a snapshot between workers.
+* [PyTorch example](worker/gpu/tests/torch.md) forks between the forward and backward passes.
+
 ## Why
 
 Virtualization workloads are changing. It is no longer about running a few dozen virtual machines with no idea what runs inside them. It is about running the same kind of machine at huge scale: hundreds of thousands of CI jobs, AI sandboxes or game servers. You control what runs inside, and you want to own the compute layer too, usually for a multi-tenant product.

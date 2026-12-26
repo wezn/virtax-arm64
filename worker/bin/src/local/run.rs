@@ -271,7 +271,7 @@ impl Catalog {
                 // Its saved state fits only RAM the guest has not touched.
                 let paused = vm::StartRequest { paused: Some(true) };
                 timeout(VIRGL_START, orders.start(paused)).await??;
-                gpu::virgl_ready(&path).await?;
+                gpu::virgl_ready(&path, network.display).await?;
             } else {
                 timeout(CONTROL, orders.start(vm::StartRequest::default())).await??;
             }

@@ -60,13 +60,16 @@ function useNetwork(data: Inventory, point?: Point) {
   const networks = data.networks.filter(
     (n) =>
       (!point?.vgpu || (n.vgpu && (n.vgpu_memory_mib ?? 0) >= needed)) &&
-      (!point || n.virgl === point.virgl) &&
+      (!point || (n.virgl === point.virgl && !!n.display === !!point.display)) &&
       (!n.vgpu || data.node.vgpu) &&
-      (!n.virgl || data.node.virgl),
+      (!n.virgl || data.node.virgl) &&
+      (!n.display || data.node.display),
   );
   const missing = !point ? "" : point.virgl ? " with VirGL" : data.networks.some((n) => n.virgl) ? " without VirGL" : "";
   const limit = needed ? ` (CUDA limit ${memory(needed)} or more)` : "";
-  const compatible = `${point?.vgpu ? "a vGPU network" : "a network"}${missing}${limit}`;
+  const display = point?.display ? " and a virtual display" :
+    point?.virgl && data.networks.some((n) => n.display) ? " without a virtual display" : "";
+  const compatible = `${point?.vgpu ? "a vGPU network" : "a network"}${missing}${display}${limit}`;
   const [chosen, choose] = useState(() =>
     networks.find((n) =>
       point
@@ -94,6 +97,7 @@ function useNetwork(data: Inventory, point?: Point) {
               {n.name} · {n.cidr}
               {n.vgpu ? " · vGPU" : ""}
               {n.vgpu_memory_mib ? ` ${memory(n.vgpu_memory_mib)}` : ""}
+              {n.display ? " · Display" : ""}
               {n.virgl ? " · VirGL" : ""}
               {n.gpu ? " · Matrix gateway" : ""}
               {n.internet ? " · Internet" : ""}
@@ -104,6 +108,8 @@ function useNetwork(data: Inventory, point?: Point) {
           <span className="hint">The vGPU backend is unavailable on this host.</span>
         ) : point?.virgl && !data.node.virgl ? (
           <span className="hint">VirGL graphics is not installed on this host.</span>
+        ) : point?.display && !data.node.display ? (
+          <span className="hint">Virtual displays are unavailable on this host.</span>
         ) : !networks.length ? (
           <span className="hint">Create {compatible} to continue.</span>
         ) : !selected && (chosen || point) ? (
@@ -244,6 +250,12 @@ function NewNetwork({ node }: { node: Inventory["node"] }) {
           ? "Requires vGPU compute. Mesa applications in the guest render on the host GPU."
           : "VirGL graphics is not installed on this host."}
       </p>
+      {node.display && (
+        <label className="vx-check">
+          <input type="checkbox" name="display" disabled={!node.virgl || !vgpu || !virgl}
+            key={String(vgpu && virgl)} /> Add a virtual display (requires VirGL)
+        </label>
+      )}
       <label className="vx-check">
         <input type="checkbox" name="gpu" disabled={!node.gpu_bridge} /> Allow CUDA matrix multiplication
       </label>
@@ -327,6 +339,7 @@ export function Editor({
         name,
         gpu: f.has("gpu"),
         vgpu: f.has("vgpu"),
+        display: data.node.display && f.has("vgpu") && f.has("virgl") && f.has("display"),
         virgl: f.has("vgpu") && f.has("virgl"),
         vgpu_memory_mib: f.has("vgpu") && value("vgpu_memory_mib") ? +value("vgpu_memory_mib") : undefined,
         internet: f.has("internet"),
@@ -409,12 +422,16 @@ export function Editor({
               Save memory, CPU state{source?.vgpu && ", vGPU state"}
               {source?.virgl && ", VirGL state"} and a copy of each disk for <b>{id}</b>.
               A running machine pauses during the copy.
+              {source?.graphics?.checkpointable === false && (
+                <strong role="alert"> Snapshot will fail. {source.graphics.reason || "VirGL state cannot be saved."}</strong>
+              )}
             </p>
           )}
           {action === "clone" && (
             <p>
               Start an independent copy of <b>{id}</b> with its own disks and IP address. Saved processes, files and
               credentials are copied too.
+              {point?.display && " Choose a network with a virtual display."}
               {point?.vgpu &&
                 ` Restoring the saved vGPU state requires a vGPU network${point.virgl ? " with VirGL" : ""}${
                   point.vgpu_memory_mib ? ` and a CUDA limit of at least ${memory(point.vgpu_memory_mib)}` : ""

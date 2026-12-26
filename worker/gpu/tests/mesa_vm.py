@@ -28,9 +28,15 @@ import mesa_stage  # noqa: E402
 
 GUEST = mesa_stage.GUEST
 STATE = GUEST + "/state"
-LAUNCH = f"""trap 'exit 0' TERM INT
-until test -e {GUEST}/start; do sleep 0.1; done
-exec {GUEST}/mesa "$@" --serve {STATE}"""
+
+
+def launch(guest, program):
+    return f"""trap 'exit 0' TERM INT
+until test -e {guest}/start; do sleep 0.1; done
+exec {guest}/{program} "$@" --serve {guest}/state"""
+
+
+LAUNCH = launch(GUEST, "mesa")
 
 # Each guest script gets its name as $0 and all its values as arguments.
 UNPACK = """cd "$1"
@@ -317,6 +323,9 @@ class Worker:
 class Branch:
     """One VM and the commands that led to its state."""
 
+    state = STATE
+    commands = ("step", "splash", "stamp")
+
     def __init__(self, worker, name, sequence=0, history=()):
         self.worker = worker
         self.name = name
@@ -325,9 +334,9 @@ class Branch:
 
     def ask(self, text):
         self.sequence += 1
-        reply = json.loads(self.worker.script(self.name, ASK, "ask", STATE, self.sequence, text))
+        reply = json.loads(self.worker.script(self.name, ASK, "ask", self.state, self.sequence, text))
         require(reply["ok"], f"{self.name} reports that {text!r} failed with {reply['error']}")
-        if text.split()[0] in ("step", "splash", "stamp"):
+        if text.split()[0] in self.commands:
             self.history.append(text)
         return reply
 
@@ -345,6 +354,9 @@ class Branch:
 
 
 class Scenario:
+    guest = GUEST
+    launch = LAUNCH
+
     def __init__(self, worker, options, manifest):
         self.worker = worker
         self.options = options
@@ -401,19 +413,19 @@ class Scenario:
                 "cpus": self.options.cpus,
                 "memory_mib": self.options.memory,
                 "disk_mib": 2048,
-                "command": ["/bin/sh", "-c", LAUNCH, "launch", *self.flags],
+                "command": ["/bin/sh", "-c", self.launch, "launch", *self.flags],
             },
             timeout=900,
         )
         self.measure(f"install Ubuntu's Mesa in {name}", self.install, name)
 
     def install(self, name):
-        self.worker.script(name, f"mkdir -p -m 755 {GUEST} {STATE}", "prepare")
-        self.worker.write(name, self.options.stage / "guest.tar", GUEST + "/guest.tar")
-        self.worker.script(name, UNPACK, "unpack", GUEST, timeout=120)
-        self.worker.script(name, APT, "apt-get update", GUEST, "update", timeout=120)
+        self.worker.script(name, f"mkdir -p -m 755 {self.guest} {self.guest}/state", "prepare")
+        self.worker.write(name, self.options.stage / "guest.tar", self.guest + "/guest.tar")
+        self.worker.script(name, UNPACK, "unpack", self.guest, timeout=120)
+        self.worker.script(name, APT, "apt-get update", self.guest, "update", timeout=120)
         self.worker.script(
-            name, APT, "apt-get install", GUEST,
+            name, APT, "apt-get install", self.guest,
             "install", "--yes", *self.manifest["requested"], timeout=120,
         )  # fmt: skip
 
@@ -429,7 +441,7 @@ class Scenario:
 
     def clone(self, point, name, source, label="clone"):
         self.measure(f"{label} {point} to {name}", self.worker.api, f"points/{point}/clone", {"name": name})
-        return Branch(self.worker, name, source.sequence, source.history)
+        return type(source)(self.worker, name, source.sequence, source.history)
 
     # Proof that the pixels come from the host's GPU through Ubuntu's packages.
 
@@ -602,18 +614,20 @@ def preflight(options):
     require(available >= wanted, f"only {available} MiB of memory is available, this test wants {wanted}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def main(scenario_type=Scenario, stage=mesa_stage, description=__doc__):
+    parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--home", type=Path, default=Path.home() / "infrastructure/virtax-gpu",
                         help="installed GPU profile, whose bin, guest and console are read")  # fmt: skip
-    parser.add_argument("--stage", type=Path, default=mesa_stage.OUTPUT,
-                        help="output of mesa_stage.py, built if missing")  # fmt: skip
+    parser.add_argument("--stage", type=Path, default=stage.OUTPUT,
+                        help="guest stage directory, built if missing")  # fmt: skip
     parser.add_argument("--image", default="docker.io/library/ubuntu:24.04", help="ARM64 image of Ubuntu 24.04")
     parser.add_argument("--gpu", default=r"^NVIDIA .*\bGB10\b", help="pattern for the host's OpenGL renderer")
     parser.add_argument("--cpus", type=int, default=2)
     parser.add_argument("--memory", type=int, default=1024, metavar="MIB", help="RAM of each machine")
-    parser.add_argument("--surfaceless", action="store_true", help="use EGL without a GBM window")
-    parser.add_argument("--live", action="store_true", help="also capture during the animation")
+    parser.set_defaults(surfaceless=False)
+    if scenario_type is Scenario:
+        parser.add_argument("--surfaceless", action="store_true", help="use EGL without a GBM window")
+        parser.add_argument("--live", action="store_true", help="also capture during the animation")
     parser.add_argument("--pictures", type=Path, metavar="DIR", help="save the branches as PNG")
     options = parser.parse_args()
     options.home, options.stage = options.home.resolve(), options.stage.resolve()
@@ -629,13 +643,13 @@ def main():
         worker = None
         try:
             preflight(options)
-            manifest = mesa_stage.stage(options.stage)
+            manifest = stage.stage(options.stage)
             os.umask(0o077)
             home = Path(directory) / "home"
             home.mkdir()
             worker = Worker(options.home, home)
             worker.start()
-            scenario = Scenario(worker, options, manifest)
+            scenario = scenario_type(worker, options, manifest)
             scenario.run()
             scenario.report()
             status = 0
@@ -658,7 +672,7 @@ def main():
             if left:
                 status = status or 1
     if not status:
-        print("Removed all machines, snapshots, disks and networks. The Mesa test passed.")
+        print("Removed all machines, snapshots, disks and networks. The VM test passed.")
     return status
 
 

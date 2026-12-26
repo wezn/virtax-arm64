@@ -18,11 +18,19 @@ def name(raw):
     return raw
 
 
+def copy_response(stream, output):
+    shutil.copyfileobj(stream, output, 1024 * 1024)
+    # HTTPResponse.read(size) can return EOF before Content-Length is met.
+    # Chunked responses signal premature EOF themselves.
+    if stream.length:
+        raise http.client.IncompleteRead(b"", stream.length)
+
+
 def download(stream, path):
     if path == "-":
         if sys.stdout.isatty():
-            raise SystemExit("Choose an output file or pipe the archive to another program")
-        shutil.copyfileobj(stream, sys.stdout.buffer, 1024 * 1024)
+            raise SystemExit("Choose an output file or pipe the output to another program")
+        copy_response(stream, sys.stdout.buffer)
         sys.stdout.buffer.flush()
         return
     dest = Path(path)
@@ -30,7 +38,7 @@ def download(stream, path):
         raise SystemExit(f"{dest} already exists")
     # Publish a complete, private file without overwriting a concurrent export.
     with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".point-") as target:
-        shutil.copyfileobj(stream, target, 1024 * 1024)
+        copy_response(stream, target)
         target.flush()
         os.fsync(target.fileno())
         os.link(target.name, dest)

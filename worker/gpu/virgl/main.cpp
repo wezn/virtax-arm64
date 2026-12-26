@@ -6,7 +6,6 @@
 #include <csignal>
 #include <cstdio>
 #include <optional>
-#include <poll.h>
 #include <sys/un.h>
 #include <thread>
 
@@ -53,7 +52,17 @@ void respond(int fd, u32 status, View payload) {
   }
 }
 
-// One command byte per connection, answered with one JSON object.
+using Clock = std::chrono::steady_clock;
+// Between pictures, so that eager viewers leave the GL thread to the guest.
+constexpr auto FrameGap = std::chrono::milliseconds(15);
+constexpr auto FrameWait = std::chrono::seconds(2); // For the GL thread.
+constexpr auto FrameSend = std::chrono::seconds(5); // For the whole picture.
+
+std::string failure(std::string_view why) {
+  return "{\"ok\":false,\"error\":" + quote(why) + "}";
+}
+
+// One command byte per connection, answered with one JSON object or a picture.
 class ControlSocket {
 public:
   explicit ControlSocket(Device &device) : device_(device) {
@@ -68,6 +77,28 @@ public:
               listen(fd_.n, 8) == 0,
           "cannot listen on virgl.ctrl");
     std::thread([this] { serve(); }).detach();
+  }
+
+  // Returns once the VMM has sent something. Draws for viewers until then, and
+  // in between two requests if it is time for another picture.
+  void idle() {
+    if (!device_.monitor())
+      return;
+    for (;;) {
+      auto early = std::chrono::ceil<std::chrono::milliseconds>(next_ - Clock::now()).count();
+      pollfd fds[] = {{STDIN_FILENO, POLLIN, 0}, {early > 0 ? -1 : frames_->fd(), POLLIN, 0}};
+      if (poll(fds, 2, early > 0 ? int(early) : -1) < 0) {
+        if (errno == EINTR)
+          continue;
+        throw Fatal("cannot wait for the VMM");
+      }
+      if (fds[1].revents) {
+        frames_->serve([&] { return device_.frame(); });
+        next_ = Clock::now() + FrameGap;
+      }
+      if (fds[0].revents)
+        return;
+    }
   }
 
 private:
@@ -89,8 +120,34 @@ private:
       char command = 0;
       if (!receiveAll(peer.n, &command, 1))
         continue;
+      if (command == 'P' && device_.monitor()) {
+        show(std::move(peer));
+        continue;
+      }
       auto reply = answer(command);
       sendAll(peer.n, reply.data(), reply.size());
+    }
+  }
+  // A viewer that is slow to read must not hold up other commands.
+  void show(FD peer) {
+    if (!frames_->enter()) {
+      auto reply = failure("too many viewers");
+      sendAll(peer.n, reply.data(), reply.size());
+      return;
+    }
+    try {
+      std::thread([frames = frames_, peer = std::move(peer)] {
+        try {
+          auto picture = frames->next(FrameWait);
+          if (!picture)
+            picture = std::make_shared<const std::string>(failure("the renderer is busy"));
+          sendWithin(peer.n, *picture, FrameSend);
+        } catch (const std::exception &) {
+        }
+        frames->leave();
+      }).detach();
+    } catch (const std::exception &) {
+      frames_->leave(); // No thread. The viewer sees an empty answer.
     }
   }
   std::string answer(char command) {
@@ -99,11 +156,15 @@ private:
       return device_.info();
     case 'S':
       return device_.save();
+    case 'P':
+      return failure("the display is not enabled");
     default:
-      return R"({"ok":false,"error":"unknown command"})";
+      return failure("unknown command");
     }
   }
   Device &device_;
+  Clock::time_point next_{}; // The earliest time for a picture. GL thread only.
+  std::shared_ptr<Frames> frames_ = std::make_shared<Frames>(); // Shared with viewers.
   FD fd_{socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
 };
 
@@ -112,7 +173,11 @@ void serve(int out) {
   std::optional<ControlSocket> control;
   Bytes request;
   u32 header[2];
-  while (receive(header, sizeof(header), true)) {
+  for (;;) {
+    if (control)
+      control->idle();
+    if (!receive(header, sizeof(header), true))
+      return;
     if (header[1] > MaxMessage)
       throw Fatal("oversized VMM request");
     request.resize(header[1]);

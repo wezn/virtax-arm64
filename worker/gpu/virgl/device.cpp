@@ -49,10 +49,12 @@ void message(virgl_log_level_flags level, const char *text, void *) {
 constexpr size_t UniformBlocks = 74; // Also in virgl_caps_v1.
 constexpr size_t CapabilityBits = 98, CapabilityBits2 = 172, CapabilityRenderer = 174;
 // Shader clocks cannot be replayed. Copy transfers from the host share the
-// faults that Device::download works around. The others need blob resources,
-// untyped resources and GBM scanout, which this device does not offer.
+// faults that Device::download works around. NVIDIA rejects the shaders that
+// virglrenderer writes for separable programs. Without that bit Mesa has them
+// linked together. The others need blob resources, untyped resources and GBM
+// scanout, which this device does not offer.
 constexpr u32 HiddenBits = 1U << 11 | 1U << 31;
-constexpr u32 HiddenBits2 = 1U << 1 | 1U << 7 | 1U << 8;
+constexpr u32 HiddenBits2 = 1U << 1 | 1U << 7 | 1U << 8 | 1U << 9;
 
 // The library in use, which a checkpoint depends on.
 std::array<Byte, 32> libraryDigest() {
@@ -185,6 +187,8 @@ Bytes Device::run(Bytes &request) {
     code = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
   } catch (const std::bad_alloc &) {
     code = VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+    if (changed_)
+      journal_.lose(changed_, "the host ran out of memory");
   }
   if (code >= VIRTIO_GPU_RESP_ERR_UNSPEC) {
     out.data.resize(sizeof(header));
@@ -194,7 +198,11 @@ Bytes Device::run(Bytes &request) {
   // that happen at every command, so that a replay agrees.
   virgl_renderer_force_ctx_0();
   if (changed_) {
-    journal_.add(changed_, {code, Bytes(request), std::move(captures_)});
+    try {
+      journal_.add(changed_, {code, Bytes(request), std::move(captures_)});
+    } catch (const std::bad_alloc &) {
+      journal_.lose(changed_, "the host ran out of memory");
+    }
     if (closing_)
       journal_.close(changed_);
   }
@@ -227,10 +235,15 @@ void Device::execute(const virtio_gpu_ctrl_hdr &header, Bytes &request, Packet &
   };
 
   switch (header.type) {
-  case VIRTIO_GPU_CMD_GET_DISPLAY_INFO:
-    // Headless. Every scanout stays disabled.
-    answer(virtio_gpu_resp_display_info{}, VIRTIO_GPU_RESP_OK_DISPLAY_INFO);
+  case VIRTIO_GPU_CMD_GET_DISPLAY_INFO: {
+    virtio_gpu_resp_display_info info{};
+    if (monitor_) {
+      info.pmodes[0].r = {0, 0, MonitorWidth, MonitorHeight};
+      info.pmodes[0].enabled = 1;
+    }
+    answer(info, VIRTIO_GPU_RESP_OK_DISPLAY_INFO);
     break;
+  }
   case VIRTIO_GPU_CMD_GET_CAPSET_INFO: {
     auto c = body(virtio_gpu_get_capset_info{});
     valid(c.capset_index < capsets_.size());
@@ -308,13 +321,14 @@ void Device::execute(const virtio_gpu_ctrl_hdr &header, Bytes &request, Packet &
     auto c = body(virtio_gpu_set_scanout{});
     if (c.scanout_id != 0)
       refuse(VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID);
-    if (c.resource_id)
-      resource(c.resource_id);
+    setScanout({c.resource_id, c.r.x, c.r.y, c.r.width, c.r.height});
     break;
   }
-  case VIRTIO_GPU_CMD_RESOURCE_FLUSH:
-    resource(body(virtio_gpu_resource_flush{}).resource_id);
+  case VIRTIO_GPU_CMD_RESOURCE_FLUSH: {
+    auto c = body(virtio_gpu_resource_flush{});
+    flush(c.resource_id, c.r);
     break;
+  }
   case VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D: {
     auto c = body(virtio_gpu_transfer_to_host_2d{});
     transfer(0, c.resource_id, {c.r.x, c.r.y, 0, c.r.width, c.r.height, 1}, 0, 0, 0, c.offset, true);
@@ -424,6 +438,8 @@ void Device::unref(u32 id) {
   virgl_renderer_resource_unref(id);
   for (auto &[key, ctx] : contexts_)
     ctx.resources.erase(id);
+  if (id == scanout_.resource)
+    scanout_ = {};
   bytes_ -= r.bytes;
   resources_.erase(id);
 }
@@ -558,8 +574,11 @@ std::string Device::prepare(Context &ctx, std::span<u32> words, bool &results) {
         ctx.sub = a[0];
       break;
     case Op3D::DestroySubContext:
-      if (!a.empty())
-        std::erase_if(ctx.queries, [&](const auto &q) { return q.first.first == a[0]; });
+      if (a.empty())
+        break;
+      std::erase_if(ctx.queries, [&](const auto &q) { return q.first.first == a[0]; });
+      if (ctx.sub == a[0])
+        ctx.sub = 0;
       break;
     case Op3D::CreateObject:
       if (c.object == QueryObject && a.size() >= 2)
@@ -610,7 +629,9 @@ void Device::capture(u32 id, const Resource &source, u64 offset, const Layout &l
   captures_.push_back(std::move(c));
 }
 
-void Device::fence() {
+// False if the GPU is still at work after the limit. A later fence covers this
+// one, so nothing has to be cleaned up.
+bool Device::settle(std::chrono::milliseconds limit) {
   if (++fence_ == 0)
     ++fence_;
   if (virgl_renderer_create_fence(int(fence_), 0))
@@ -619,18 +640,23 @@ void Device::fence() {
   for (u32 spins = 0;; ++spins) {
     virgl_renderer_poll();
     if (retired_ == fence_)
-      break;
+      return true;
     auto waited = Clock::now() - start;
-    if (waited > FenceTimeout)
-      throw Fatal("the GPU did not signal a fence");
+    if (waited > limit)
+      return false;
     if (waited > std::chrono::microseconds(100))
       std::this_thread::sleep_for(std::chrono::microseconds(20));
   }
+}
+
+void Device::fence() {
+  if (!settle(FenceTimeout))
+    throw Fatal("the GPU did not signal a fence");
   ++stats_.fences;
 }
 
 void Device::cursor(View request) {
-  // There is no scanout to show a cursor on.
+  // Pictures do not include the cursor.
   valid(request.size() >= sizeof(virtio_gpu_update_cursor), "short cursor command");
 }
 
@@ -647,6 +673,7 @@ void Device::clear() {
   resources_.clear();
   contexts_.clear();
   journal_.clear();
+  scanout_ = {};
   bytes_ = segments_ = 0;
   publish();
 }
@@ -658,6 +685,7 @@ void Device::publish() {
   stats_.journalBytes = journal_.bytes();
   stats_.journalRecords = journal_.records();
   stats_.blocked = journal_.blocked();
+  stats_.scanout = scanout_;
   std::lock_guard lock(publish_);
   published_ = stats_;
 }
@@ -681,6 +709,10 @@ std::string Device::info() {
                             {"journal_records", s.journalRecords},
                             {"journal_limit", JournalLimit}})
     out += ",\"" + std::string(key) + "\":" + std::to_string(value);
+  out += ",\"display\":{\"enabled\":" + std::string(monitor_ ? "true" : "false") +
+         ",\"width\":" + std::to_string(s.scanout.width) +
+         ",\"height\":" + std::to_string(s.scanout.height) +
+         ",\"flushes\":" + std::to_string(s.flushes) + "}";
   out += ",\"checkpointable\":" + std::string(s.blocked.empty() ? "true" : "false");
   if (!s.blocked.empty())
     out += ",\"reason\":" + quote(s.blocked);
