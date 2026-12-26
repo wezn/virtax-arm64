@@ -7,8 +7,8 @@ CPPFLAGS += -I$(DEPS)/usr/include
 CXXFLAGS ?= -O2 -g
 CXXFLAGS += -std=c++20 -Wall -Wextra -Wpedantic -pthread
 LDLIBS = $(VIRGL) -l:libEGL.so.1 -lcrypto -pthread
-SOURCES = main.cpp device.cpp checkpoint.cpp display.cpp layout.cpp
-HEADERS = device.hpp display.hpp journal.hpp layout.hpp memory.hpp stream.hpp formats.inc \
+SOURCES = main.cpp device.cpp checkpoint.cpp display.cpp layout.cpp scanout.cpp
+HEADERS = device.hpp display.hpp journal.hpp layout.hpp memory.hpp scanout.hpp stream.hpp formats.inc \
 	../wire.hpp ../host/checkpoint.hpp
 
 .PHONY: all deps install clean
@@ -49,9 +49,9 @@ $(BUILD)/tests/%: tests/%.cpp $(BUILD)/layout.o tests/guest.hpp $(HEADERS)
 FRAMES ?= 60
 SCENE = $(BUILD)/tests/scene
 EVERY ?= 7
-.PHONY: test test-protocol test-checkpoint test-scene test-replay test-install
-test: test-protocol test-checkpoint test-scene test-replay test-install
-test-protocol test-checkpoint: test-%: $(BUILD)/tests/% all
+.PHONY: test test-protocol test-checkpoint test-display test-scene test-replay test-install
+test: test-protocol test-checkpoint test-display test-scene test-replay test-install
+test-protocol test-checkpoint test-display: test-%: $(BUILD)/tests/% all
 	d=$$(mktemp -d) && trap 'rm -rf "$$d"' EXIT && $< $(BUILD)/virtax-virgl "$$d"
 # The same application on NVIDIA's driver and on Mesa's virgl driver. Mesa
 # rewrites the shaders, which moves some results by a rounding step.

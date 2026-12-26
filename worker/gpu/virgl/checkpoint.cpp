@@ -9,6 +9,9 @@
 namespace vx::virgl {
 namespace {
 constexpr u64 Version = 0x3130304c47524956; // "VIRGL001"
+// With a monitor, what it shows follows the digest. It is not in the journal,
+// because it belongs to no context and its resources come and go.
+constexpr u64 MonitorVersion = 0x3230304c47524956; // "VIRGL002"
 constexpr char Saved[] = "virgl.save", Partial[] = "virgl.save.tmp", Restored[] = "virgl.restore";
 
 // Free video memory, which the capability sets report, always differs.
@@ -64,7 +67,7 @@ std::string Device::save() {
     auto records = journal_.inOrder();
     {
       Out out(Partial);
-      out.put(Version);
+      out.put(monitor_ ? MonitorVersion : Version);
       out.blob(identity());
       out.put(records.size());
       Packet p;
@@ -84,6 +87,9 @@ std::string Device::save() {
       }
       auto state = digest();
       out.raw(state.data(), state.size());
+      if (monitor_)
+        for (u32 field : {scanout_.resource, scanout_.x, scanout_.y, scanout_.width, scanout_.height})
+          out.put(field);
       out.finish();
     }
     FD directory(open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
@@ -149,7 +155,12 @@ void Device::restore() {
   const auto start = std::chrono::steady_clock::now();
   try {
     In in(Restored);
-    valid(in.get() == Version, "unknown virgl checkpoint format");
+    const u64 version = in.get();
+    valid(version == Version || version == MonitorVersion, "unknown virgl checkpoint format");
+    // The guest's driver knows whether it has a monitor.
+    if ((version == MonitorVersion) != monitor_)
+      throw std::runtime_error(monitor_ ? "the checkpoint was saved without virgl.display"
+                                        : "the checkpoint needs virgl.display");
     if (in.blob() != identity())
       throw std::runtime_error(
           "the checkpoint needs its own NVIDIA driver, virglrenderer and guest memory layout");
@@ -179,9 +190,17 @@ void Device::restore() {
     }
     std::array<Byte, 32> state;
     in.raw(state.data(), state.size());
+    Scanout shown;
+    if (monitor_)
+      for (auto field : {&shown.resource, &shown.x, &shown.y, &shown.width, &shown.height})
+        *field = u32(in.get(UINT32_MAX));
     in.end();
     if (state != digest())
       throw std::runtime_error("the replay produced different contexts or resources");
+    if (shown.resource) {
+      valid(showable(shown), "the checkpoint shows an unusable resource");
+      scanout_ = shown;
+    }
     fence();
     adopt();
     replaying_ = false;
