@@ -501,6 +501,8 @@ class Scenario:
         self.nested(left, ends["left"], [source, right])
         self.parent(source, right, ends["right"])
         self.cold(left, base, ends["left"], [source, right])
+        if getattr(self.options, "transfer", False):
+            self.transfer()
         if self.options.live:
             self.live()
         require(self.compared or not self.native, "no branch was compared with a native run")
@@ -604,6 +606,54 @@ class Scenario:
         self.cold_branch = cold
         self.passed("both points restore from disk after all live GPU pages were released")
 
+    def transfer(self):
+        """A separate worker must reconstruct the live process without access to the first keeper."""
+        source = self.cold_branch
+        before = source.verify()
+        self.capture(source, "exported")
+        home = self.worker.home.parent / "receiver"
+        home.mkdir()
+        remote = Worker(self.options.home, home)
+        path = self.worker.home.parent / "private.point"
+        try:
+            remote.start()
+            remote.api("networks", {"name": "other", "vgpu": True})
+            self.time.measure(
+                "export point", self.worker.command,
+                "vx-gpu", "point", "export", "exported", "--output", str(path)
+            )
+            require(not path.stat().st_mode & 0o077, "point archive is readable by others")
+            self.time.measure(
+                "import point", remote.command, "vx-gpu", "point", "import", "arrived",
+                "--input", str(path), "--network", "other"
+            )
+            # A damaged upload must leave no visible point.
+            with path.open("r+b") as archive:
+                archive.truncate(path.stat().st_size - 1)
+            try:
+                remote.command("vx-gpu", "point", "import", "partial",
+                               "--input", str(path), "--network", "other")
+            except Failure as error:
+                require("incomplete archive digest" in str(error), str(error))
+            else:
+                raise Failure("a truncated archive was accepted")
+            equal([p["name"] for p in remote.api()["points"]], ["arrived"], "receiver points")
+            path.unlink()
+            self.time.measure("start on second worker", remote.api, "points/arrived/clone", {"name": "copy"})
+            copy = Branch(remote, "copy", source.sequence, source.history)
+            self.counters(copy, shared=self.total, cow=0, imported=0)
+            self.same(copy.verify(), before, "transferred process and pointers")
+            copy.ask("step 17")
+            self.oracle(copy, copy.verify())
+            self.same(source.verify(), before, "source after a remote write")
+            self.passed("an independent worker restores the point with no shared page handles")
+        except Exception:
+            print("\n".join(remote.tails()), file=sys.stderr)
+            raise
+        finally:
+            left = remote.cleanup()
+            require(not left, "receiver cleanup failed: " + ", ".join(left))
+
     def live(self):
         """Capture while kernels and transfers are in progress, without a pause command."""
         cold = self.cold_branch
@@ -700,6 +750,7 @@ def main():
     parser.add_argument("--cpus", type=int, default=2)
     parser.add_argument("--memory", type=int, default=768, metavar="MIB", help="RAM of each machine")
     parser.add_argument("--live", action="store_true", help="also capture during active GPU work")
+    parser.add_argument("--transfer", action="store_true", help="move a checkpoint to a second local worker")
     parser.add_argument("--no-native", action="store_true", help="skip the native reference runs")
     parser.add_argument("--pictures", type=Path, metavar="DIR", help="save each branch's field as PNG")
     parser.add_argument("--json", type=Path, metavar="FILE", help="also write the measurements here")

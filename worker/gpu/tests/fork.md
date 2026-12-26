@@ -8,7 +8,7 @@ Install the GPU profile with `worker/local/install --gpu`. The installed worker 
 
 ```sh
 python3 worker/gpu/tests/fork_vm.py
-python3 worker/gpu/tests/fork_vm.py --live --pictures /tmp/branches --json /tmp/fork.json
+python3 worker/gpu/tests/fork_vm.py --live --transfer --pictures /tmp/branches --json /tmp/fork.json
 ```
 
 The exit status is zero only if every check passed and everything was removed. The script needs Python 3.11, CUDA 13 in `/usr/local/cuda`, noninteractive sudo for the worker's private network namespace, internet access for the image, and about 7 GiB of available memory.
@@ -19,6 +19,7 @@ The exit status is zero only if every check passed and everything was removed. T
 | `--bundle DIR` | Copy a staged `vgpu` directory (`make -C worker/gpu bundle`) instead of running `vx-gpu guest install` |
 | `--program FILE` | Use a prebuilt program instead of running `nvcc` |
 | `--live` | Also capture while kernels and transfers are in progress |
+| `--transfer` | Export and import a complete point, reject a truncated copy, then resume on another temporary worker on this host without sharing any page handles |
 | `--pictures DIR` | Save the field of four branches as PNG |
 | `--json FILE` | Write the measurements as JSON |
 | `--no-native` | Skip the reference runs on the host GPU |

@@ -69,6 +69,9 @@ def main(args):
   device MACHINE                  Show the VM's GPU and memory use
   guest install MACHINE [--test]  Copy the GPU libraries into a trusted --vgpu machine
   clone SNAPSHOT NAME [--network NETWORK]
+  point export SNAPSHOT --output FILE
+  point import SNAPSHOT --input FILE --network NETWORK
+                                  Use - for a pipe. Trusted snapshots only.
   network create --name NAME [--internet] [--gpu]
                  [--vgpu [--virgl] [--vgpu-memory-mib MIB]]
                                   --vgpu runs host CUDA kernels. Trusted code only.
@@ -108,6 +111,10 @@ Use systemctl --user start virtax-local to start the local worker.""")
         run("machine", "exec", "--no-terminal", vm, "--", "/bin/sh", "-c", GPU_TEST)
     elif command == "exec":
         run("machine", "exec", *rest)
+    elif command == "point" and rest and rest[0] in ("export", "import"):
+        import point_transfer
+
+        point_transfer.main(rest, HOME)
     elif command == "clone":
         parser = argparse.ArgumentParser(prog="vx-local clone")
         parser.add_argument("snapshot")

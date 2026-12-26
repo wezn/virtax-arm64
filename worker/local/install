@@ -79,7 +79,7 @@ for name in virtax-vmm virtax-worker vx; do
     strip -o "$stage/bin/$name" "$out/$name"
     chmod 700 "$stage/bin/$name"
 done
-install -m700 "$here/gateway.py" "$stage/bin"
+install -m700 "$here/gateway.py" "$here/point_transfer.py" "$stage/bin"
 install -m700 "$here/vx-local" "$stage/bin/$command"
 if [[ $profile == virtax-gpu ]]; then
     make -C worker/gpu install DESTDIR="$stage/bin"

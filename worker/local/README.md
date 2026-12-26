@@ -80,6 +80,49 @@ Use the same host, kernel and compatible VMM build for restore. The worker check
 
 `machines/`, `disks/`, `points/`, `images/` and `networks/` are under the worker home. Do not mount live volumes or edit this catalog while the worker is active. Machine logs are in `machines/NAME/vmm.log`. For the service use `journalctl --user -u virtax-local`. Stop guests before upgrades. Stopping the service asks running guests to shut down and releases the private networks. It does not automatically resume machines at the next start.
 
+### Transfer a point to another local worker
+
+Export a complete ARM64 snapshot to a new private file. On the destination
+worker, import it under an unused name and pick a compatible network. An
+import adds a stopped snapshot. Start as many machines from it as needed.
+
+```sh
+vx-gpu machine capture sim --name step-one
+vx-gpu point export step-one --output step-one.vxpt
+# On the receiving worker, after transferring the file privately
+vx-gpu point import received --input step-one.vxpt --network trusted
+vx-gpu clone received sim-copy
+```
+
+To avoid an intermediate file, pipe the archive over an authenticated
+connection. This example uses an SSH alias named `second-worker`.
+
+```sh
+set -o pipefail
+vx-gpu point export step-one --output - |
+  ssh second-worker '~/.local/bin/vx-gpu point import received --input - --network trusted'
+```
+
+The archive holds the VM's RAM, disks, process credentials, VMM state and
+all required GPU sidecars. Sparse holes are omitted. Use trusted sources
+only. The SHA-256 digest detects accidental damage. It provides no encryption
+or sender authentication. Keep the archive private. Never send it to a
+terminal, a public server or a build log.
+
+An import requires the same ARM64 host kernel release and the same set of GPU
+devices. The destination's CUDA limit must cover the saved limit. Use a
+matching VMM, GPU, driver and renderer. The backends perform additional checks
+at first start. A failed upload leaves no visible point. The original network
+identity and disk-copy serial are replaced. Network connections and external
+services do not move. Capture resumes a running source, so pause it first
+and fence external writers if only one copy should run.
+
+The authenticated API streams `GET /api/v1/points/NAME/archive` and accepts an
+archive at `POST /api/v1/points/NAME/import/NETWORK`. A transfer holds the
+catalog lock only to open source files or publish a verified destination.
+Run `python3 worker/gpu/tests/fork_vm.py --live --transfer` to exercise two
+independent local workers on one GPU.
+
 ## Native GPU profile for trusted guests
 
 **Use `--vgpu` for trusted code only.** Every guest on that network can run native CUDA kernels on the host GPU. Guests on ordinary networks have no GPU channel. Keep untrusted images and workloads off these networks.

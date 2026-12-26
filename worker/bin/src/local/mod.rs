@@ -1,6 +1,7 @@
 //! Single-host worker for KVM machines with ordinary files as disk and RAM
 //! backing. It uses the same VMM orders and guest RPCs as a cluster worker.
 mod api;
+mod archive;
 mod catalog;
 mod gpu;
 mod grpc;
@@ -188,6 +189,7 @@ struct Service {
     store: Catalog,
     token: String,
     mutation: tokio::sync::Mutex<()>,
+    transfers: Arc<tokio::sync::Semaphore>,
     _lock: File,
 }
 impl Service {
@@ -284,6 +286,7 @@ pub async fn serve(flags: Flags) -> Result<()> {
         store,
         token,
         mutation: tokio::sync::Mutex::new(()),
+        transfers: Arc::new(tokio::sync::Semaphore::new(2)),
         _lock: lock,
     });
     tracing::info!(%url,"local worker is ready");
