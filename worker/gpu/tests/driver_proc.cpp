@@ -23,6 +23,10 @@ int main() {
   expect("cuMemAlloc", 3020, "cuMemAlloc_v2");
   expect("cuMemcpyHtoD", 13000, "cuMemcpyHtoD_v2");
   expect("cuMemcpyHtoD", 13000, "cuMemcpyHtoD_v2_ptds", 2);
+  expect("cuMemcpyPeer", 4000, "cuMemcpyPeer");
+  expect("cuMemcpyPeerAsync", 13000, "cuMemcpyPeerAsync_ptsz", 2);
+  expect("cuMemcpy3DPeer", 13000, "cuMemcpy3DPeer_ptds", 2);
+  expect("cuMemcpy3DPeerAsync", 13000, "cuMemcpy3DPeerAsync");
   expect("cuGetProcAddress", 11030, "cuGetProcAddress");
   expect("cuGetProcAddress", 12000, "cuGetProcAddress_v2");
   expect("cuDeviceGetUuid", 11030, "cuDeviceGetUuid");

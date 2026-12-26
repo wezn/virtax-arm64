@@ -241,7 +241,7 @@ struct Server {
         break;
     }
     assert(!streams && !events && synced && memory.empty());
-    assert(uploads >= 2 && downloads >= 2 && copies == 2);
+    assert(uploads >= 2 && downloads >= 2 && copies == 4);
     assert(!loaded && launches == 2 && cooperatives == 2);
     close(fd);
   }
@@ -413,6 +413,42 @@ void transfers() {
   assert(cuMemFreeAsync(ptr, nullptr) == 0);
 }
 
+void crossContext(CUdeviceptr symbol, CUstream stream) {
+  CUcontext owner, other, reported;
+  assert(cuCtxGetCurrent(&owner) == 0);
+  assert(cuCtxCreate(&other, nullptr, 0, 0) == 0);
+  CUdeviceptr copy;
+  assert(cuMemAlloc(&copy, 64) == 0);
+  assert(cuPointerGetAttribute(&reported, CU_POINTER_ATTRIBUTE_CONTEXT, symbol + 4) == 0);
+  assert(reported == owner);
+  assert(cuMemcpyPeerAsync(copy + 8, other, symbol + 4, owner, 4, stream) == 0);
+  CUDA_MEMCPY3D_PEER peer{};
+  peer.srcMemoryType = peer.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+  peer.srcDevice = copy;
+  peer.srcContext = other;
+  peer.srcPitch = 16;
+  peer.srcXInBytes = 8;
+  peer.dstDevice = symbol;
+  peer.dstContext = owner;
+  peer.dstPitch = 8;
+  peer.WidthInBytes = 4;
+  peer.Height = peer.Depth = 1;
+  assert(cuMemcpy3DPeer(&peer) == 0);
+  peer.dstXInBytes = 5;
+  assert(cuMemcpy3DPeerAsync(&peer, stream) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuCtxDestroy(other) == 0);
+  assert(cuMemGetAddressRange(nullptr, nullptr, copy) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuMemcpyPeer(copy, other, symbol, owner, 4) == CUDA_ERROR_INVALID_CONTEXT);
+  int value = 0;
+  assert(cuMemcpyDtoH(&value, symbol, sizeof value) == 0 && value == 23);
+  assert(cuCtxSetCurrent(nullptr) == 0);
+  assert(cuPointerGetAttribute(&reported, CU_POINTER_ATTRIBUTE_CONTEXT, symbol) == 0);
+  assert(reported == owner);
+  assert(cuPointerGetAttribute(&copy, CU_POINTER_ATTRIBUTE_DEVICE_POINTER, symbol) ==
+         CUDA_ERROR_INVALID_CONTEXT);
+  assert(cuCtxSetCurrent(owner) == 0);
+}
+
 void modules(CUstream stream) {
   CUmodule mod{}, owner{};
   CUfunction fn{}, duplicate{};
@@ -428,6 +464,7 @@ void modules(CUstream stream) {
   int data = 23, result = 0;
   assert(cuMemcpyHtoD(ptr + 4, &data, 4) == 0 && cuMemcpyDtoH(&result, ptr + 4, 4) == 0);
   assert(data == result);
+  crossContext(ptr, stream);
   assert(cuModuleGetFunction(&fn, mod, "bad") == CUDA_ERROR_INVALID_IMAGE);
   assert(cuModuleGetFunction(&fn, mod, "overlap") == CUDA_ERROR_INVALID_IMAGE);
   assert(cuModuleGetFunction(&fn, mod, "missing") == CUDA_ERROR_NOT_FOUND);

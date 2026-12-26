@@ -54,8 +54,8 @@ struct Range {
   size_t bytes;
   CUmodule module; // Module globals are released by Unload, never Free.
   u64 bufferId;
-  CUcontext hostOwner = nullptr;
-  unsigned hostFlags = 0;
+  CUcontext owner;
+  std::optional<unsigned> hostFlags = std::nullopt;
   bool registered = false;
 };
 
@@ -75,42 +75,13 @@ struct Stream {
   int priority;
 };
 
-// The wire has one address space per process. Keep per-context ownership
-// here so a pop, destroy, or reset cannot silently reuse another context's
-// objects. Streams and event handles remain usable by the other guest DSOs.
+// Streams and event handles remain usable by the other guest DSOs.
 struct Context {
   unsigned flags = 0;
-  std::map<CUdeviceptr, Range> memory;
   std::set<CUmodule> modules;
   std::map<CUfunction, Function> functions;
   std::map<CUstream, Stream> streams;
   std::map<CUevent, unsigned> events;
-
-  void unload(CUmodule module) {
-    require(modules.contains(module), CUDA_ERROR_INVALID_HANDLE);
-    command(Op::Unload, Packet{}.put(id(module)));
-    modules.erase(module);
-    std::erase_if(functions, [=](const auto &f) { return f.second.module == module; });
-    std::erase_if(memory, [=](const auto &m) { return m.second.module == module; });
-  }
-
-  void release() {
-    // Erase only after acknowledgment. A failed cleanup can be retried.
-    while (!events.empty()) {
-      command(Op::EventDrop, Packet{}.put(id(events.begin()->first)));
-      events.erase(events.begin());
-    }
-    while (!streams.empty()) {
-      command(Op::StreamDrop, Packet{}.put(id(streams.begin()->first)));
-      streams.erase(streams.begin());
-    }
-    while (!modules.empty())
-      unload(*modules.begin());
-    while (!memory.empty()) {
-      command(Op::Free, Packet{}.put(memory.begin()->first));
-      memory.erase(memory.begin());
-    }
-  }
 
   const Stream &stream(CUstream s) const {
     static constexpr Stream defaultStream{};
@@ -145,17 +116,45 @@ struct Driver {
   bool initialized = false;
   std::optional<DeviceInfo> info;
   std::map<CUcontext, Context> contexts;
-  std::map<CUdeviceptr, Range> pinned;
+  // CUDA unified addresses are process-wide. A transfer can refer to a
+  // different context's allocation, but only its owner releases it on reset.
+  std::map<CUdeviceptr, Range> memory, pinned;
   // Contexts are local opaque tokens, never guest or host addresses.
   u64 nextContext = 0x100000000ULL;
   u64 nextBuffer = 1;
   CUcontext primary = nullptr;
   unsigned primaryRefs = 0, primaryFlags = 0;
 
-  void releaseHost(CUcontext owner) {
+  void unload(Context &ctx, CUmodule module) {
+    require(ctx.modules.contains(module), CUDA_ERROR_INVALID_HANDLE);
+    command(Op::Unload, Packet{}.put(id(module)));
+    ctx.modules.erase(module);
+    std::erase_if(ctx.functions, [=](const auto &f) { return f.second.module == module; });
+    std::erase_if(memory, [=](const auto &m) { return m.second.module == module; });
+  }
+
+  void release(CUcontext owner) {
+    auto &ctx = contexts.at(owner);
+    // Erase only after acknowledgment. A failed cleanup can be retried.
+    while (!ctx.events.empty()) {
+      command(Op::EventDrop, Packet{}.put(id(ctx.events.begin()->first)));
+      ctx.events.erase(ctx.events.begin());
+    }
+    while (!ctx.streams.empty()) {
+      command(Op::StreamDrop, Packet{}.put(id(ctx.streams.begin()->first)));
+      ctx.streams.erase(ctx.streams.begin());
+    }
+    while (!ctx.modules.empty())
+      unload(ctx, *ctx.modules.begin());
+    std::erase_if(memory, [=](const auto &entry) {
+      if (entry.second.owner != owner)
+        return false;
+      command(Op::Free, Packet{}.put(entry.first));
+      return true;
+    });
     std::erase_if(pinned, [=](const auto &entry) {
       auto &[ptr, r] = entry;
-      if (r.hostOwner != owner)
+      if (r.owner != owner)
         return false;
       if (r.registered)
         munlock(reinterpret_cast<void *>(ptr), r.bytes);
@@ -163,6 +162,7 @@ struct Driver {
         munmap(reinterpret_cast<void *>(ptr), r.bytes);
       return true;
     });
+    contexts.erase(owner);
   }
 };
 
@@ -240,11 +240,8 @@ void checkFlags(unsigned flags) {
 }
 
 void resetPrimary(Driver &d) {
-  if (auto it = d.contexts.find(d.primary); it != d.contexts.end()) {
-    it->second.release();
-    d.releaseHost(d.primary);
-    d.contexts.erase(it);
-  }
+  if (d.contexts.contains(d.primary))
+    d.release(d.primary);
   d.primaryFlags = 0;
 }
 
@@ -466,9 +463,8 @@ CUresult cuCtxDestroy_v2(CUcontext ctx) {
   return guarded([&] {
     auto &d = initialized();
     require(ctx && ctx != d.primary, CUDA_ERROR_INVALID_CONTEXT);
-    context(ctx).release();
-    d.releaseHost(ctx);
-    d.contexts.erase(ctx);
+    context(ctx);
+    d.release(ctx);
     if (ctx == current())
       stack.pop_back();
   });
@@ -803,12 +799,13 @@ const Allocation *findRange(const std::map<CUdeviceptr, Range> &ranges, CUdevice
   return ptr - it->first < it->second.bytes ? &*it : nullptr;
 }
 
-const Allocation *allocation(const Context &ctx, CUdeviceptr ptr) {
-  return findRange(ctx.memory, ptr);
+const Allocation *allocation(CUdeviceptr ptr) {
+  return findRange(driver().memory, ptr);
 }
 
 const Allocation *pointerRange(CUdeviceptr ptr) {
-  if (auto *a = allocation(context(), ptr))
+  initialized();
+  if (auto *a = allocation(ptr))
     return a;
   return findRange(driver().pinned, ptr);
 }
@@ -823,35 +820,46 @@ size_t multiply(size_t a, size_t b) {
   return a * b;
 }
 
-void checkRange(const Context &ctx, CUdeviceptr ptr, size_t bytes) {
-  const auto *a = allocation(ctx, ptr);
+void checkRange(CUdeviceptr ptr, size_t bytes) {
+  const auto *a = allocation(ptr);
   require(a && bytes <= a->second.bytes - (ptr - a->first));
 }
 
-CUdeviceptr allocate(Context &ctx, size_t bytes) {
+CUdeviceptr allocate(CUcontext owner, size_t bytes) {
   require(bytes);
+  auto &d = driver();
   auto ptr = scalar<u64>(Op::New, Packet{}.put(bytes));
   require(ptr && bytes <= UINT64_MAX - ptr, CUDA_ERROR_UNKNOWN);
   remember(Op::Free, ptr, [&] {
-    return ctx.memory.emplace(ptr, Range{bytes, nullptr, driver().nextBuffer++}).second;
+    return d.memory.emplace(ptr, Range{bytes, nullptr, d.nextBuffer++, owner}).second;
   });
   return ptr;
+}
+
+void freeDevice(CUdeviceptr ptr) {
+  auto &ranges = initialized().memory;
+  if (!ptr)
+    return;
+  auto it = ranges.find(ptr);
+  require(it != ranges.end() && !it->second.module);
+  command(Op::Free, Packet{}.put(ptr));
+  ranges.erase(it);
 }
 
 struct Address {
   CUdeviceptr ptr;
   CUmemorytype type;
 
-  void validate(const Context &ctx, size_t bytes) {
+  void validate(size_t bytes) {
     require(ptr && bytes <= UINT64_MAX - ptr);
     if (type == CU_MEMORYTYPE_UNIFIED) {
-      // Never interpret a stale, foreign or just-out-of-range GPU address
+      // Never interpret a stale or just-out-of-range GPU address
       // as a CPU pointer. Module globals are tracked like other allocations.
-      bool gpu = (ptr >= Base && ptr - Base < Arena * MaxSessions) || allocation(ctx, ptr);
+      bool gpu = (ptr >= Base && ptr - Base < Arena * MaxSessions) || allocation(ptr);
       type = gpu ? CU_MEMORYTYPE_DEVICE : CU_MEMORYTYPE_HOST;
     }
     if (type == CU_MEMORYTYPE_DEVICE)
-      checkRange(ctx, ptr, bytes);
+      checkRange(ptr, bytes);
     else
       require(type == CU_MEMORYTYPE_HOST, CUDA_ERROR_NOT_SUPPORTED);
   }
@@ -883,14 +891,18 @@ void copyRows(Address dst, Address src, size_t bytes) {
   }
 }
 
-CUresult copy(Address dst, Address src, size_t bytes, CUstream stream) {
+CUresult copy(Address dst, Address src, size_t bytes, CUstream stream,
+              CUcontext dstCtx = nullptr, CUcontext srcCtx = nullptr) {
   return guarded([&] {
-    auto &ctx = context();
-    ctx.stream(stream);
+    streamOwner(stream);
+    if (dstCtx)
+      context(dstCtx);
+    if (srcCtx)
+      context(srcCtx);
     if (!bytes)
       return;
-    dst.validate(ctx, bytes);
-    src.validate(ctx, bytes);
+    dst.validate(bytes);
+    src.validate(bytes);
     copyRows(dst, src, bytes);
   });
 }
@@ -904,26 +916,33 @@ struct Volume {
   }
 };
 
-Volume volume(const Context &ctx, Address start, size_t pitch, size_t rows, size_t x,
+Volume volume(Address start, size_t pitch, size_t rows, size_t x,
               size_t y, size_t z, size_t width, size_t height, size_t depth) {
   require(start.ptr && add(x, width) <= pitch);
   require((!z && depth == 1) || add(y, height) <= rows);
   size_t slice = multiply(pitch, rows);
   size_t offset = add(add(x, multiply(pitch, y)), multiply(slice, z));
   size_t span = add(add(width, multiply(pitch, height - 1)), multiply(slice, depth - 1));
-  start.validate(ctx, add(offset, span));
+  start.validate(add(offset, span));
   start.ptr += offset;
   return {start, pitch, slice};
 }
 
 template <class Copy> CUresult copyVolume(const Copy *p, CUstream stream) {
   return guarded([&] {
-    auto &ctx = context();
-    ctx.stream(stream);
+    streamOwner(stream);
     require(p);
     size_t depth = 1, srcRows = 0, dstRows = 0, srcZ = 0, dstZ = 0;
-    if constexpr (std::is_same_v<Copy, CUDA_MEMCPY3D>) {
-      require(!p->srcLOD && !p->dstLOD && !p->reserved0 && !p->reserved1);
+    if constexpr (!std::is_same_v<Copy, CUDA_MEMCPY2D>) {
+      require(!p->srcLOD && !p->dstLOD);
+      if constexpr (std::is_same_v<Copy, CUDA_MEMCPY3D>) {
+        require(!p->reserved0 && !p->reserved1);
+      } else {
+        if (p->srcContext)
+          context(p->srcContext);
+        if (p->dstContext)
+          context(p->dstContext);
+      }
       depth = p->Depth;
       srcRows = p->srcHeight;
       dstRows = p->dstHeight;
@@ -938,9 +957,9 @@ template <class Copy> CUresult copyVolume(const Copy *p, CUstream stream) {
     auto srcPtr = p->srcMemoryType == CU_MEMORYTYPE_HOST ? id(p->srcHost) : p->srcDevice;
     auto dstPtr = p->dstMemoryType == CU_MEMORYTYPE_HOST ? id(p->dstHost) : p->dstDevice;
     // Validate both full footprints before submitting the first row.
-    auto src = volume(ctx, {srcPtr, p->srcMemoryType}, p->srcPitch, srcRows, p->srcXInBytes,
+    auto src = volume({srcPtr, p->srcMemoryType}, p->srcPitch, srcRows, p->srcXInBytes,
                       p->srcY, srcZ, width, height, depth);
-    auto dst = volume(ctx, {dstPtr, p->dstMemoryType}, p->dstPitch, dstRows, p->dstXInBytes,
+    auto dst = volume({dstPtr, p->dstMemoryType}, p->dstPitch, dstRows, p->dstXInBytes,
                       p->dstY, dstZ, width, height, depth);
     for (size_t z = 0; z < depth; ++z)
       for (size_t y = 0; y < height; ++y)
@@ -952,13 +971,12 @@ template <class T>
 CUresult fill(CUdeviceptr ptr, T value, size_t count, CUstream stream, size_t pitch = 0,
               size_t height = 1) {
   return guarded([&] {
-    auto &ctx = context();
-    ctx.stream(stream);
+    streamOwner(stream);
     if (!count || !height)
       return;
     size_t width = multiply(count, sizeof(T));
     require(!(ptr % sizeof(T)) && !(pitch % sizeof(T)) && (height == 1 || pitch >= width));
-    checkRange(ctx, ptr, add(multiply(height - 1, pitch), width));
+    checkRange(ptr, add(multiply(height - 1, pitch), width));
     for (size_t y = 0; y < height; ++y)
       command(Op::Fill, Packet{}.put(ptr + y * pitch).put(count).u(sizeof(T)).u(value));
   });
@@ -968,16 +986,17 @@ void pointerInfo(void *out, CUpointer_attribute attr, CUdeviceptr ptr, const All
                  bool multiple) {
   require(out);
   require(a || multiple);
-  bool host = a && a->second.hostOwner;
+  bool host = a && a->second.hostFlags.has_value();
   auto write = [out](auto value) { memcpy(out, &value, sizeof value); };
   switch (attr) {
   case CU_POINTER_ATTRIBUTE_CONTEXT:
-    write(host ? a->second.hostOwner : a ? current() : nullptr);
+    write(a ? a->second.owner : nullptr);
     break;
   case CU_POINTER_ATTRIBUTE_MEMORY_TYPE:
     write(a ? unsigned(host ? CU_MEMORYTYPE_HOST : CU_MEMORYTYPE_DEVICE) : 0U);
     break;
   case CU_POINTER_ATTRIBUTE_DEVICE_POINTER:
+    context();
     require(!host || multiple);
     write(a && !host ? ptr : CUdeviceptr{});
     break;
@@ -1017,10 +1036,9 @@ CUresult cuMemGetInfo_v2(size_t *freeBytes, size_t *total) {
 
 CUresult cuMemAllocAsync(CUdeviceptr *out, size_t bytes, CUstream stream) {
   return guarded([&] {
-    auto &ctx = context();
-    ctx.stream(stream);
+    auto owner = streamOwner(stream);
     require(out);
-    *out = allocate(ctx, bytes);
+    *out = allocate(owner, bytes);
   });
 }
 
@@ -1031,32 +1049,34 @@ CUresult cuMemAlloc_v2(CUdeviceptr *out, size_t bytes) {
 CUresult cuMemAllocPitch_v2(CUdeviceptr *out, size_t *pitch, size_t width, size_t height,
                             unsigned element) {
   return guarded([&] {
-    auto &ctx = context();
+    context();
     require(out && pitch && width && height && (element == 4 || element == 8 || element == 16));
     size_t row = add(width, 255) & ~size_t(255);
-    *out = allocate(ctx, multiply(row, height));
+    *out = allocate(current(), multiply(row, height));
     *pitch = row;
   });
 }
 
 CUresult cuMemFreeAsync(CUdeviceptr ptr, CUstream stream) {
   return guarded([&] {
-    auto &ctx = context();
-    ctx.stream(stream);
-    if (!ptr)
-      return;
-    auto it = ctx.memory.find(ptr);
-    require(it != ctx.memory.end() && !it->second.module);
-    command(Op::Free, Packet{}.put(ptr));
-    ctx.memory.erase(it);
+    streamOwner(stream);
+    freeDevice(ptr);
   });
 }
 
-CUresult cuMemFree_v2(CUdeviceptr ptr) { return cuMemFreeAsync(ptr, nullptr); }
+CUresult cuMemFree_v2(CUdeviceptr ptr) {
+  return guarded([&] {
+    initialized();
+    if (current())
+      context();
+    freeDevice(ptr);
+  });
+}
 
 CUresult cuMemGetAddressRange_v2(CUdeviceptr *base, size_t *bytes, CUdeviceptr ptr) {
   return guarded([&] {
-    auto *a = allocation(context(), ptr);
+    context();
+    auto *a = allocation(ptr);
     require(a);
     if (base)
       *base = a->first;
@@ -1091,6 +1111,14 @@ CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dst, CUdeviceptr src, size_t n, CUstre
 CUresult cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t n, CUstream stream) {
   return copy({dst, CU_MEMORYTYPE_UNIFIED}, {src, CU_MEMORYTYPE_UNIFIED}, n, stream);
 }
+CUresult cuMemcpyPeerAsync(CUdeviceptr dst, CUcontext dstCtx, CUdeviceptr src, CUcontext srcCtx,
+                           size_t n, CUstream stream) {
+  return copy({dst, CU_MEMORYTYPE_DEVICE}, {src, CU_MEMORYTYPE_DEVICE}, n, stream, dstCtx, srcCtx);
+}
+CUresult cuMemcpyPeer(CUdeviceptr dst, CUcontext dstCtx, CUdeviceptr src, CUcontext srcCtx,
+                      size_t n) {
+  return cuMemcpyPeerAsync(dst, dstCtx, src, srcCtx, n, nullptr);
+}
 CUresult cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t n) {
   return cuMemcpyHtoDAsync_v2(dst, src, n, nullptr);
 }
@@ -1108,6 +1136,10 @@ CUresult cuMemcpy2DUnaligned_v2(const CUDA_MEMCPY2D *p) { return copyVolume(p, n
 CUresult cuMemcpy2DAsync_v2(const CUDA_MEMCPY2D *p, CUstream stream) { return copyVolume(p, stream); }
 CUresult cuMemcpy3D_v2(const CUDA_MEMCPY3D *p) { return copyVolume(p, nullptr); }
 CUresult cuMemcpy3DAsync_v2(const CUDA_MEMCPY3D *p, CUstream stream) { return copyVolume(p, stream); }
+CUresult cuMemcpy3DPeer(const CUDA_MEMCPY3D_PEER *p) { return copyVolume(p, nullptr); }
+CUresult cuMemcpy3DPeerAsync(const CUDA_MEMCPY3D_PEER *p, CUstream stream) {
+  return copyVolume(p, stream);
+}
 
 #define DEFINE_MEMSET(bits, type)                                                              \
   CUresult cuMemsetD##bits##_v2(CUdeviceptr p, type v, size_t n) {                              \
@@ -1282,7 +1314,7 @@ CUresult cuModuleGetLoadingMode(CUmoduleLoadingMode *mode) {
 }
 
 CUresult cuModuleUnload(CUmodule module) {
-  return guarded([&] { context().unload(module); });
+  return guarded([&] { initialized().unload(context(), module); });
 }
 
 CUresult cuModuleGetFunction(CUfunction *out, CUmodule module, const char *name) {
@@ -1305,11 +1337,13 @@ CUresult cuModuleGetGlobal_v2(CUdeviceptr *ptr, size_t *bytes, CUmodule module,
     u64 address = r.get(), size = r.get();
     r.end();
     require(address && size && size <= UINT64_MAX - address, CUDA_ERROR_UNKNOWN);
-    auto [it, inserted] = ctx.memory.try_emplace(address, Range{size, module, driver().nextBuffer});
+    auto &d = driver();
+    auto [it, inserted] = d.memory.try_emplace(address, Range{size, module, d.nextBuffer, current()});
     if (inserted)
-      ++driver().nextBuffer;
+      ++d.nextBuffer;
     else
-      require(it->second.module == module && it->second.bytes == size, CUDA_ERROR_UNKNOWN);
+      require(it->second.module == module && it->second.owner == current() &&
+              it->second.bytes == size, CUDA_ERROR_UNKNOWN);
     if (ptr)
       *ptr = address;
     if (bytes)
@@ -1533,7 +1567,7 @@ CUresult cuMemHostGetFlags(unsigned *out, void *ptr) {
     context();
     auto *range = findRange(driver().pinned, id(ptr));
     require(out && range && !range->second.registered);
-    *out = range->second.hostFlags;
+    *out = *range->second.hostFlags;
   });
 }
 
@@ -1632,6 +1666,8 @@ ALIAS(cuEventElapsedTime, cuEventElapsedTime_v2);
 #define PTDS(name) ALIAS(name##_ptds, name)
 #define PTSZ(name) ALIAS(name##_ptsz, name)
 PTDS(cuMemcpy);
+PTDS(cuMemcpyPeer);
+PTDS(cuMemcpy3DPeer);
 PTDS(cuMemcpyHtoD_v2);
 PTDS(cuMemcpyDtoH_v2);
 PTDS(cuMemcpyDtoD_v2);
@@ -1639,6 +1675,8 @@ PTDS(cuMemcpy2D_v2);
 PTDS(cuMemcpy2DUnaligned_v2);
 PTDS(cuMemcpy3D_v2);
 PTSZ(cuMemcpyAsync);
+PTSZ(cuMemcpyPeerAsync);
+PTSZ(cuMemcpy3DPeerAsync);
 PTSZ(cuMemcpyHtoDAsync_v2);
 PTSZ(cuMemcpyDtoHAsync_v2);
 PTSZ(cuMemcpyDtoDAsync_v2);
