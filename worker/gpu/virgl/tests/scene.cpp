@@ -169,8 +169,10 @@ int main(int argc, char **argv) {
 
   const float cube[] = {-1, -1, -1, 1, -1, -1, 1, 1, -1, -1, 1, -1,
                         -1, -1, 1,  1, -1, 1,  1, 1, 1,  -1, 1, 1};
-  const GLushort faces[] = {0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1,
-                            1, 5, 6, 1, 6, 2, 2, 6, 7, 2, 7, 3, 3, 7, 4, 3, 4, 0};
+  // One strip per face.
+  constexpr GLushort Next = 0xffff;
+  const GLushort faces[] = {0, 1, 3, 2, Next, 4, 5, 7, 6, Next, 0, 4, 1, 5, Next,
+                            1, 5, 2, 6, Next, 2, 6, 3, 7, Next, 3, 7, 0, 4};
   GLuint vao[2];
   glGenVertexArrays(2, vao);
   glBindVertexArray(vao[0]);
@@ -262,7 +264,10 @@ int main(int argc, char **argv) {
     glTexSubImage2D(GL_TEXTURE_2D, 0, f * 13 % 200, f * 7 % 200, 37, 21, GL_RGBA, GL_UNSIGNED_BYTE,
                     patch.data());
     glBeginQuery(GL_SAMPLES_PASSED, query);
-    glDrawElementsInstanced(GL_TRIANGLES, 36, GL_UNSIGNED_SHORT, nullptr, 40);
+    glEnable(GL_PRIMITIVE_RESTART);
+    glPrimitiveRestartIndex(Next);
+    glDrawElementsInstanced(GL_TRIANGLE_STRIP, std::size(faces), GL_UNSIGNED_SHORT, nullptr, 40);
+    glDisable(GL_PRIMITIVE_RESTART);
     glEndQuery(GL_SAMPLES_PASSED);
     glDisable(GL_DEPTH_TEST);
 

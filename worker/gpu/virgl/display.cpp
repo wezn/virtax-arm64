@@ -1,7 +1,39 @@
 #include "display.hpp"
 #include <GL/gl.h>
+#include <GL/glext.h>
+#include <dlfcn.h>
 
 namespace vx::virgl {
+namespace {
+decltype(&glEnable) enable, disable;
+PFNGLPRIMITIVERESTARTINDEXPROC restartIndex;
+
+// On NVIDIA virglrenderer restarts primitives with the older GL_NV extension,
+// whose client state is an error in a core profile. Every such draw would
+// disable the guest's context. Core OpenGL does the same with other calls, so
+// replace the ones that libepoxy makes for virglrenderer.
+void repairPrimitiveRestart() {
+  auto resolve = [](auto &function, const char *name) {
+    function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(eglGetProcAddress(name));
+    if (!function)
+      throw std::runtime_error(std::string("no ") + name);
+  };
+  resolve(enable, "glEnable");
+  resolve(disable, "glDisable");
+  resolve(restartIndex, "glPrimitiveRestartIndex");
+  auto replace = []<class F>(const char *name, F function) {
+    auto entry = static_cast<F *>(dlsym(RTLD_DEFAULT, name));
+    if (!entry)
+      throw std::runtime_error(std::string("libepoxy has no ") + name);
+    *entry = function;
+  };
+  using State = void (*)(GLenum);
+  replace("epoxy_glEnableClientState", State([](GLenum) { enable(GL_PRIMITIVE_RESTART); }));
+  replace("epoxy_glDisableClientState", State([](GLenum) { disable(GL_PRIMITIVE_RESTART); }));
+  replace("epoxy_glPrimitiveRestartIndexNV", State([](GLuint index) { restartIndex(index); }));
+}
+} // namespace
+
 Display::Display() {
   auto enumerate =
       reinterpret_cast<PFNEGLQUERYDEVICESEXTPROC>(eglGetProcAddress("eglQueryDevicesEXT"));
@@ -31,6 +63,7 @@ Display::Display() {
     eglTerminate(display_);
     throw std::runtime_error("NVIDIA EGL has no surfaceless OpenGL configuration");
   }
+  repairPrimitiveRestart();
 }
 
 Display::~Display() {

@@ -79,11 +79,18 @@ shaders, so a vertex shader that really has 14 blocks fails to link.
 OpenGL contexts come from NVIDIA's EGL device, without `/dev/dri`. The program
 refuses to start on any other vendor's driver.
 
+virglrenderer restarts primitives with an NVIDIA extension that a core profile
+rejects, and then disables the guest's context. [display.cpp](display.cpp)
+replaces those three OpenGL calls with the core ones.
+
 These features are hidden from the guest:
 
 * Buffer storage (persistent mappings), untyped resources and GBM scanout. They
   need blob resources, which the device does not offer.
 * Shader clocks, which a checkpoint cannot replay.
+* Separable host programs. NVIDIA rejects the shaders that virglrenderer writes
+  for them. Guest applications can still use separable programs. Mesa has them
+  linked together on the host.
 * Copy transfers from the host. virglrenderer 1.0 reads only one layer of a box
   and returns stale memory for the rest. Downloads use virtio-gpu commands,
   where this program reads one layer at a time.
@@ -184,6 +191,11 @@ query buffers always wait for their query, because a replay could not repeat a
 decision that depends on timing. Every fenced command also waits for the GPU,
 which costs throughput compared with asynchronous fences.
 
+One slow case is known. The test scene counts a histogram with shader atomics in a
+buffer that it reads back every frame. That pass takes 35 ms here, while a whole
+frame takes about 1 ms on NVIDIA's driver. The driver probably moves the buffer
+to host memory after the first read.
+
 ## Tests
 
 `make test` needs the NVIDIA GPU and Mesa's virgl driver (`libgl1-mesa-dri`),
@@ -197,6 +209,12 @@ but no VM.
 | `test-scene` | [An OpenGL 4.3 application](tests/scene.cpp) runs on NVIDIA's driver and on Mesa's virgl driver. All frames must agree within 8 of 255 levels. |
 | `test-replay` | The scene again, killed and restored every seven command streams. All frames must be identical to the uninterrupted run. |
 | `test-install` | Runs the protocol test on an installed copy. |
+
+`make test-piglit` is not part of `make test`. It downloads Ubuntu's Piglit, which
+unpacks to about 2 GiB, and runs a sample of it twice: plainly, and with the
+program killed and restored after every command stream. Both runs must report the
+same. Programs that take more than two minutes with that many restores are listed
+as slow. `PIGLIT_STEP=1` runs every shader test, which takes many hours.
 
 [tests/bridge.cpp](tests/bridge.cpp) connects Mesa to the program. Mesa's
 `virpipe` winsys sends the same command streams as a guest, and the bridge

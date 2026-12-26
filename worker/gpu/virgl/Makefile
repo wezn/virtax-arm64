@@ -16,6 +16,13 @@ all: $(BUILD)/virtax-virgl $(BUILD)/libvirglrenderer.so.1
 
 # Download and extract Ubuntu packages. No installation and no root.
 deps: $(DEPS)/.stamp
+# Piglit unpacks to about 2 GiB.
+piglit-deps: $(BUILD)/piglit/.stamp
+$(BUILD)/piglit/.stamp:
+	mkdir -p $(BUILD)/piglit
+	cd $(BUILD)/piglit && apt-get download piglit libwaffle-1-0 && \
+		for p in *.deb; do dpkg-deb -x "$$p" . && rm "$$p"; done
+	touch $@
 $(DEPS)/.stamp:
 	mkdir -p $(DEPS)
 	cd $(DEPS) && apt-get download libvirglrenderer1 libvirglrenderer-dev libegl-dev libgl-dev && \
@@ -70,6 +77,19 @@ test-install: $(BUILD)/tests/protocol
 	d=$$(mktemp -d) && trap 'rm -rf "$$d"' EXIT && $(MAKE) --no-print-directory install DESTDIR="$$d/bin" && \
 		ldd "$$d/bin/virtax-virgl" | grep "$$d/bin/libvirglrenderer.so.1" && \
 		$< "$$d/bin/virtax-virgl" "$$d/vm" 2> /dev/null
+
+# Every PIGLIT_STEP-th shader test, and the programs for two repaired features.
+PIGLIT_STEP ?= 60
+PIGLIT_JOBS ?= 4
+PIGLIT = $(BUILD)/piglit/usr/lib/$(ARCH)/piglit
+.PHONY: piglit-deps test-piglit
+test-piglit: piglit-deps $(BUILD)/tests/bridge all
+	cd $(PIGLIT) && { \
+		find tests/spec generated_tests/spec -name '*.shader_test' | sort | \
+			awk 'NR % $(PIGLIT_STEP) == 1 { print "bin/shader_runner " $$0 }'; \
+		ls -d bin/*prim*restart* bin/arb_separate_shader_object-* | grep -v gles; \
+	} > $(abspath $(BUILD))/piglit.list
+	sh tests/piglit.sh $(BUILD) $(BUILD)/piglit.list $(PIGLIT_JOBS)
 
 clean:
 	rm -rf $(BUILD)
