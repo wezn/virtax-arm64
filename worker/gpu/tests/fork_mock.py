@@ -85,7 +85,9 @@ class Machine:
         )  # fmt: skip
 
     def restore(self, point):
-        shutil.copytree(point["root"] / "opt/fork", self.root / "opt/fork", ignore=shutil.ignore_patterns("state"))
+        shutil.copytree(
+            point["root"] / "opt/fork", self.root / "opt/fork", ignore=shutil.ignore_patterns("state")
+        )
         state = self.path("/opt/fork/state")
         state.mkdir()
         self.process = subprocess.Popen(
@@ -186,7 +188,12 @@ class Machine:
             result = subprocess.run(
                 ["/bin/sh", "-euc", self.localize(script), name, *args], capture_output=True, text=True
             )
-            return {"code": result.returncode, "signal": None, "stdout": result.stdout, "stderr": result.stderr}
+            return {
+                "code": result.returncode,
+                "signal": None,
+                "stdout": result.stdout,
+                "stderr": result.stderr,
+            }
         return {"code": 0, "signal": None, "stdout": out, "stderr": ""}
 
     def stop(self):
@@ -396,13 +403,20 @@ class ForkScript(unittest.TestCase):
     def fork(self, *extra, fault=None):
         env = {**os.environ, **({"VIRTAX_FORK_FAULT": fault} if fault else {})}
         result = subprocess.run(
-            self.command(*extra), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180
+            self.command(*extra),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=180,
         )
         return result.returncode, result.stdout
 
     def leftovers(self):
         found = subprocess.run(["pgrep", "-af", "/tmp/virtax-fork-"], capture_output=True, text=True).stdout
-        return [line for line in found.splitlines() if "pgrep" not in line], list(Path("/tmp").glob("virtax-fork-*"))
+        return [line for line in found.splitlines() if "pgrep" not in line], list(
+            Path("/tmp").glob("virtax-fork-*")
+        )
 
     def test_every_branch(self):
         pictures, report = self.root / "pictures", self.root / "report.json"

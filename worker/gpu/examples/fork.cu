@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -498,6 +499,10 @@ int main(int argc, char **argv) try {
     std::cerr << "Usage: fork [--serve DIR [--paused]]\n";
     return 2;
   }
+  // As a machine's main process this is PID 1 of its namespace, which ignores
+  // signals that have no handler.
+  for (int number : {SIGTERM, SIGINT})
+    std::signal(number, [](int) { _exit(0); });
   return Service(argv[2], paused).loop();
 } catch (const std::exception &e) {
   std::cerr << "fork: " << e.what() << std::endl;

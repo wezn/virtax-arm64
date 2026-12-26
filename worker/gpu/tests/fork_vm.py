@@ -472,7 +472,7 @@ class Scenario:
         device = source.device()
         self.total = pages(device["mapped_bytes"])
         require(8 * MIB <= base["allocated"] <= device["allocated_bytes"] <= device["mapped_bytes"],
-                f"implausible sizes, the guest asked for {base['allocated']} bytes and has {device}")  # fmt: skip
+                f"the guest asked for {base['allocated']} bytes but has {device}")  # fmt: skip
         self.counters(source, shared=0, cow=0, imported=0)
         self.passed(
             f"an autonomous simulation at step {base['steps']} with {self.total} private pages, "
@@ -516,7 +516,9 @@ class Scenario:
         self.time.rows.append(("cublasSscal that copies one page", reply["ms"]))
         self.counters(right, **copied)
         self.counters(source, shared=self.total, cow=0, imported=0)
-        self.pooled(self.total, 3 * self.total - 2, "after one private page in each clone", source, left, right)
+        self.pooled(
+            self.total, 3 * self.total - 2, "after one private page in each clone", source, left, right
+        )
         self.usage("after known writes", source, left, right)
         states = [left.verify(), right.verify(), source.verify()]
         self.oracle(left, states[0])
@@ -685,11 +687,13 @@ def preflight(options):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--home", type=Path, default=Path.home() / "infrastructure/virtax-gpu",
                         help="installed GPU profile, whose bin, guest and console are read")  # fmt: skip
     parser.add_argument("--bundle", type=Path, metavar="DIR",
-                        help="copy this staged vgpu directory instead of using vx-gpu guest install")  # fmt: skip
+                        help="copy this staged vgpu directory, not vx-gpu guest install")  # fmt: skip
     parser.add_argument("--program", type=Path, help="prebuilt examples/fork.cu, otherwise nvcc builds it")
     parser.add_argument("--cuda", type=Path, default=Path("/usr/local/cuda"))
     parser.add_argument("--image", default="docker.io/library/ubuntu:24.04", help="ARM64 image with glibc")
@@ -715,7 +719,9 @@ def main():
         worker = None
         try:
             preflight(options)
-            program = options.program.resolve() if options.program else build(options.cuda, directory / "fork")
+            program = (
+                options.program.resolve() if options.program else build(options.cuda, directory / "fork")
+            )
             native = None if options.no_native else Native(program, options.cuda / "lib64", directory)
             (directory / "home").mkdir()
             worker = Worker(options.home, directory / "home")
