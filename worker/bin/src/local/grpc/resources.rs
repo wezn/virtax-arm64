@@ -23,6 +23,7 @@ impl network::network_server::Network for Local {
                 q.range.is_none(),
                 "the local worker assigns its own private subnet"
             );
+            ensure!(q.extern_.is_none(), "external networks require a cluster");
             Ok(wire_network(store.add_network(
                 &requested(q.described, "net")?,
                 false,

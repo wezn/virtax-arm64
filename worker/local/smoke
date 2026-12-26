@@ -194,6 +194,8 @@ class Worker:
             print("Verified guest DNS and outbound HTTPS.", flush=True)
         src = self.api()["machines"][0]
         assert src["phase"] == "running" and src["image"]["digest"].startswith("sha256:")
+        assert json.loads(self.vx("--json", "disk", "get", src["disk"]))["architecture"] == "arm64"
+        assert json.loads(self.vx("--json", "machine", "get", "source"))["needs"]["architecture"] == "arm64"
         blob = secrets.token_bytes(131087)
         self.vx("machine", "fs", "write", "source", "/data/rand", data=blob)
         self.run("source", "echo persistent >/persist; echo volatile >/tmp/ram; sync")
@@ -215,6 +217,7 @@ class Worker:
             if i % 2:
                 self.api("machines/source/pause", {})
             self.api("machines/source/capture", {"name": "point"})
+            assert json.loads(self.vx("--json", "point", "get", "point"))["needs"]["architecture"] == "arm64"
             assert self.api()["machines"][0]["phase"] == ("paused" if i % 2 else "running")
             if i % 2:
                 self.api("machines/source/resume", {})
