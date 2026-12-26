@@ -1021,6 +1021,16 @@ impl Built {
             )?;
         }
 
+        if let Some(gpu) = virtio::gpu::Gpu::configured(backing, &guest, &endings)? {
+            add(
+                Label {
+                    kind: saved::Kind::Gpu,
+                    name: "gpu".to_owned(),
+                },
+                Box::new(gpu),
+            )?;
+        }
+
         let hotplug = Arc::new(
             Hotplug::new(root.clone(), vm.clone(), arch::EVENT_INTERRUPT)
                 .slots_on(arch::SLOTS_INTERRUPT, arch::TAKES_AWAY),

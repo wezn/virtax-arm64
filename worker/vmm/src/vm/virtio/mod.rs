@@ -1,5 +1,6 @@
 pub mod balloon;
 pub mod block;
+pub mod gpu;
 #[cfg(test)]
 mod loop_bench;
 pub mod mem;
@@ -176,6 +177,10 @@ pub trait Backend: Send {
     /// Tells the device's threads to stop and lets go of its queues: what
     /// is left to end (each thread, joined) is ended where no lock is held.
     fn reset(&mut self) -> Ending;
+    /// Ends the backend on removal, without requiring a driver reset.
+    fn shutdown(&mut self) -> Ending {
+        self.reset()
+    }
     fn watch(&mut self, _changes: Changes) {}
     /// Has what joins it again after its link broke try, off this thread:
     /// its driver's start found it out of reach.
@@ -1049,6 +1054,9 @@ impl Transport {
         if self.running() {
             match self.start(Activated::FromState, &positions) {
                 Ok(()) => {}
+                Err(Unstarted::Queues(error)) if self.label.kind == saved::Kind::Gpu => {
+                    return Err(error.context("cannot restore the GPU queues"));
+                }
                 // Queues the driver set that cannot be taken up (as a driver
                 // could set them before writes were ignored once it started)
                 // leave the device needing a reset, and the machine comes back:
@@ -1215,7 +1223,7 @@ impl Function for Transport {
 
 impl Drop for Transport {
     fn drop(&mut self) {
-        let _ended = self.backend.reset();
+        let _ended = self.backend.shutdown();
         let wanted = self.registered;
         if let Some(old) = wanted {
             for (index, event) in self.notify.iter().enumerate() {
