@@ -321,6 +321,17 @@ struct Backend {
           throw CUDA_ERROR_OUT_OF_MEMORY;
       }
       s.compute.dispatch(op, in, out);
+      if (op == Op::Memory) {
+        // The driver reports physical availability and Compute accounts for
+        // this session. The remaining VM quota also includes every sibling.
+        Reader info(out.data);
+        const auto available = info.get();
+        const auto total = info.get();
+        info.end();
+        const auto used = totals().mapped;
+        out.data.clear();
+        out.put(std::min(available, limit - std::min(used, limit))).put(total);
+      }
       // New can round up to a page and Load can allocate module globals.
       // Only Compute knows the resulting footprint. Both operations return
       // exactly the handle needed to undo them before exposing the reply.

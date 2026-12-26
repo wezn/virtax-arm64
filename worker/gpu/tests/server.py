@@ -209,8 +209,10 @@ class Server(unittest.TestCase):
             stats = self.control()
             self.assertEqual(stats["allocated_bytes"], 1)
             self.assertEqual(stats["mapped_bytes"], 2 * MIB)
+            self.assertEqual(self.call(sock, 2, 3, MEMORY), words(0, 2 * MIB))
             self.call(sock, 1, 3, CLOSE)
-            self.call(sock, 2, 3, NEW, words(1))
+            self.assertEqual(self.call(sock, 2, 4, MEMORY), words(2 * MIB, 2 * MIB))
+            self.call(sock, 2, 5, NEW, words(1))
 
     def test_concurrent_reconnects(self):
         # All 32 sessions reconnect before the previous sockets disappear.
