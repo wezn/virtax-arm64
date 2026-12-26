@@ -227,15 +227,10 @@ impl Catalog {
             fs::remove_file(&sock)?;
         }
         let network = self.network(&m.network)?;
+        super::gpu::validate_restore(&path, network.vgpu)?;
         self.ensure_net(&network).await?;
         let pending = path.join("pending.bin");
-        if pending.exists() && path.join("gpu.required").exists() {
-            ensure!(
-                network.vgpu && path.join("gpu.restore").is_file(),
-                "missing required vGPU state"
-            );
-        }
-        let state = if pending.exists() {
+        let state = if pending.try_exists()? {
             Some(vm::Saved {
                 bytes: fs::read(&pending)?,
             })

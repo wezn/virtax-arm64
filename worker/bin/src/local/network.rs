@@ -42,17 +42,19 @@ impl Catalog {
             && std::path::Path::new("/usr/sbin/nft").is_file()
     }
 
+    pub fn has_vgpu(&self) -> bool {
+        self.home.join("bin/virtax-gpud").is_file() && self.home.join("bin/keeper.py").is_file()
+    }
+
     pub async fn ensure_net(&self, net: &Network) -> Result<()> {
         if self.gateway(net, json!({})).await.is_ok() {
             return Ok(());
         }
         ensure!(net.index < 255, "invalid network number");
-        if net.vgpu {
-            ensure!(
-                self.home.join("bin/virtax-gpud").is_file(),
-                "the vGPU backend is not installed"
-            );
-        }
+        ensure!(
+            !net.vgpu || self.has_vgpu(),
+            "the vGPU backend is not installed"
+        );
         if net.gpu {
             ensure!(
                 self.home.join("bin/libvirtax-gpu.so").is_file(),

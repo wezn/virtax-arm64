@@ -108,6 +108,7 @@ class Gateway:
         self.path = home / "networks" / network
         self.config = json.loads((self.path / "config.json").read_text())
         self.children = {}
+        self.lifecycle = asyncio.Lock()
         self.stop = asyncio.Event()
         self.lib = None
         self.uplink = Uplink()
@@ -118,6 +119,7 @@ class Gateway:
         if self.config.get("vgpu"):
             # Import only from the privately installed worker directory.
             import importlib.util
+
             spec = importlib.util.spec_from_file_location("vgpu", home / "bin/keeper.py")
             self.vgpu = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(self.vgpu)
@@ -144,11 +146,18 @@ class Gateway:
             raise ValueError("invalid machine name")
         directory = self.home / "machines" / name
         machine = json.loads((directory / "config.json").read_text())
-        if machine["network"] != self.config["name"] or name in self.children:
-            raise ValueError("wrong network or VMM already running")
+        if machine["network"] != self.config["name"]:
+            raise ValueError("wrong network")
         sock = directory / "vmm.sock"
         if sock.exists():
             raise ValueError("VMM socket already exists")
+        # The worker can observe a VMM's exit before its GPU backend has
+        # released the sockets and page handles. Never race the old backend
+        # or cancel its cleanup when a restart arrives immediately.
+        if name in self.children:
+            await asyncio.wait([self.children[name]], timeout=4)
+            if name in self.children:
+                raise ValueError("VMM or GPU backend still running")
         env = {"PATH": "/usr/bin:/usr/sbin", "VIRTAX_LOG": "info", "TOKIO_WORKER_THREADS": "2"}
         backend = None
         if self.pages is not None:
@@ -173,15 +182,16 @@ class Gateway:
             if backend:
                 await backend.close()
             raise
-        self.children[name] = child
 
         async def watch():
-            await child.wait()
-            if backend:
-                await backend.close()
-            self.children.pop(name, None)
+            try:
+                await child.wait()
+                if backend:
+                    await backend.close()
+            finally:
+                self.children.pop(name, None)
 
-        asyncio.create_task(watch())
+        self.children[name] = asyncio.create_task(watch())
         return {"pid": child.pid}
 
     async def control(self, reader, writer):
@@ -189,11 +199,18 @@ class Gateway:
             request = json.loads(await asyncio.wait_for(reader.readline(), 3))
             if not isinstance(request, dict):
                 raise TypeError("expected a control request")
-            if request.get("launch"):
-                reply = await self.launch(request["launch"])
-            elif request.get("shutdown") and not self.children:
-                reply = {"stopped": True}
-                self.stop.set()
+            if request.get("launch") or request.get("shutdown"):
+                async with self.lifecycle:
+                    if self.stop.is_set():
+                        raise RuntimeError("network keeper is stopping")
+                    if request.get("launch"):
+                        reply = await self.launch(request["launch"])
+                    else:
+                        if self.children:
+                            await asyncio.wait(list(self.children.values()), timeout=4)
+                        reply = {"stopped": not self.children}
+                        if not self.children:
+                            self.stop.set()
             else:
                 reply = {**self.info(), "machines": sorted(self.children)}
         except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:

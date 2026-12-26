@@ -249,7 +249,7 @@ pub(super) async fn summary(store: &Catalog) -> Result<Value> {
             "total_kib": kib("MemTotal:"),
             "available_kib": kib("MemAvailable:"),
             "gpu_bridge": store.home.join("bin/libvirtax-gpu.so").is_file(),
-            "vgpu": store.home.join("bin/virtax-gpud").is_file(),
+            "vgpu": store.has_vgpu(),
             "egress": store.has_egress(),
         }
     }))

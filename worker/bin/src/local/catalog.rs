@@ -251,10 +251,7 @@ impl Catalog {
         internet: bool,
         vgpu: bool,
     ) -> Result<Network> {
-        ensure!(
-            !vgpu || self.home.join("bin/virtax-gpud").is_file(),
-            "install the vGPU backend first"
-        );
+        ensure!(!vgpu || self.has_vgpu(), "install the vGPU backend first");
         let path = self.dir("networks", id)?;
         ensure!(!path.exists(), "network {id} already exists");
         let networks = list::<Network>(&self.home.join("networks"))?;
@@ -456,6 +453,8 @@ mod tests {
         );
         fs::create_dir(store.home.join("bin"))?;
         File::create(store.home.join("bin/virtax-gpud"))?;
+        assert!(!store.has_vgpu());
+        File::create(store.home.join("bin/keeper.py"))?;
         let lab = store.add_network_with_device("lab", false, false, true)?;
         assert!(store.attachment(None, None).is_err());
         assert_eq!(store.attachment(Some("lab"), Some(&lab.serial))?.1, 2);
