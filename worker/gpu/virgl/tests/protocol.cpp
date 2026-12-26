@@ -221,6 +221,17 @@ void requests(Guest &g) {
   submit(1, stream(op(Op3D(53), {0})), BadParameter);
   submit(1, stream(op(Op3D(255), {0})), BadParameter);
   submit(1, stream(op(Op3D::CreateSubContext, {1})), OK);
+  g.send(VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, 1, words({2, 0}));
+  g.send(VIRTIO_GPU_CMD_CTX_CREATE, 2, context());
+  for (u32 id : {1U, 2U})
+    g.send(VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, 2, words({id, 0}));
+  auto lacking = op(Op3D::CopyTransfer, {1, 0, 0, 4, 4, 0, 0, 0, 1, 1, 1, 2, 0, 1});
+  submit(2, stream(lacking), Unspecified); // Resource 2 has no pages.
+  g.send(VIRTIO_GPU_CMD_CTX_DESTROY, 2, {});
+  g.send(VIRTIO_GPU_CMD_CTX_CREATE, 2, context());
+  g.send(VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, 2, words({2, 0}));
+  submit(2, stream(op(Op3D::Transfer, {2, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 1})), Unspecified);
+  g.send(VIRTIO_GPU_CMD_CTX_DESTROY, 2, {});
   // The renderer disables a context after an invalid command.
   submit(1, stream(op(Op3D::Transfer, {9, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 1})), Unspecified);
   submit(1, stream(op(Op3D::SetSubContext, {0})), Unspecified);

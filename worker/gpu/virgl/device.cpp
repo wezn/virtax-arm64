@@ -49,10 +49,12 @@ void message(virgl_log_level_flags level, const char *text, void *) {
 constexpr size_t UniformBlocks = 74; // Also in virgl_caps_v1.
 constexpr size_t CapabilityBits = 98, CapabilityBits2 = 172, CapabilityRenderer = 174;
 // Shader clocks cannot be replayed. Copy transfers from the host share the
-// faults that Device::download works around. The others need blob resources,
-// untyped resources and GBM scanout, which this device does not offer.
+// faults that Device::download works around. NVIDIA rejects the shaders that
+// virglrenderer writes for separable programs. Without that bit Mesa has them
+// linked together. The others need blob resources, untyped resources and GBM
+// scanout, which this device does not offer.
 constexpr u32 HiddenBits = 1U << 11 | 1U << 31;
-constexpr u32 HiddenBits2 = 1U << 1 | 1U << 7 | 1U << 8;
+constexpr u32 HiddenBits2 = 1U << 1 | 1U << 7 | 1U << 8 | 1U << 9;
 
 // The library in use, which a checkpoint depends on.
 std::array<Byte, 32> libraryDigest() {
@@ -185,6 +187,8 @@ Bytes Device::run(Bytes &request) {
     code = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
   } catch (const std::bad_alloc &) {
     code = VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+    if (changed_)
+      journal_.lose(changed_, "the host ran out of memory");
   }
   if (code >= VIRTIO_GPU_RESP_ERR_UNSPEC) {
     out.data.resize(sizeof(header));
@@ -194,7 +198,11 @@ Bytes Device::run(Bytes &request) {
   // that happen at every command, so that a replay agrees.
   virgl_renderer_force_ctx_0();
   if (changed_) {
-    journal_.add(changed_, {code, Bytes(request), std::move(captures_)});
+    try {
+      journal_.add(changed_, {code, Bytes(request), std::move(captures_)});
+    } catch (const std::bad_alloc &) {
+      journal_.lose(changed_, "the host ran out of memory");
+    }
     if (closing_)
       journal_.close(changed_);
   }
@@ -558,8 +566,11 @@ std::string Device::prepare(Context &ctx, std::span<u32> words, bool &results) {
         ctx.sub = a[0];
       break;
     case Op3D::DestroySubContext:
-      if (!a.empty())
-        std::erase_if(ctx.queries, [&](const auto &q) { return q.first.first == a[0]; });
+      if (a.empty())
+        break;
+      std::erase_if(ctx.queries, [&](const auto &q) { return q.first.first == a[0]; });
+      if (ctx.sub == a[0])
+        ctx.sub = 0;
       break;
     case Op3D::CreateObject:
       if (c.object == QueryObject && a.size() >= 2)

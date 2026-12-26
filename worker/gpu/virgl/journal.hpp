@@ -84,10 +84,10 @@ public:
     if (!group.lost.empty())
       return;
     auto size = record.size();
+    group.records.emplace(next_++, std::move(record));
     group.bytes += size;
     bytes_ += size;
     ++records_;
-    group.records.emplace(next_++, std::move(record));
     while (bytes_ > JournalLimit) {
       auto largest = std::max_element(groups_.begin(), groups_.end(),
                                       [](auto a, auto b) { return a->bytes < b->bytes; });
