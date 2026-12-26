@@ -153,6 +153,14 @@ int main(int argc, char **argv) {
   save(source, path);
   load(right, path);
   valid(pixel(right) == 0);
+
+  // Small state changes hit the command-count limit before the byte limit.
+  auto small = request(Cmd::ClearColor, {0, 0, 0, 0});
+  for (u32 i = 0; i <= MaxCommands; ++i)
+    issue(right, small);
+  rejected([&] { save(right, path); });
+  color(right, 1, 0, 1);
+  valid(pixel(right) == 0xffff00ff);
   std::remove(path);
   std::puts("PASS host thread migration, checkpoints, independent forks, bounds, errors");
 }

@@ -121,8 +121,10 @@ digest before replacing the live context. User framebuffer colors, depth and
 stencil are reconstructed by replay. Their contents are exercised by the state
 test but have no separate digest. Applications must initialize renderbuffers
 and avoid undefined results, feedback loops and nondeterministic shaders.
-A matching renderer and driver are required. Save cost scales with journal
-size and readback, and restore cost includes all recorded rendering.
+A failed journal allocation or a native driver error that leaves GL state
+undefined disables saving that context. A matching renderer and driver are
+required. Save cost scales with journal size and readback. Restore cost
+includes all recorded rendering.
 
 ## Supported subset and limits
 

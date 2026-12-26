@@ -116,15 +116,22 @@ std::string driverString(GLenum key) {
 
 GLenum drain() {
   GLenum first = glGetError();
-  if (first != GL_NO_ERROR)
-    while (glGetError() != GL_NO_ERROR) {
+  // A lost context can report a persistent error. Only drain ordinary ES2
+  // flags, and give priority to driver failures that invalidate the state.
+  if (first != GL_NO_ERROR && errorCode(first)) {
+    for (auto e = glGetError(); e != GL_NO_ERROR; e = glGetError()) {
+      if (!errorCode(e))
+        return e;
+      if (e == GL_OUT_OF_MEMORY)
+        first = e;
     }
+  }
   return first;
 }
 void checkDriver() {
   auto e = drain();
   if (e)
-    throw Fault{e};
+    throw Fault{e, e == GL_OUT_OF_MEMORY || !errorCode(e)};
 }
 
 // The pack expansion is sequenced left-to-right by list initialization.
@@ -236,6 +243,10 @@ struct Context::State {
   void images(Cmd cmd, Reader &in, Packet &out);
   void query(Cmd cmd, Reader &in, Packet &out);
   void execute(Cmd cmd, Reader &in, Packet &out);
+  void discardJournal() noexcept {
+    replayable = false;
+    journal.clear();
+  }
   void remember(View request, View result);
   std::array<Byte, 32> pixels();
 };
@@ -1287,12 +1298,17 @@ void Context::State::remember(View request, View result) {
     return;
   size_t bytes = request.size() + result.size() + 2 * sizeof(u64);
   if (journal.size() == MaxCommands || bytes > MaxReplay - journalBytes) {
-    replayable = false;
-    journal.clear();
+    discardJournal();
     return;
   }
-  journal.push_back({Bytes(request.begin(), request.end()), Bytes(result.begin(), result.end())});
-  journalBytes += bytes;
+  try {
+    journal.push_back({Bytes(request.begin(), request.end()), Bytes(result.begin(), result.end())});
+    journalBytes += bytes;
+  } catch (const std::bad_alloc &) {
+    // The GL operation already succeeded. Keep its result, but never save a
+    // journal with this operation missing.
+    discardJournal();
+  }
 }
 
 std::array<Byte, 32> Context::State::pixels() {
@@ -1347,7 +1363,13 @@ void Context::dispatch(Reader &in, Packet &out) {
       state->execute(cmd, in, result);
       if (recorded(cmd))
         state->remember(request, result.data);
+    } catch (const std::bad_alloc &) {
+      // Object creation or shadow updates may have reached the driver.
+      state->discardJournal();
+      throw;
     } catch (Fault e) {
+      if (e.undefinedState)
+        state->discardJournal();
       // GLES errors are part of context state, distinct from CUDA/transport
       // failures. The caller also needs the status to update its shadows.
       in.take(in.data.size());
@@ -1367,7 +1389,7 @@ void Context::save(Out &out) {
   out.put(bool(state));
   if (!state)
     return;
-  valid(state->replayable, "GLES replay budget exceeded");
+  valid(state->replayable, "GLES replay budget exceeded or state unavailable");
   Current bound(state->target);
   glFinish();
   auto digest = state->pixels();
@@ -1407,7 +1429,7 @@ void Context::restore(In &in) {
       auto cmd = Cmd(args.u());
       valid(recorded(cmd), "non-replayable graphics command");
       restored->remember(request, expected);
-      valid(restored->replayable, "oversized graphics journal");
+      valid(restored->replayable, "graphics journal too large to retain");
       Packet result;
       restored->execute(cmd, args, result);
       valid(result.data == expected, "GLES replay returned a different result");

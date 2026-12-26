@@ -90,6 +90,7 @@ enum class Kind : u32 { Buffer = 1, Texture, Framebuffer, Renderbuffer, Shader, 
 
 struct Fault {
   GLenum code;
+  bool undefinedState = false;
 };
 inline void check(bool ok, GLenum code = GL_INVALID_VALUE) {
   if (!ok)
