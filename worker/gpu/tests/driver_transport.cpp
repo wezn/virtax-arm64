@@ -1,4 +1,7 @@
 // Link against the guest driver. No GPU, privileges or external server needed.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "../guest/client.hpp"
 #include "../wire.hpp"
 #include <cuda.h>
@@ -22,6 +25,15 @@ void waitFor(pid_t child) {
   assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
+Bytes upload() {
+  Packet p;
+  p.put(Base + 128);
+  p.data.resize(sizeof(u64) + Transfer);
+  for (size_t i = sizeof(u64); i < p.data.size(); ++i)
+    p.data[i] = Byte(i * 13 + i / 8192);
+  return std::move(p.data);
+}
+
 void client() {
   assert(call(Op::Gl, nullptr, 1) == CUDA_ERROR_INVALID_VALUE);
   assert(call(Op::Gl, "x", MaxMessage + 1) == CUDA_ERROR_INVALID_VALUE);
@@ -34,6 +46,8 @@ void client() {
   size = 1;
   assert(call(Op::Gl, nullptr, 0, &data, &size) == CUDA_ERROR_INVALID_VALUE);
   assert(data == 321 && size == 8);
+  auto bytes = upload();
+  assert(call(Op::Upload, bytes.data(), bytes.size()) == CUDA_SUCCESS);
 
   std::vector<std::thread> workers;
   for (u64 i = 0; i < threads; ++i) {
@@ -68,13 +82,16 @@ struct Peer {
     fd = accept(listener, nullptr, nullptr);
     assert(fd >= 0);
   }
-  u64 read(Op op, size_t size = 0) {
+  void header(Op op, size_t size) {
     Header h{};
     assert(receiveAll(fd, &h, sizeof h));
     if (!session)
       session = h.session;
     assert(h.magic == Magic && h.op == op && h.size == size && !h.reserved);
     assert(session && h.session == session && h.sequence == sequence);
+  }
+  u64 read(Op op, size_t size = 0) {
+    header(op, size);
     u64 data = 0;
     assert(size <= sizeof data && receiveAll(fd, &data, size));
     return data;
@@ -103,6 +120,23 @@ void server(int listener) {
   peer.reply(CUDA_ERROR_INVALID_HANDLE);
   peer.read(Op::Gl);
   peer.reply(0, 8, 123);
+  // Lose most of an upload, then lose the acknowledgment after receiving
+  // all of it. Only an exact replay is safe in either case.
+  auto expected = upload();
+  Bytes data(expected.size());
+  auto readUpload = [&](size_t bytes) {
+    peer.header(Op::Upload, expected.size());
+    assert(receiveAll(peer.fd, data.data(), bytes));
+    assert(!memcmp(data.data(), expected.data(), bytes));
+  };
+  readUpload(8192);
+  peer.acceptNext();
+  readUpload(expected.size());
+  partial = Reply{Magic, 0, peer.sequence, 0, 0};
+  assert(sendAll(peer.fd, &partial, sizeof partial - 1));
+  peer.acceptNext();
+  readUpload(expected.size());
+  peer.reply();
   for (unsigned j = 0; j < threads * rounds; ++j) {
     auto data = peer.read(Op::Gl, 8);
     peer.reply(0, 8, ~data);
@@ -141,6 +175,31 @@ int main() {
     return 0;
   }
   server(listener);
+  waitFor(child);
+  // An explicitly rejected Open leaves no ambiguous operation. The next
+  // initialization can try again, but a closed session stays closed.
+  child = fork();
+  assert(child >= 0);
+  if (!child) {
+    close(listener);
+    assert(cuInit(0) == CUDA_ERROR_OUT_OF_MEMORY);
+    assert(cuInit(0) == CUDA_SUCCESS);
+    assert(call(Op::Close) == CUDA_SUCCESS);
+    assert(cuInit(0) == CUDA_ERROR_DEINITIALIZED);
+    return 0;
+  }
+  {
+    Peer first{listener}, second{listener};
+    first.acceptNext();
+    first.read(Op::Open);
+    first.reply(CUDA_ERROR_OUT_OF_MEMORY);
+    second.acceptNext();
+    second.read(Op::Open);
+    assert(second.session != first.session);
+    second.reply();
+    second.read(Op::Close);
+    second.reply();
+  }
   waitFor(child);
   for (Reply invalid : {Reply{Magic, 0, 3, 0, 0}, Reply{Magic, 0, 2, MaxMessage + 1, 0},
                         Reply{Magic, 1, 2, 4, 0}, Reply{Magic, 0, 2, 0, 1}}) {
