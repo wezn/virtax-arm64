@@ -685,9 +685,7 @@ cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
 }
 
 cudaError_t cudaEventRecordWithFlags(cudaEvent_t event, cudaStream_t stream, unsigned flags) {
-  if (flags)
-    return finish(flags == cudaEventRecordExternal ? cudaErrorNotSupported : cudaErrorInvalidValue);
-  return cudaEventRecord(event, stream);
+  return call(cuEventRecordWithFlags, event, stream, flags);
 }
 
 cudaError_t cudaEventQuery(cudaEvent_t event) {
@@ -707,8 +705,6 @@ cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t start, cudaEvent_t end) 
 }
 
 cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned flags) {
-  if (flags)
-    return finish(flags == cudaEventWaitExternal ? cudaErrorNotSupported : cudaErrorInvalidValue);
   return call(cuStreamWaitEvent, stream, event, flags);
 }
 
@@ -723,19 +719,54 @@ cudaError_t cudaStreamIsCapturing(cudaStream_t stream, cudaStreamCaptureStatus *
 }
 
 cudaError_t cudaStreamGetCaptureInfo(cudaStream_t stream, cudaStreamCaptureStatus *status,
-                                     unsigned long long *, cudaGraph_t *, const cudaGraphNode_t **,
-                                     const cudaGraphEdgeData **, size_t *) {
-  // Additional outputs are only defined during an active capture.
-  return cudaStreamIsCapturing(stream, status);
+                                     unsigned long long *id, cudaGraph_t *graph,
+                                     const cudaGraphNode_t **deps,
+                                     const cudaGraphEdgeData **edges, size_t *count) {
+  if (!status) return finish(cudaErrorInvalidValue);
+  CUstreamCaptureStatus capture;
+  cuuint64_t token = 0;
+  const CUgraphEdgeData *data = nullptr;
+  if (auto err = call(cuStreamGetCaptureInfo, stream, &capture, &token, graph, deps,
+                      edges ? &data : nullptr, count))
+    return err;
+  *status = static_cast<cudaStreamCaptureStatus>(capture);
+  if (id && capture != CU_STREAM_CAPTURE_STATUS_NONE) *id = token;
+  if (edges && capture != CU_STREAM_CAPTURE_STATUS_NONE)
+    *edges = reinterpret_cast<const cudaGraphEdgeData *>(data);
+  return cudaSuccess;
 }
 
-cudaError_t cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode) {
-  return finish(cudaErrorStreamCaptureUnsupported);
+cudaError_t cudaStreamBeginCapture(cudaStream_t stream, cudaStreamCaptureMode mode) {
+  return call(cuStreamBeginCapture, stream, static_cast<CUstreamCaptureMode>(mode));
 }
 
-cudaError_t cudaStreamEndCapture(cudaStream_t, cudaGraph_t *) {
-  return finish(cudaErrorStreamCaptureUnsupported);
+cudaError_t cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t *out) {
+  return call(cuStreamEndCapture, stream, out);
 }
+
+cudaError_t cudaGraphInstantiate(cudaGraphExec_t *out, cudaGraph_t graph, unsigned long long flags) {
+  return call(cuGraphInstantiateWithFlags, out, graph, flags);
+}
+
+cudaError_t cudaGraphInstantiateWithFlags(cudaGraphExec_t *out, cudaGraph_t graph,
+                                          unsigned long long flags) {
+  return cudaGraphInstantiate(out, graph, flags);
+}
+
+cudaError_t cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t *nodes, size_t *count) {
+  return call(cuGraphGetNodes, graph, nodes, count);
+}
+
+cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t stream) {
+  return call(cuGraphLaunch, exec, stream);
+}
+
+cudaError_t cudaGraphLaunch_ptsz(cudaGraphExec_t exec, cudaStream_t stream) {
+  return cudaGraphLaunch(exec, perThread(stream));
+}
+
+cudaError_t cudaGraphDestroy(cudaGraph_t graph) { return call(cuGraphDestroy, graph); }
+cudaError_t cudaGraphExecDestroy(cudaGraphExec_t exec) { return call(cuGraphExecDestroy, exec); }
 
 cudaError_t cudaStreamSynchronize_ptsz(cudaStream_t stream) {
   return cudaStreamSynchronize(perThread(stream));

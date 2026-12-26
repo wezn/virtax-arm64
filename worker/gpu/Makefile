@@ -165,7 +165,7 @@ $(IMAGES): $(BUILD)/tests/kernel.%: tests/driver_kernel.cu
 $(BUILD)/tests/driver_native: $(BUILD)/obj/tests/driver_native.o $(LIB)/libcuda.so.1
 	@mkdir -p $(@D)
 	$(CXX) $(PROGRAM) $< -o $@ -l:libcuda.so.1
-$(CUDA_TESTS:%=$(BUILD)/tests/%) $(BUILD)/tests/torch_abi $(BUILD)/tests/mixed: $(BUILD)/tests/%: $(BUILD)/obj/tests/%.o $(LIB)/libcublas.so.13
+$(CUDA_TESTS:%=$(BUILD)/tests/%) $(BUILD)/tests/torch_abi $(BUILD)/tests/mixed $(BUILD)/tests/graphs: $(BUILD)/tests/%: $(BUILD)/obj/tests/%.o $(LIB)/libcublas.so.13
 	@mkdir -p $(@D)
 	$(CXX) $(PROGRAM) $< -o $@ $(CUDA_USES)
 BACKEND = $(PYTHON) tests/run_backend.py $(BUILD)/virtax-gpud
@@ -210,3 +210,14 @@ test-graphics: $(BUILD)/khronos
 # Static initramfs helper, staged only by the local GPU profile.
 $(BUILD)/virtax-gpu-owner: $(BUILD)/obj/guest/owner.o
 	$(CXX) -static -pthread -s $< -o $@
+
+.PHONY: test-graphs test-torch-graphs
+test-graphs: host $(BUILD)/tests/graphs $(BUILD)/tests/torch_abi
+	VGPU_TEST_MIB=1024 $(BACKEND) $(BUILD)/tests/graphs
+	VGPU_TEST_MIB=1024 $(BACKEND) $(BUILD)/tests/torch_abi
+
+$(BUILD)/bin/virtax-gpu-run: guest-install/virtax-gpu-run
+	install -Dm755 $< $@
+
+test-torch-graphs: host $(LIB)/libcublasLt.so.13 $(BUILD)/bin/virtax-gpu-run
+	VGPU_TEST_MIB=1024 $(BACKEND) $(BUILD)/bin/virtax-gpu-run --torch "$(TORCH_PYTHON)" -B tests/torch_graphs.py
