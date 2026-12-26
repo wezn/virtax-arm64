@@ -12,6 +12,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <sys/uio.h>
 #include <unistd.h>
 
 using namespace vx;
@@ -709,4 +710,335 @@ CUresult cuEventDestroy_v2(CUevent event) {
     ctx.events.erase(event);
   });
 }
+} // extern "C"
+
+namespace {
+using Allocation = std::pair<const CUdeviceptr, Range>;
+
+const Allocation *allocation(const Context &ctx, CUdeviceptr ptr) {
+  auto it = ctx.memory.upper_bound(ptr);
+  if (it == ctx.memory.begin())
+    return nullptr;
+  --it;
+  return ptr - it->first < it->second.bytes ? &*it : nullptr;
+}
+
+size_t add(size_t a, size_t b) {
+  require(b <= SIZE_MAX - a);
+  return a + b;
+}
+
+size_t multiply(size_t a, size_t b) {
+  require(!b || a <= SIZE_MAX / b);
+  return a * b;
+}
+
+void checkRange(const Context &ctx, CUdeviceptr ptr, size_t bytes) {
+  const auto *a = allocation(ctx, ptr);
+  require(a && bytes <= a->second.bytes - (ptr - a->first));
+}
+
+CUdeviceptr allocate(Context &ctx, size_t bytes) {
+  require(bytes);
+  auto ptr = scalar<u64>(Op::New, Packet{}.put(bytes));
+  require(ptr && bytes <= UINT64_MAX - ptr, CUDA_ERROR_UNKNOWN);
+  remember(Op::Free, ptr, [&] {
+    return ctx.memory.emplace(ptr, Range{bytes, nullptr, driver().nextBuffer++}).second;
+  });
+  return ptr;
+}
+
+// The guest kernel enables CROSS_MEMORY_ATTACH. Copying from our own address
+// space lets the kernel report inaccessible host memory as EFAULT instead of
+// turning a bad unified address into a guest process crash.
+void copyHost(void *dst, const void *src, size_t bytes, CUresult error = CUDA_ERROR_INVALID_VALUE) {
+  iovec local{dst, bytes}, remote{const_cast<void *>(src), bytes};
+  ssize_t n;
+  do {
+    n = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+  } while (n < 0 && errno == EINTR);
+  require(n >= 0 && static_cast<size_t>(n) == bytes, error);
+}
+
+struct Address {
+  CUdeviceptr ptr;
+  CUmemorytype type;
+
+  void validate(const Context &ctx, size_t bytes) {
+    require(ptr && bytes <= UINT64_MAX - ptr);
+    if (type == CU_MEMORYTYPE_UNIFIED) {
+      // Never interpret a stale, foreign or just-out-of-range GPU address
+      // as a CPU pointer. Module globals are tracked like other allocations.
+      bool gpu = (ptr >= Base && ptr - Base < Arena * MaxSessions) || allocation(ctx, ptr);
+      type = gpu ? CU_MEMORYTYPE_DEVICE : CU_MEMORYTYPE_HOST;
+    }
+    if (type == CU_MEMORYTYPE_DEVICE)
+      checkRange(ctx, ptr, bytes);
+    else
+      require(type == CU_MEMORYTYPE_HOST, CUDA_ERROR_NOT_SUPPORTED);
+  }
+};
+
+void copyRows(Address dst, Address src, size_t bytes) {
+  while (bytes) {
+    size_t n = std::min<size_t>(bytes, Transfer);
+    if (src.type == CU_MEMORYTYPE_HOST) {
+      if (dst.type == CU_MEMORYTYPE_HOST) {
+        copyHost(reinterpret_cast<void *>(dst.ptr), reinterpret_cast<const void *>(src.ptr), n);
+      } else {
+        Packet p;
+        p.put(dst.ptr);
+        p.data.resize(sizeof(u64) + n);
+        copyHost(p.data.data() + sizeof(u64), reinterpret_cast<const void *>(src.ptr), n);
+        command(Op::Upload, p);
+      }
+    } else if (dst.type == CU_MEMORYTYPE_HOST) {
+      Bytes data = request(Op::Download, Packet{}.put(src.ptr).put(n).data);
+      require(data.size() == n, CUDA_ERROR_UNKNOWN);
+      copyHost(reinterpret_cast<void *>(dst.ptr), data.data(), n);
+    } else {
+      command(Op::Copy, Packet{}.put(dst.ptr).put(src.ptr).put(n));
+    }
+    dst.ptr += n;
+    src.ptr += n;
+    bytes -= n;
+  }
+}
+
+CUresult copy(Address dst, Address src, size_t bytes, CUstream stream) {
+  return guarded([&] {
+    auto &ctx = context();
+    ctx.stream(stream);
+    if (!bytes)
+      return;
+    dst.validate(ctx, bytes);
+    src.validate(ctx, bytes);
+    copyRows(dst, src, bytes);
+  });
+}
+
+struct Volume {
+  Address start;
+  size_t pitch, slice;
+
+  Address row(size_t z, size_t y) const {
+    return {start.ptr + slice * z + pitch * y, start.type};
+  }
+};
+
+Volume volume(const Context &ctx, Address start, size_t pitch, size_t rows, size_t x,
+              size_t y, size_t z, size_t width, size_t height, size_t depth) {
+  require(start.ptr && add(x, width) <= pitch);
+  require((!z && depth == 1) || add(y, height) <= rows);
+  size_t slice = multiply(pitch, rows);
+  size_t offset = add(add(x, multiply(pitch, y)), multiply(slice, z));
+  size_t span = add(add(width, multiply(pitch, height - 1)), multiply(slice, depth - 1));
+  start.validate(ctx, add(offset, span));
+  start.ptr += offset;
+  return {start, pitch, slice};
+}
+
+template <class Copy> CUresult copyVolume(const Copy *p, CUstream stream) {
+  return guarded([&] {
+    auto &ctx = context();
+    ctx.stream(stream);
+    require(p);
+    size_t depth = 1, srcRows = 0, dstRows = 0, srcZ = 0, dstZ = 0;
+    if constexpr (std::is_same_v<Copy, CUDA_MEMCPY3D>) {
+      require(!p->srcLOD && !p->dstLOD && !p->reserved0 && !p->reserved1);
+      depth = p->Depth;
+      srcRows = p->srcHeight;
+      dstRows = p->dstHeight;
+      srcZ = p->srcZ;
+      dstZ = p->dstZ;
+    }
+    const auto width = p->WidthInBytes, height = p->Height;
+    if (!width || !height || !depth)
+      return;
+    require(p->srcMemoryType != CU_MEMORYTYPE_ARRAY && p->dstMemoryType != CU_MEMORYTYPE_ARRAY,
+            CUDA_ERROR_NOT_SUPPORTED);
+    auto srcPtr = p->srcMemoryType == CU_MEMORYTYPE_HOST ? id(p->srcHost) : p->srcDevice;
+    auto dstPtr = p->dstMemoryType == CU_MEMORYTYPE_HOST ? id(p->dstHost) : p->dstDevice;
+    // Validate both full footprints before submitting the first row.
+    auto src = volume(ctx, {srcPtr, p->srcMemoryType}, p->srcPitch, srcRows, p->srcXInBytes,
+                      p->srcY, srcZ, width, height, depth);
+    auto dst = volume(ctx, {dstPtr, p->dstMemoryType}, p->dstPitch, dstRows, p->dstXInBytes,
+                      p->dstY, dstZ, width, height, depth);
+    for (size_t z = 0; z < depth; ++z)
+      for (size_t y = 0; y < height; ++y)
+        copyRows(dst.row(z, y), src.row(z, y), width);
+  });
+}
+
+template <class T>
+CUresult fill(CUdeviceptr ptr, T value, size_t count, CUstream stream, size_t pitch = 0,
+              size_t height = 1) {
+  return guarded([&] {
+    auto &ctx = context();
+    ctx.stream(stream);
+    if (!count || !height)
+      return;
+    size_t width = multiply(count, sizeof(T));
+    require(!(ptr % sizeof(T)) && !(pitch % sizeof(T)) && (height == 1 || pitch >= width));
+    checkRange(ctx, ptr, add(multiply(height - 1, pitch), width));
+    for (size_t y = 0; y < height; ++y)
+      command(Op::Fill, Packet{}.put(ptr + y * pitch).put(count).u(sizeof(T)).u(value));
+  });
+}
+
+void pointerInfo(void *out, CUpointer_attribute attr, CUdeviceptr ptr, const Allocation *a,
+                 bool multiple) {
+  require(out);
+  require(a || multiple);
+  auto write = [out](auto value) { memcpy(out, &value, sizeof value); };
+  switch (attr) {
+  case CU_POINTER_ATTRIBUTE_CONTEXT: write(a ? current() : nullptr); break;
+  case CU_POINTER_ATTRIBUTE_MEMORY_TYPE: write(a ? unsigned(CU_MEMORYTYPE_DEVICE) : 0U); break;
+  case CU_POINTER_ATTRIBUTE_DEVICE_POINTER: write(a ? ptr : CUdeviceptr{}); break;
+  case CU_POINTER_ATTRIBUTE_HOST_POINTER:
+    require(multiple);
+    write(static_cast<void *>(nullptr));
+    break;
+  case CU_POINTER_ATTRIBUTE_BUFFER_ID: write(a ? a->second.bufferId : u64{}); break;
+  case CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL: write(a ? 0 : -1); break;
+  case CU_POINTER_ATTRIBUTE_RANGE_START_ADDR: write(a ? a->first : CUdeviceptr{}); break;
+  case CU_POINTER_ATTRIBUTE_RANGE_SIZE: write(a ? a->second.bytes : size_t{}); break;
+  case CU_POINTER_ATTRIBUTE_MAPPED: write(a ? 1U : 0U); break;
+  case CU_POINTER_ATTRIBUTE_IS_MANAGED:
+  case CU_POINTER_ATTRIBUTE_IS_LEGACY_CUDA_IPC_CAPABLE:
+  case CU_POINTER_ATTRIBUTE_IS_GPU_DIRECT_RDMA_CAPABLE:
+  case CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES: write(0U); break;
+  case CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE: write(CUmemoryPool{}); break;
+  default: throw CUDA_ERROR_NOT_SUPPORTED;
+  }
+}
+} // namespace
+
+extern "C" {
+CUresult cuMemGetInfo_v2(size_t *freeBytes, size_t *total) {
+  return guarded([&] {
+    context();
+    Bytes data = request(Op::Memory);
+    Reader r(data);
+    u64 available = r.get(), capacity = r.get();
+    r.end();
+    if (freeBytes)
+      *freeBytes = available;
+    if (total)
+      *total = capacity;
+  });
+}
+
+CUresult cuMemAllocAsync(CUdeviceptr *out, size_t bytes, CUstream stream) {
+  return guarded([&] {
+    auto &ctx = context();
+    ctx.stream(stream);
+    require(out);
+    *out = allocate(ctx, bytes);
+  });
+}
+
+CUresult cuMemAlloc_v2(CUdeviceptr *out, size_t bytes) {
+  return cuMemAllocAsync(out, bytes, nullptr);
+}
+
+CUresult cuMemAllocPitch_v2(CUdeviceptr *out, size_t *pitch, size_t width, size_t height,
+                            unsigned element) {
+  return guarded([&] {
+    auto &ctx = context();
+    require(out && pitch && width && height && (element == 4 || element == 8 || element == 16));
+    size_t row = add(width, 255) & ~size_t(255);
+    *out = allocate(ctx, multiply(row, height));
+    *pitch = row;
+  });
+}
+
+CUresult cuMemFreeAsync(CUdeviceptr ptr, CUstream stream) {
+  return guarded([&] {
+    auto &ctx = context();
+    ctx.stream(stream);
+    if (!ptr)
+      return;
+    auto it = ctx.memory.find(ptr);
+    require(it != ctx.memory.end() && !it->second.module);
+    command(Op::Free, Packet{}.put(ptr));
+    ctx.memory.erase(it);
+  });
+}
+
+CUresult cuMemFree_v2(CUdeviceptr ptr) { return cuMemFreeAsync(ptr, nullptr); }
+
+CUresult cuMemGetAddressRange_v2(CUdeviceptr *base, size_t *bytes, CUdeviceptr ptr) {
+  return guarded([&] {
+    auto *a = allocation(context(), ptr);
+    require(a);
+    if (base)
+      *base = a->first;
+    if (bytes)
+      *bytes = a->second.bytes;
+  });
+}
+
+CUresult cuPointerGetAttribute(void *out, CUpointer_attribute attr, CUdeviceptr ptr) {
+  return guarded([&] { pointerInfo(out, attr, ptr, allocation(context(), ptr), false); });
+}
+
+CUresult cuPointerGetAttributes(unsigned n, CUpointer_attribute *attrs, void **out,
+                                CUdeviceptr ptr) {
+  return guarded([&] {
+    require(attrs && out && n);
+    auto *a = allocation(context(), ptr);
+    for (unsigned i = 0; i < n; ++i)
+      pointerInfo(out[i], attrs[i], ptr, a, true);
+  });
+}
+
+CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dst, const void *src, size_t n, CUstream stream) {
+  return copy({dst, CU_MEMORYTYPE_DEVICE}, {id(src), CU_MEMORYTYPE_HOST}, n, stream);
+}
+CUresult cuMemcpyDtoHAsync_v2(void *dst, CUdeviceptr src, size_t n, CUstream stream) {
+  return copy({id(dst), CU_MEMORYTYPE_HOST}, {src, CU_MEMORYTYPE_DEVICE}, n, stream);
+}
+CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dst, CUdeviceptr src, size_t n, CUstream stream) {
+  return copy({dst, CU_MEMORYTYPE_DEVICE}, {src, CU_MEMORYTYPE_DEVICE}, n, stream);
+}
+CUresult cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t n, CUstream stream) {
+  return copy({dst, CU_MEMORYTYPE_UNIFIED}, {src, CU_MEMORYTYPE_UNIFIED}, n, stream);
+}
+CUresult cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t n) {
+  return cuMemcpyHtoDAsync_v2(dst, src, n, nullptr);
+}
+CUresult cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n) {
+  return cuMemcpyDtoHAsync_v2(dst, src, n, nullptr);
+}
+CUresult cuMemcpyDtoD_v2(CUdeviceptr dst, CUdeviceptr src, size_t n) {
+  return cuMemcpyDtoDAsync_v2(dst, src, n, nullptr);
+}
+CUresult cuMemcpy(CUdeviceptr dst, CUdeviceptr src, size_t n) {
+  return cuMemcpyAsync(dst, src, n, nullptr);
+}
+CUresult cuMemcpy2D_v2(const CUDA_MEMCPY2D *p) { return copyVolume(p, nullptr); }
+CUresult cuMemcpy2DUnaligned_v2(const CUDA_MEMCPY2D *p) { return copyVolume(p, nullptr); }
+CUresult cuMemcpy2DAsync_v2(const CUDA_MEMCPY2D *p, CUstream stream) { return copyVolume(p, stream); }
+CUresult cuMemcpy3D_v2(const CUDA_MEMCPY3D *p) { return copyVolume(p, nullptr); }
+CUresult cuMemcpy3DAsync_v2(const CUDA_MEMCPY3D *p, CUstream stream) { return copyVolume(p, stream); }
+
+#define DEFINE_MEMSET(bits, type)                                                              \
+  CUresult cuMemsetD##bits##_v2(CUdeviceptr p, type v, size_t n) {                              \
+    return fill(p, v, n, nullptr);                                                              \
+  }                                                                                            \
+  CUresult cuMemsetD##bits##Async(CUdeviceptr p, type v, size_t n, CUstream s) {                 \
+    return fill(p, v, n, s);                                                                    \
+  }                                                                                            \
+  CUresult cuMemsetD2D##bits##_v2(CUdeviceptr p, size_t pitch, type v, size_t w, size_t h) {     \
+    return fill(p, v, w, nullptr, pitch, h);                                                    \
+  }                                                                                            \
+  CUresult cuMemsetD2D##bits##Async(CUdeviceptr p, size_t pitch, type v, size_t w, size_t h,     \
+                                     CUstream s) {                                               \
+    return fill(p, v, w, s, pitch, h);                                                          \
+  }
+DEFINE_MEMSET(8, unsigned char)
+DEFINE_MEMSET(16, unsigned short)
+DEFINE_MEMSET(32, unsigned int)
+#undef DEFINE_MEMSET
 } // extern "C"

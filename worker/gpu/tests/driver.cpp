@@ -18,10 +18,17 @@ namespace {
 constexpr u64 memoryLimit = 8ULL << 30;
 constexpr char uuid[] = "0123456789abcdef";
 constexpr u64 streamId = 41, startId = 42, endId = 43;
+constexpr u64 address = Base + 256;
 
 struct Server {
   unsigned streams = 0, events = 0;
+  unsigned uploads = 0, downloads = 0, copies = 0;
+  Bytes memory;
   bool synced = false;
+  Byte *at(u64 ptr, size_t n) {
+    assert(ptr >= address && n <= memory.size() && ptr - address <= memory.size() - n);
+    return memory.data() + (ptr - address);
+  }
   Packet process(Op op, Reader &r) {
     Packet out;
     switch (op) {
@@ -47,6 +54,53 @@ struct Server {
     case Op::Sync:
       synced = true;
       break;
+    case Op::Memory:
+      out.put(memoryLimit - memory.size()).put(memoryLimit);
+      break;
+    case Op::New: {
+      auto n = r.get();
+      if (n > MaxMessage)
+        throw CUDA_ERROR_OUT_OF_MEMORY;
+      assert(memory.empty() && n);
+      memory.resize(n);
+      out.put(address);
+      break;
+    }
+    case Op::Free:
+      assert(!memory.empty() && r.get() == address);
+      memory.clear();
+      break;
+    case Op::Fill: {
+      auto ptr = r.get(), count = r.get();
+      auto width = r.u(), value = r.u();
+      assert((width == 1 || width == 2 || width == 4) && count <= memory.size() / width);
+      Byte *p = at(ptr, count * width);
+      for (size_t i = 0; i < count; ++i)
+        memcpy(p + i * width, &value, width);
+      break;
+    }
+    case Op::Upload: {
+      ++uploads;
+      auto ptr = r.get();
+      auto src = r.take(r.data.size());
+      assert(src.size() <= Transfer);
+      memcpy(at(ptr, src.size()), src.data(), src.size());
+      break;
+    }
+    case Op::Download: {
+      ++downloads;
+      auto ptr = r.get(), n = r.get();
+      assert(n <= Transfer);
+      out.raw(at(ptr, n), n);
+      break;
+    }
+    case Op::Copy: {
+      ++copies;
+      auto dst = r.get(), src = r.get(), n = r.get();
+      assert(n <= Transfer);
+      memmove(at(dst, n), at(src, n), n);
+      break;
+    }
     case Op::StreamNew:
       assert(!streams && r.u() == CU_STREAM_NON_BLOCKING && r.u() == u32(-2));
       ++streams;
@@ -121,7 +175,8 @@ struct Server {
       if (h.op == Op::Close)
         break;
     }
-    assert(!streams && !events && synced);
+    assert(!streams && !events && synced && memory.empty());
+    assert(uploads >= 2 && downloads >= 2 && copies == 2);
     close(fd);
   }
 };
@@ -186,6 +241,80 @@ CUcontext contexts() {
   return primary;
 }
 
+void transfers() {
+  size_t available = 0, total = 0;
+  CUdeviceptr ptr = 0, base = 0;
+  assert(cuMemGetInfo(&available, &total) == 0 && total == memoryLimit && available == total);
+  assert(cuMemAlloc(&ptr, 0) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuMemAlloc(&ptr, memoryLimit) == CUDA_ERROR_OUT_OF_MEMORY);
+  assert(cuMemFree(0) == 0 && cuMemcpyHtoD(0, nullptr, 0) == 0);
+  constexpr size_t count = Transfer + 17, bytes = 2 * count + 64;
+  assert(cuMemAlloc(&ptr, bytes) == 0 && ptr == address);
+  assert(cuMemGetInfo(&available, nullptr) == 0 && available == total - bytes);
+  assert(cuMemGetAddressRange(&base, &total, ptr + 37) == 0 && base == ptr && total == bytes);
+  assert(cuMemGetAddressRange(&base, &total, ptr + bytes) == CUDA_ERROR_INVALID_VALUE);
+  unsigned value = 0;
+  assert(cuPointerGetAttribute(&value, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, ptr + 7) == 0);
+  assert(value == CU_MEMORYTYPE_DEVICE);
+  Bytes src(count), dst(count);
+  for (size_t i = 0; i < count; ++i)
+    src[i] = Byte(i * 7 + i / 256);
+  assert(cuMemcpyHtoD(ptr + 3, src.data(), count) == 0);
+  assert(cuMemcpyDtoD(ptr + count + 9, ptr + 3, count) == 0);
+  assert(cuMemcpy(reinterpret_cast<CUdeviceptr>(dst.data()), ptr + count + 9, count) == 0);
+  assert(src == dst);
+  assert(cuMemcpyHtoD(ptr + bytes - count + 1, src.data(), count) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuMemcpyDtoH(dst.data(), ptr + bytes - 3, 4) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuMemcpyHtoD(ptr, reinterpret_cast<void *>(1), 4) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuMemcpyDtoH(reinterpret_cast<void *>(1), ptr, 4) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuMemFree(ptr + 1) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuMemsetD32(ptr + 1, 1, 1) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuMemsetD16(ptr, 1, SIZE_MAX) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuMemsetD8(ptr, 0x1a, 2) == 0);
+  assert(cuMemsetD16Async(ptr + 2, 0x2b3c, 1, CU_STREAM_PER_THREAD) == 0);
+  assert(cuMemsetD32(ptr + 4, 0x4d5e6f70, 1) == 0);
+  u64 word = 0;
+  assert(cuMemcpyDtoH(&word, ptr, sizeof word) == 0 && word == 0x4d5e6f702b3c1a1aULL);
+  assert(cuMemFree(ptr) == 0 && cuMemFree(ptr) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuMemcpy(ptr, reinterpret_cast<CUdeviceptr>(src.data()), 1) == CUDA_ERROR_INVALID_VALUE);
+
+  size_t pitch = 0;
+  assert(cuMemAllocPitch(&ptr, &pitch, 53, 6, 4) == 0 && pitch >= 53);
+  assert(cuMemsetD2D32(ptr, pitch, 0x11223344, 4, 6) == 0);
+  CUDA_MEMCPY2D rows{};
+  rows.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+  rows.srcDevice = ptr;
+  rows.srcPitch = pitch;
+  rows.srcXInBytes = 4;
+  rows.srcY = 2;
+  rows.dstMemoryType = CU_MEMORYTYPE_HOST;
+  rows.dstHost = dst.data();
+  rows.dstPitch = 16;
+  rows.WidthInBytes = 4;
+  rows.Height = 4;
+  assert(cuMemcpy2D(&rows) == 0 && dst[48] == 0x44 && dst[51] == 0x11);
+  rows.Height = 5;
+  assert(cuMemcpy2D(&rows) == CUDA_ERROR_INVALID_VALUE);
+  CUDA_MEMCPY3D cube{};
+  cube.srcMemoryType = CU_MEMORYTYPE_HOST;
+  cube.srcHost = src.data();
+  cube.srcPitch = 8;
+  cube.srcHeight = 3;
+  cube.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+  cube.dstDevice = ptr;
+  cube.dstPitch = pitch;
+  cube.dstHeight = 3;
+  cube.WidthInBytes = 8;
+  cube.Height = 3;
+  cube.Depth = 2;
+  assert(cuMemcpy3D(&cube) == 0);
+  assert(cuMemcpyDtoH(dst.data(), ptr + 5 * pitch, 8) == 0);
+  assert(!memcmp(src.data() + 40, dst.data(), 8));
+  cube.dstZ = SIZE_MAX;
+  assert(cuMemcpy3D(&cube) == CUDA_ERROR_INVALID_VALUE);
+  assert(cuMemFreeAsync(ptr, nullptr) == 0);
+}
+
 void events(CUcontext primary) {
   CUstream stream;
   CUevent start, end;
@@ -224,6 +353,7 @@ int main() {
   std::thread server([&] { Server{}.serve(listener); });
   devices();
   auto primary = contexts();
+  transfers();
   events(primary);
   assert(cuDevicePrimaryCtxRelease(0) == 0);
   assert(cuCtxSynchronize() == CUDA_ERROR_CONTEXT_IS_DESTROYED);
