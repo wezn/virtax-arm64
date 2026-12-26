@@ -54,9 +54,8 @@ inline Bytes unlz4(View in, u64 size) {
   };
   while (at < in.size()) {
     Byte token = byte();
-    auto literals = part(in, at, length(token >> 4));
-    // length() advanced past its own bytes, after at was read above.
-    literals = part(in, at, literals.size());
+    size_t count = length(token >> 4);
+    auto literals = part(in, at, count);
     image(literals.size() <= size - out.size());
     out.insert(out.end(), literals.begin(), literals.end());
     at += literals.size();
@@ -256,6 +255,13 @@ public:
         auto symbol = load<Elf64_Sym>(symtab, index * sizeof(Elf64_Sym));
         auto source = sections.find(symbol.st_shndx);
         if (target == sections.end()) {
+          // Separately compiled code (-rdc=true) can keep the address of a
+          // function, and code moves. Whole programs use table indices. Calls
+          // (R_CUDA_ABS47_34) and return addresses are transient.
+          u64 addend = rela ? load<u64>(entries, at + sizeof r) : 0;
+          if (ELF64_ST_TYPE(symbol.st_info) == STT_FUNC && symbol.st_shndx != SHN_UNDEF &&
+              kind != 0x4b && !addend)
+            obstruct("kernels that take the address of a function");
           if (source != sections.end() && source->second.constant)
             constantPointers = true;
           else if (source != sections.end() && ELF64_ST_TYPE(symbol.st_info) == STT_SECTION)
