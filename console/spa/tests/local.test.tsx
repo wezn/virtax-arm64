@@ -8,24 +8,24 @@ import { Details, Table } from "../src/local/resources";
 const image = { reference: "alpine:3.22", digest: "sha256:abc", command: ["/bin/sh"] };
 const compute: Network = {
   name: "compute", serial: "original", created: 1, cidr: "10.77.1.0/24", gateway: "10.77.1.1",
-  vgpu: true, gpu: false, internet: false, info: null,
+  vgpu: true, virgl: false, gpu: false, internet: false, info: null,
 };
 const matrix = { ...compute, name: "matrix", serial: "second", vgpu: false, gpu: true };
 const machine: Machine = {
   name: "work", created: 2, phase: "paused", address: "10.77.1.2", gateway: compute.gateway,
-  network: compute.name, vgpu: true, cpus: 2, memory_mib: 512, disk: "work", data: null,
+  network: compute.name, vgpu: true, virgl: false, cpus: 2, memory_mib: 512, disk: "work", data: null,
   command: [], image, origin: null,
 };
 const point: Point = {
   name: "saved", created: 3, source: machine.name, image, memory_mib: 512, cpus: 2, allocated: 768 * 1024 ** 2,
-  vgpu: true, gpu_bytes: 128 * 1024 ** 2, disk_mib: 1024, data_mib: null,
+  vgpu: true, virgl: false, gpu_bytes: 128 * 1024 ** 2, virgl_bytes: 0, disk_mib: 1024, data_mib: null,
   network: compute.name, network_serial: compute.serial,
 };
 const inventory: Inventory = {
   networks: [compute, matrix], machines: [machine], points: [point], disks: [],
   node: {
     name: "local", arch: "aarch64", kernel: "6.17", cpus: 8, total_kib: 2 ** 24, available_kib: 2 ** 23,
-    gpu_bridge: true, vgpu: true, egress: false,
+    gpu_bridge: true, vgpu: true, virgl: true, egress: false,
   },
 };
 
@@ -75,6 +75,38 @@ describe("Local GPU access", () => {
       await act(async () => submit().click());
       expect(sent.at(-1)).toMatchObject({ path: "networks", body: { name: "training", vgpu, gpu, internet: false } });
     }
+  });
+
+  test("VirGL starts off, requires vGPU and never outlives it", async () => {
+    await edit({ kind: "networks", action: "create" });
+    input("name").value = "desktop";
+    const click = (name: string) => act(async () => input(name).click());
+    const created = async () => {
+      await act(async () => submit().click());
+      return sent.at(-1)!.body;
+    };
+    expect(input("virgl").disabled).toBe(true);
+    expect(await created()).toMatchObject({ vgpu: false, virgl: false });
+    await click("vgpu");
+    expect(input("virgl").disabled).toBe(false);
+    expect(input("virgl").checked).toBe(false);
+    expect(await created()).toMatchObject({ vgpu: true, virgl: false });
+    await click("virgl");
+    expect(await created()).toMatchObject({ vgpu: true, virgl: true, gpu: false, internet: false });
+    await click("vgpu");
+    expect(input("virgl").checked).toBe(false);
+    expect(input("virgl").disabled).toBe(true);
+    expect(await created()).toMatchObject({ vgpu: false, virgl: false });
+  });
+
+  test("VirGL cannot be selected on a host without it", async () => {
+    await edit({ kind: "networks", action: "create" }, {
+      ...inventory, node: { ...inventory.node, virgl: false },
+    });
+    await act(async () => input("vgpu").click());
+    expect(input("vgpu").checked).toBe(true);
+    expect(input("virgl").disabled).toBe(true);
+    expect(page.textContent).toContain("VirGL graphics is not installed");
   });
 
   test("each GPU option requires its own backend", async () => {
@@ -151,6 +183,42 @@ describe("Local vGPU snapshots", () => {
     await edit(clone, { ...inventory, networks: [matrix], points: [{ ...point, gpu_bytes: 0 }] });
     expect(submit().disabled).toBe(true);
     expect(network().options).toHaveLength(1);
+  });
+
+  test("a VirGL snapshot and a VirGL network only go together", async () => {
+    const desktop = { ...compute, name: "desktop", serial: "third", virgl: true };
+    const graphics = { ...point, virgl: true, virgl_bytes: 4096, network: desktop.name, network_serial: desktop.serial };
+    const networks = [compute, matrix, desktop];
+    const choices = () => [...network().options].map((o) => o.value).filter(Boolean);
+    await edit(clone, { ...inventory, networks, points: [graphics] });
+    expect(choices()).toEqual(["desktop"]);
+    expect(network().value).toBe("desktop");
+    expect(page.textContent).toContain("vGPU network with VirGL");
+    await edit(clone, { ...inventory, networks: [compute, matrix], points: [graphics] });
+    expect(submit().disabled).toBe(true);
+    expect(page.textContent).toContain("Create a vGPU network with VirGL");
+    await edit(clone, { ...inventory, networks, points: [graphics], node: { ...inventory.node, virgl: false } });
+    expect(submit().disabled).toBe(true);
+    expect(page.textContent).toContain("VirGL graphics is not installed");
+    await edit(clone, { ...inventory, networks });
+    expect(choices()).toEqual(["compute"]);
+    await edit(clone, { ...inventory, networks: [desktop] });
+    expect(submit().disabled).toBe(true);
+    expect(page.textContent).toContain("Create a vGPU network without VirGL");
+    await edit(clone, { ...inventory, networks, points: [{ ...point, vgpu: false, gpu_bytes: 0 }] });
+    expect(choices()).toEqual(["compute", "matrix"]);
+  });
+
+  test("VirGL access and state are reported separately from CUDA", async () => {
+    await details("points", { ...inventory, points: [{ ...point, virgl: true, virgl_bytes: 2 * 1024 ** 2 }] });
+    expect(field("vGPU state")).toBe("128 MiB included in host space");
+    expect(field("VirGL state")).toBe("2 MiB included in host space");
+    await details("points");
+    expect(field("VirGL state")).toBe("None");
+    await details("networks", { ...inventory, networks: [{ ...compute, virgl: true }] });
+    expect(field("VirGL graphics")).toBe("Enabled");
+    await details("networks");
+    expect(field("VirGL graphics")).toBe("Off");
   });
 
   test("an ordinary snapshot can still use its original network with an empty serial", async () => {

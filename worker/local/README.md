@@ -97,6 +97,30 @@ Select `trusted` when creating the machine. The worker sets `VIRTAX_VGPU=vsock:2
 
 A snapshot of a machine on a `--vgpu` network includes the backend checkpoint. Restore requires a `--vgpu` network and the saved GPU state. For the same network use `vx-gpu clone SNAPSHOT NAME`. To choose another trusted network, add `--network NETWORK`.
 
+### VirGL graphics
+
+`--virgl` adds a virtio-gpu PCI device to every machine on a trusted `--vgpu` network. Linux applications using Mesa can then render on the host GPU through `/dev/dri`. It is a separate choice when you install and again when you create a network. Other machines keep the same devices and kernel command line.
+
+```sh
+worker/local/install --gpu --virgl --prebuilt
+systemctl --user start virtax-gpu
+vx-gpu network create --name desktop --vgpu --virgl
+```
+
+The installer runs `make -C worker/gpu/virgl install` to stage the `virtax-virgl` helper and its private `libvirglrenderer.so.1` in `bin/`. It adds the running kernel's `virtio-gpu` driver and the modules it depends on to the guest image, as listed by `modprobe --show-depends virtio_gpu`. The API reports `node.virgl` only when all of these are installed. Reinstalling without `--virgl` removes them, and machines on VirGL networks then refuse to start.
+
+Each VMM starts its own helper, which logs to `machines/NAME/vmm.log`. The worker holds a new or restored machine paused until its helper answers. The start fails if it does not. In the guest, only root can open `/dev/dri` unless the image changes its permissions. The image must include Mesa's `virgl` driver.
+
+A snapshot on a VirGL network holds the CUDA state and the VirGL state. If either backend cannot save, the capture fails, no snapshot appears and a running source resumes. The saved PCI devices must match on restore.
+
+| Snapshot | Networks it can restore on |
+| --- | --- |
+| Without GPU state (format 1) | Any network without VirGL |
+| With CUDA state (format 2) | `--vgpu` without `--virgl` |
+| With CUDA and VirGL state (format 3) | `--vgpu --virgl` |
+
+Networks from before this option have no VirGL device. The option cannot be changed on an existing network, so create a new one. Workers from before this option refuse format 3.
+
 ## Optional matrix gateway
 
 Run `vx-local network create --name compute --gpu` to let every guest on a network call one fixed matrix multiplication operation on the host. This network flag grants only the matrix gateway. Run `vx-local gpu NAME` on the host or use the following request inside Alpine.
@@ -115,7 +139,7 @@ Use an `Authorization` header with a Bearer token read from the private `token` 
 | Method and path | Operation |
 | --- | --- |
 | `GET /inventory` | Host, machine, network, disk and snapshot inventory |
-| `POST /networks` | `{"name":"team","gpu":false,"vgpu":false,"internet":false}` |
+| `POST /networks` | `{"name":"team","gpu":false,"vgpu":false,"virgl":false,"internet":false}`. `virgl` requires `vgpu` |
 | `POST /disks` | `{"name":"work","size_mib":512}` with optional `image` |
 | `POST /machines` | `{"name":"test","image":"docker.io/library/alpine:3.22","network":"team","data":"work","command":["/bin/sleep","3600"]}` |
 | `POST /machines/ID/exec` | `{"command":["uname","-m"],"timeout":10}` |
@@ -156,6 +180,8 @@ Run as an ordinary account with existing noninteractive sudo access. The install
 `worker/local/smoke` runs the installed worker in a temporary catalog on a separate loopback port. Use `--control-only` to check authentication, private socket access, disk and network operations without launching a VM or network namespace. The full test downloads Alpine and checks disk persistence, file transfers, live and paused captures, isolated network clones, CPU timers and guest time. The worker running on port 7412 can stay up during this test. To test the GPU profile's worker add `--home "$HOME/infrastructure/virtax-gpu"`. The smoke test's `--gpu` switch exercises the matrix gateway.
 
 Add `--writes` to capture a machine while it repeatedly writes a file to the data disk and its SHA-256 digest to the boot disk. The test checks that the restored process keeps writing, then pauses the writer in the clone and checks the digest. Use `--cpus 1` through `--cpus 8` to check another CPU count. Optional switches exercise outbound HTTPS and the GPU. To check the dashboard, install Playwright and Chromium in your test environment and add `--console`. Set `VIRTAX_TEST_CHROMIUM` to a Chromium executable to use a specific local browser.
+
+`python3 worker/local/tests/test_virgl.py` checks the VirGL options, the VMM environment and the guest image without a VM or a GPU.
 
 ```sh
 worker/local/smoke --control-only

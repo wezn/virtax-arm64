@@ -7,4 +7,16 @@ for module in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport
         /bin/busybox insmod "/kernel/$module.ko"
     fi
 done
+# The worker sets this on the kernel command line of VirGL machines only.
+# A machine without its graphics driver must not come up as if it had one.
+if [ "${VIRTAX_VIRGL:-}" = 1 ]; then
+    if [ ! -f /kernel/virgl ]; then
+        echo "This guest image has no graphics driver. Reinstall with --gpu --virgl."
+        exit 1
+    fi
+    while read -r module; do
+        /bin/busybox insmod "/kernel/$module.ko"
+    done < /kernel/virgl
+fi
+unset VIRTAX_VIRGL
 exec /init/virtax-init --library libvirtax_init.so

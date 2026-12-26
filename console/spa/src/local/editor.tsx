@@ -33,7 +33,12 @@ function Image() {
   );
 }
 export function GpuWarning({ network }: { network?: Network }) {
-  const access = [network?.vgpu && "vGPU", network?.gpu && "the matrix gateway"].filter(Boolean).join(" and ");
+  const access = [
+    network?.vgpu && (network.virgl ? "vGPU with VirGL graphics" : "vGPU"),
+    network?.gpu && "the matrix gateway",
+  ]
+    .filter(Boolean)
+    .join(" and ");
   return (
     <p className="gpu-warning" role="note">
       <TriangleAlert />
@@ -48,7 +53,17 @@ export function GpuWarning({ network }: { network?: Network }) {
 }
 
 function useNetwork(data: Inventory, point?: Point) {
-  const networks = data.networks.filter((n) => (!point?.vgpu || n.vgpu) && (!n.vgpu || data.node.vgpu));
+  // A snapshot fits only a machine with the same PCI devices, so it needs a
+  // VirGL network exactly if it has VirGL state.
+  const networks = data.networks.filter(
+    (n) =>
+      (!point?.vgpu || n.vgpu) &&
+      (!point || n.virgl === point.virgl) &&
+      (!n.vgpu || data.node.vgpu) &&
+      (!n.virgl || data.node.virgl),
+  );
+  const missing = !point ? "" : point.virgl ? " with VirGL" : data.networks.some((n) => n.virgl) ? " without VirGL" : "";
+  const compatible = `${point?.vgpu ? "a vGPU network" : "a network"}${missing}`;
   const [chosen, choose] = useState(() =>
     networks.find((n) =>
       point
@@ -75,6 +90,7 @@ function useNetwork(data: Inventory, point?: Point) {
             <option key={n.name} value={n.name}>
               {n.name} · {n.cidr}
               {n.vgpu ? " · vGPU" : ""}
+              {n.virgl ? " · VirGL" : ""}
               {n.gpu ? " · Matrix gateway" : ""}
               {n.internet ? " · Internet" : ""}
             </option>
@@ -82,8 +98,10 @@ function useNetwork(data: Inventory, point?: Point) {
         </select>
         {point?.vgpu && !data.node.vgpu ? (
           <span className="hint">The vGPU backend is unavailable on this host.</span>
+        ) : point?.virgl && !data.node.virgl ? (
+          <span className="hint">VirGL graphics is not installed on this host.</span>
         ) : !networks.length ? (
-          <span className="hint">{point?.vgpu ? "Create a vGPU network" : "Create a network"} to continue.</span>
+          <span className="hint">Create {compatible} to continue.</span>
         ) : !selected && (chosen || point) ? (
           <span className="hint">The original network is no longer available. Choose a network to continue.</span>
         ) : null}
@@ -177,6 +195,59 @@ function NewDisk() {
     </>
   );
 }
+function NewNetwork({ node }: { node: Inventory["node"] }) {
+  const [vgpu, setVgpu] = useState(false);
+  const [virgl, setVirgl] = useState(false);
+  return (
+    <>
+      <label className="vx-check">
+        <input type="checkbox" name="vgpu" disabled={!node.vgpu} onChange={(e) => setVgpu(e.target.checked)} />{" "}
+        Enable vGPU compute
+      </label>
+      <p className="hint">
+        {node.vgpu
+          ? "Guests can run CUDA kernels on the host GPU."
+          : "The vGPU backend is unavailable on this host."}
+      </p>
+      <label className="vx-check">
+        <input
+          type="checkbox"
+          name="virgl"
+          disabled={!node.virgl || !vgpu}
+          checked={virgl && vgpu}
+          onChange={(e) => setVirgl(e.target.checked)}
+        />{" "}
+        Add a VirGL graphics device
+      </label>
+      <p className="hint">
+        {node.virgl
+          ? "Requires vGPU compute. Mesa applications in the guest render on the host GPU."
+          : "VirGL graphics is not installed on this host."}
+      </p>
+      <label className="vx-check">
+        <input type="checkbox" name="gpu" disabled={!node.gpu_bridge} /> Allow CUDA matrix multiplication
+      </label>
+      <p className="hint">
+        {node.gpu_bridge
+          ? "The fixed matrix gateway works independently of vGPU."
+          : "The CUDA matrix gateway is unavailable on this host."}
+      </p>
+      {(node.vgpu || node.gpu_bridge) && <GpuWarning />}
+      <label className="vx-check">
+        <input type="checkbox" name="internet" disabled={!node.egress} /> Allow outbound internet access
+      </label>
+      <p className="hint">
+        Machines on this network can reach each other and the gateway. Enable internet access only for guests
+        you trust.
+      </p>
+      {!node.egress && (
+        <p className="hint">
+          Run <code>worker/local/prepare-egress</code> on the host to install outbound networking.
+        </p>
+      )}
+    </>
+  );
+}
 export function Editor({
   edit,
   data,
@@ -232,7 +303,13 @@ export function Editor({
     const attachment = selected && { network: selected.name, network_serial: selected.serial };
     const image = value("image") || undefined;
     const newBody = {
-      networks: { name, gpu: f.has("gpu"), vgpu: f.has("vgpu"), internet: f.has("internet") },
+      networks: {
+        name,
+        gpu: f.has("gpu"),
+        vgpu: f.has("vgpu"),
+        virgl: f.has("vgpu") && f.has("virgl"),
+        internet: f.has("internet"),
+      },
       disks: { name, size_mib: +value("size"), image },
       machines: {
         name,
@@ -308,14 +385,17 @@ export function Editor({
           )}
           {action === "capture" && (
             <p>
-              Save memory, CPU state{source?.vgpu && ", vGPU state"} and a copy of each disk for <b>{id}</b>.
+              Save memory, CPU state{source?.vgpu && ", vGPU state"}
+              {source?.virgl && ", VirGL state"} and a copy of each disk for <b>{id}</b>.
               A running machine pauses during the copy.
             </p>
           )}
           {action === "clone" && (
             <p>
               Start an independent copy of <b>{id}</b> with its own disks and IP address. Saved processes, files and
-              credentials are copied too.{point?.vgpu && " Restoring the saved vGPU state requires a vGPU network."}
+              credentials are copied too.
+              {point?.vgpu &&
+                ` Restoring the saved vGPU state requires a vGPU network${point.virgl ? " with VirGL" : ""}.`}
             </p>
           )}
           {naming && (
@@ -341,39 +421,7 @@ export function Editor({
           {point && field}
           {newMachine && <NewMachine data={data} network={field} />}
           {action === "create" && kind === "disks" && <NewDisk />}
-          {action === "create" && kind === "networks" && (
-            <>
-              <label className="vx-check">
-                <input type="checkbox" name="vgpu" disabled={!data.node.vgpu} /> Enable vGPU compute
-              </label>
-              <p className="hint">
-                {data.node.vgpu
-                  ? "Guests can run CUDA kernels on the host GPU."
-                  : "The vGPU backend is unavailable on this host."}
-              </p>
-              <label className="vx-check">
-                <input type="checkbox" name="gpu" disabled={!data.node.gpu_bridge} /> Allow CUDA matrix multiplication
-              </label>
-              <p className="hint">
-                {data.node.gpu_bridge
-                  ? "The fixed matrix gateway works independently of vGPU."
-                  : "The CUDA matrix gateway is unavailable on this host."}
-              </p>
-              {(data.node.vgpu || data.node.gpu_bridge) && <GpuWarning />}
-              <label className="vx-check">
-                <input type="checkbox" name="internet" disabled={!data.node.egress} /> Allow outbound internet access
-              </label>
-              <p className="hint">
-                Machines on this network can reach each other and the gateway. Enable internet access only for guests
-                you trust.
-              </p>
-              {!data.node.egress && (
-                <p className="hint">
-                  Run <code>worker/local/prepare-egress</code> on the host to install outbound networking.
-                </p>
-              )}
-            </>
-          )}
+          {action === "create" && kind === "networks" && <NewNetwork node={data.node} />}
           {error && (
             <p role="alert" className="problem">
               {error}

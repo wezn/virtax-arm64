@@ -18,6 +18,7 @@ export type Machine = Resource & {
   gateway: string;
   network: string;
   vgpu: boolean;
+  virgl: boolean;
   device?: Device | null;
   cpus: number;
   memory_mib: number;
@@ -36,6 +37,7 @@ export type Network = Resource & {
   gateway: string;
   gpu: boolean;
   vgpu: boolean;
+  virgl: boolean;
   internet: boolean;
   info: null | { device: string | null; jobs: number; internet: boolean; machines: string[] };
 };
@@ -46,7 +48,9 @@ export type Point = Resource & {
   cpus: number;
   allocated: number;
   vgpu: boolean;
+  virgl: boolean;
   gpu_bytes: number;
+  virgl_bytes: number;
   disk_mib: number;
   data_mib: number | null;
   network: string;
@@ -66,6 +70,7 @@ export type Inventory = {
     available_kib: number;
     gpu_bridge: boolean;
     vgpu: boolean;
+    virgl: boolean;
     egress: boolean;
   };
 };

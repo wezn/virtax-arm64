@@ -145,6 +145,7 @@ pub(super) async fn summary(store: &Catalog) -> Result<Value> {
         value["address"] = net.ip(m.host).into();
         value["gateway"] = net.ip(1).into();
         value["vgpu"] = net.vgpu.into();
+        value["virgl"] = net.virgl.into();
         if net.vgpu && matches!(phase, "running" | "paused") {
             value["device"] = super::gpu::stats(&store.dir("machines", &m.name)?)
                 .await
@@ -196,6 +197,7 @@ pub(super) async fn summary(store: &Catalog) -> Result<Value> {
             "gateway": net.ip(1),
             "gpu": net.gpu,
             "vgpu": net.vgpu,
+            "virgl": net.virgl,
             "internet": net.internet,
             "created": net.created,
             "info": info,
@@ -204,15 +206,24 @@ pub(super) async fn summary(store: &Catalog) -> Result<Value> {
     let mut points = Vec::new();
     for p in list::<Point>(&store.home.join("points"))? {
         let dir = store.dir("points", &p.name)?;
-        let bytes: u64 = ["boot.ext4", "data.ext4", "ram.raw", "state.bin", "gpu.bin"]
-            .iter()
-            .map(|f| allocated(&dir.join(f)))
-            .sum();
+        let bytes: u64 = [
+            "boot.ext4",
+            "data.ext4",
+            "ram.raw",
+            "state.bin",
+            "gpu.bin",
+            "virgl.bin",
+        ]
+        .iter()
+        .map(|f| allocated(&dir.join(f)))
+        .sum();
         points.push(json!({
             "name": p.name,
             "source": p.machine.name,
-            "vgpu": p.format == super::gpu::FORMAT,
+            "vgpu": matches!(p.format, super::gpu::FORMAT | super::gpu::VIRGL_FORMAT),
+            "virgl": p.format == super::gpu::VIRGL_FORMAT,
             "gpu_bytes": allocated(&dir.join("gpu.bin")),
+            "virgl_bytes": allocated(&dir.join("virgl.bin")),
             "created": p.created,
             "memory_mib": p.machine.memory_mib,
             "cpus": p.machine.cpus,
@@ -250,6 +261,7 @@ pub(super) async fn summary(store: &Catalog) -> Result<Value> {
             "available_kib": kib("MemAvailable:"),
             "gpu_bridge": store.home.join("bin/libvirtax-gpu.so").is_file(),
             "vgpu": store.has_vgpu(),
+            "virgl": store.has_virgl(),
             "egress": store.has_egress(),
         }
     }))
@@ -296,6 +308,8 @@ struct NewNetwork {
     #[serde(default)]
     vgpu: bool,
     #[serde(default)]
+    virgl: bool,
+    #[serde(default)]
     internet: bool,
 }
 async fn network(State(state): State<Shared>, Json(req): Json<NewNetwork>) -> Reply {
@@ -308,7 +322,8 @@ async fn network(State(state): State<Shared>, Json(req): Json<NewNetwork>) -> Re
             !req.internet || store.has_egress(),
             "outbound networking is not installed"
         );
-        let network = store.add_network_with_device(&req.name, req.gpu, req.internet, req.vgpu)?;
+        let network =
+            store.add_network_with_device(&req.name, req.gpu, req.internet, req.vgpu, req.virgl)?;
         Ok(json!(network))
     })
     .await

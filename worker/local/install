@@ -6,9 +6,11 @@ umask 077
 here=$(dirname "$(realpath "$0")")
 cd "$here/../.."
 usage() {
-    echo "Usage: worker/local/install [--gpu] [--prebuilt]"
+    echo "Usage: worker/local/install [--gpu [--virgl]] [--prebuilt]"
     echo "  --gpu       Install the separate vx-gpu profile with native CUDA support."
     echo "              Use --vgpu networks for trusted guest code only."
+    echo "  --virgl     Also install the VirGL helper and guest graphics driver."
+    echo "              Networks opt in with --vgpu --virgl."
     echo "  --prebuilt  Use the existing worker, guest, client and console build."
 }
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
@@ -18,14 +20,22 @@ fi
 profile=virtax
 service=virtax-local
 command=vx-local
-if [[ ${1:-} == --gpu ]]; then
-    profile=virtax-gpu
-    service=virtax-gpu
-    command=vx-gpu
-    shift
-fi
-if (( $# > 1 )) || [[ $# == 1 && $1 != --prebuilt ]]; then
-    usage >&2
+virgl=
+prebuilt=
+for option in "$@"; do
+    case "$option" in
+        --gpu)
+            profile=virtax-gpu
+            service=virtax-gpu
+            command=vx-gpu
+            ;;
+        --virgl) virgl=--virgl ;;
+        --prebuilt) prebuilt=1 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+if [[ -n $virgl && $profile != virtax-gpu ]]; then
+    echo "--virgl requires --gpu." >&2
     exit 2
 fi
 home=$HOME/infrastructure/$profile
@@ -53,7 +63,7 @@ fi
 if systemctl --user is-active --quiet "$service"; then
     fail "Stop the local service before upgrading. Stop or snapshot running guests first."
 fi
-if (( $# == 0 )); then "$here/build"; fi
+if [[ -z $prebuilt ]]; then "$here/build"; fi
 [[ -s "$spa/local.html" && -d "$spa/assets" ]] || fail "Build the ARM64 console first."
 kernel=/boot/vmlinuz-$(uname -r)
 sudo -n test -r "$kernel" || fail "Noninteractive sudo is required to read the installed kernel and start isolated networks."
@@ -77,6 +87,11 @@ if [[ $profile == virtax-gpu ]]; then
         fail "The GPU build did not stage the backend, keeper and guest bundle."
     sed -i 's/vx-local/vx-gpu/g;s/virtax-local/virtax-gpu/g' "$stage/bin/$command"
 fi
+if [[ -n $virgl ]]; then
+    make -C worker/gpu/virgl install DESTDIR="$stage/bin"
+    [[ -x "$stage/bin/virtax-virgl" && -s "$stage/bin/libvirglrenderer.so.1" ]] ||
+        fail "The VirGL build did not stage its helper and renderer library."
+fi
 if [[ -f /usr/local/cuda/include/cublas_v2.h ]]; then
     g++ -std=c++17 -fPIC -shared -O2 -I/usr/local/cuda/include -L/usr/local/cuda/lib64 \
         -Wl,-rpath,/usr/local/cuda/lib64 "$here/gpu.cc" -o "$stage/bin/libvirtax-gpu.so" -lcudart -lcublas
@@ -90,7 +105,9 @@ else
     mv "$stage/kernel" "$stage/guest/Image"
 fi
 [[ $(dd if="$stage/guest/Image" bs=1 skip=56 count=4 status=none) == ARMd ]] || fail "Expected a gzip or uncompressed ARM64 Linux Image."
-"$here/prepare-guest" "$out" "$stage/guest/initramfs.cpio"
+"$here/prepare-guest" "$out" "$stage/guest/initramfs.cpio" ${virgl:+"$virgl"}
+# The worker offers VirGL only with a guest image which has the driver.
+if [[ -n $virgl ]]; then uname -r > "$stage/guest/virgl"; fi
 uname -r > "$stage/guest/version"
 cp -r "$spa/assets" "$stage/console/"
 cp "$spa/local.html" "$stage/console/index.html"
