@@ -459,6 +459,12 @@ EGLSurface eglCreateWindowSurface(EGLDisplay, EGLConfig, EGLNativeWindowType, co
 EGLSurface eglCreatePixmapSurface(EGLDisplay, EGLConfig, EGLNativePixmapType, const EGLint *) {
   return failedHandle(EGL_BAD_MATCH);
 }
+EGLSurface eglCreatePlatformWindowSurfaceEXT(EGLDisplay, EGLConfig, void *, const EGLint *) {
+  return failedHandle(EGL_BAD_MATCH);
+}
+EGLSurface eglCreatePlatformPixmapSurfaceEXT(EGLDisplay, EGLConfig, void *, const EGLint *) {
+  return failedHandle(EGL_BAD_MATCH);
+}
 EGLSurface eglCreatePbufferFromClientBuffer(EGLDisplay, EGLenum, EGLClientBuffer, EGLConfig,
                                             const EGLint *) {
   return failedHandle(EGL_BAD_MATCH);
@@ -476,7 +482,7 @@ EGLBoolean eglWaitNative(EGLint) { return fail(EGL_BAD_PARAMETER); }
 __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *name) {
   if (!name)
     return nullptr;
-    // A closed list also works when libEGL itself was dlopen'ed RTLD_LOCAL.
+  // A closed list also works when libEGL itself was dlopen'ed RTLD_LOCAL.
 #define PROC(symbol)                                                                               \
   if (std::strcmp(name, #symbol) == 0)                                                             \
     return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(symbol);

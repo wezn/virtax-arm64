@@ -97,3 +97,10 @@ $(BUILD)/transfers: tests/transfers.cpp examples/pbuffer.hpp | $(BUILD)
 test-transfers: $(BUILD)/transfers harness
 	$(BUILD)/transfers
 	$(BUILD)/run $(BUILD) replay $(BUILD)/transfers
+
+.PHONY: test-egl
+$(BUILD)/egl: tests/egl.cpp procedures.inc | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@ -ldl
+test-egl: $(BUILD)/egl harness
+	env -u VX_TEST_FD LD_LIBRARY_PATH=$(GUEST):$(BUILD)/test $(BUILD)/egl offline
+	$(BUILD)/run $(BUILD) replay $(BUILD)/egl
