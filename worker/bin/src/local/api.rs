@@ -1,5 +1,5 @@
 use super::{
-    Create, Service,
+    Create, Service, archive,
     catalog::{Catalog, Disk, Network, Point, allocated, list, name},
     run,
 };
@@ -66,6 +66,8 @@ pub fn router(service: Shared) -> Router {
         .route("/machines/{id}/capture", post(capture))
         .route("/machines/{id}/{action}", post(action))
         .route("/points/{id}/clone", post(clone))
+        .route("/points/{id}/archive", get(export_point))
+        .route("/points/{id}/import/{network}", post(import_point))
         .route("/{kind}/{id}", delete(remove))
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(middleware::from_fn_with_state(service.clone(), auth));
@@ -405,6 +407,21 @@ async fn clone(
         Ok(json!({"name":id}))
     })
     .await
+}
+async fn export_point(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+) -> Result<Response, Error> {
+    let body = archive::export(state, id).await?;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], body).into_response())
+}
+async fn import_point(
+    State(state): State<Shared>,
+    Path((id, network)): Path<(String, String)>,
+    body: Body,
+) -> Reply {
+    archive::import(state, id.clone(), network, body).await?;
+    Ok(Json(json!({"name": id})))
 }
 async fn remove(State(state): State<Shared>, Path((kind, id)): Path<(String, String)>) -> Reply {
     mutate(state, move |store| async move {

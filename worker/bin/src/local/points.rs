@@ -12,7 +12,7 @@ use std::{
 };
 use tokio::time::timeout;
 
-fn kernel() -> Result<String> {
+pub(super) fn kernel() -> Result<String> {
     Ok(fs::read_to_string("/proc/sys/kernel/osrelease")?
         .trim()
         .to_owned())
