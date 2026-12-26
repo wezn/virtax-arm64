@@ -27,12 +27,16 @@ int main() {
   expect("cuGetProcAddress", 12000, "cuGetProcAddress_v2");
   expect("cuDeviceGetUuid", 11030, "cuDeviceGetUuid");
   expect("cuDeviceGetUuid", 11040, "cuDeviceGetUuid_v2");
+  expect("cuDeviceCanAccessPeer", 4000, "cuDeviceCanAccessPeer");
   expect("cuCtxCreate", 11030, "cuCtxCreate_v2");
   expect("cuCtxCreate", 11040, "cuCtxCreate_v3");
   expect("cuCtxCreate", 12050, "cuCtxCreate_v4");
   expect("cuCtxGetDevice", 12080, "cuCtxGetDevice");
   expect("cuCtxGetDevice", 13000, "cuCtxGetDevice_v2");
   expect("cuCtxSynchronize", 13000, "cuCtxSynchronize_v2");
+  expect("cuCtxRecordEvent", 12050, "cuCtxRecordEvent");
+  expect("cuCtxWaitEvent", 12050, "cuCtxWaitEvent");
+  expect("cuStreamGetGreenCtx", 12040, "cuStreamGetGreenCtx", 2);
   expect("cuStreamGetCtx", 12040, "cuStreamGetCtx_ptsz", 2);
   expect("cuStreamGetCtx", 12050, "cuStreamGetCtx_v2_ptsz", 2);
   expect("cuEventElapsedTime", 12080, "cuEventElapsedTime_v2");

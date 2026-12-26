@@ -294,6 +294,15 @@ CUresult cuDeviceGet(CUdevice *out, int ordinal) {
   });
 }
 
+CUresult cuDeviceCanAccessPeer(int *out, CUdevice dev, CUdevice peer) {
+  return guarded([&] {
+    device(dev);
+    device(peer);
+    require(out);
+    *out = 0; // A session exposes a single device, with no peer devices.
+  });
+}
+
 CUresult cuDeviceGetName(char *name, int len, CUdevice dev) {
   return guarded([&] { copyName(name, len, info(dev).name); });
 }
@@ -596,6 +605,13 @@ CUcontext streamOwner(CUstream stream) {
       return owner;
   throw CUDA_ERROR_INVALID_HANDLE;
 }
+
+Context &eventOwner(CUevent event) {
+  for (auto &[owner, ctx] : initialized().contexts)
+    if (ctx.events.contains(event))
+      return ctx;
+  throw CUDA_ERROR_INVALID_HANDLE;
+}
 } // namespace
 
 extern "C" {
@@ -653,6 +669,10 @@ CUresult cuStreamGetCtx(CUstream stream, CUcontext *out) {
   return cuStreamGetCtx_v2(stream, out, nullptr);
 }
 
+CUresult cuStreamGetGreenCtx(CUstream stream, CUgreenCtx *out) {
+  return cuStreamGetCtx_v2(stream, nullptr, out);
+}
+
 CUresult cuStreamGetDevice(CUstream stream, CUdevice *dev) {
   return guarded([&] {
     require(dev);
@@ -671,7 +691,8 @@ CUresult cuStreamIsCapturing(CUstream stream, CUstreamCaptureStatus *status) {
 
 CUresult cuStreamSynchronize(CUstream stream) {
   return guarded([&] {
-    command(Op::StreamSync, Packet{}.put(context().streamId(stream)));
+    auto &ctx = context(streamOwner(stream));
+    command(Op::StreamSync, Packet{}.put(ctx.streamId(stream)));
   });
 }
 
@@ -681,8 +702,8 @@ CUresult cuStreamQuery(CUstream stream) { return cuStreamSynchronize(stream); }
 
 CUresult cuStreamDestroy_v2(CUstream stream) {
   return guarded([&] {
-    auto &ctx = context();
-    require(ctx.streams.contains(stream), CUDA_ERROR_INVALID_HANDLE);
+    require(id(stream) > 2, CUDA_ERROR_INVALID_HANDLE);
+    auto &ctx = context(streamOwner(stream));
     command(Op::StreamDrop, Packet{}.put(id(stream)));
     ctx.streams.erase(stream);
   });
@@ -702,7 +723,7 @@ CUresult cuEventCreate(CUevent *out, unsigned flags) {
 
 CUresult cuEventRecordWithFlags(CUevent event, CUstream stream, unsigned flags) {
   return guarded([&] {
-    auto &ctx = context();
+    auto &ctx = context(streamOwner(stream));
     require(!flags);
     command(Op::Record, Packet{}.put(ctx.eventId(event)).put(ctx.streamId(stream)));
   });
@@ -714,15 +735,37 @@ CUresult cuEventRecord(CUevent event, CUstream stream) {
 
 CUresult cuStreamWaitEvent(CUstream stream, CUevent event, unsigned flags) {
   return guarded([&] {
-    auto &ctx = context();
+    auto &ctx = context(streamOwner(stream));
     require(!flags);
-    command(Op::Wait, Packet{}.put(ctx.streamId(stream)).put(ctx.eventId(event)));
+    eventOwner(event); // Waiting across contexts is legal.
+    command(Op::Wait, Packet{}.put(ctx.streamId(stream)).put(id(event)));
   });
 }
 
 CUresult cuEventSynchronize(CUevent event) {
   return guarded([&] {
-    command(Op::EventSync, Packet{}.put(context().eventId(event)));
+    eventOwner(event);
+    command(Op::EventSync, Packet{}.put(id(event)));
+  });
+}
+
+CUresult cuCtxRecordEvent(CUcontext ctx, CUevent event) {
+  return guarded([&] {
+    require(ctx, CUDA_ERROR_INVALID_CONTEXT);
+    auto recorded = context(ctx).eventId(event);
+    // A default-stream record alone would miss nonblocking streams.
+    command(Op::Sync);
+    command(Op::Record, Packet{}.put(recorded).put(0));
+  });
+}
+
+CUresult cuCtxWaitEvent(CUcontext ctx, CUevent event) {
+  return guarded([&] {
+    require(ctx, CUDA_ERROR_INVALID_CONTEXT);
+    context(ctx);
+    eventOwner(event);
+    // Wait while holding the session lock so every later stream observes it.
+    command(Op::EventSync, Packet{}.put(id(event)));
   });
 }
 
@@ -730,7 +773,7 @@ CUresult cuEventQuery(CUevent event) { return cuEventSynchronize(event); }
 
 CUresult cuEventElapsedTime_v2(float *ms, CUevent start, CUevent end) {
   return guarded([&] {
-    auto &ctx = context();
+    auto &ctx = eventOwner(start);
     require(ms);
     Packet p;
     p.put(ctx.eventId(start)).put(ctx.eventId(end));
@@ -742,8 +785,8 @@ CUresult cuEventElapsedTime_v2(float *ms, CUevent start, CUevent end) {
 
 CUresult cuEventDestroy_v2(CUevent event) {
   return guarded([&] {
-    auto &ctx = context();
-    command(Op::EventDrop, Packet{}.put(ctx.eventId(event)));
+    auto &ctx = eventOwner(event);
+    command(Op::EventDrop, Packet{}.put(id(event)));
     ctx.events.erase(event);
   });
 }

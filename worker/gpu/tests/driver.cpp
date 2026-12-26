@@ -185,7 +185,10 @@ struct Server {
       break;
     }
     case Op::Wait:
-      assert(r.get() == streamId && r.get() == startId);
+      if (auto s = r.get(); s == streamId)
+        assert(r.get() == startId);
+      else
+        assert(!s && r.get() == endId);
       break;
     case Op::EventSync:
       assert(r.get() == endId);
@@ -259,6 +262,8 @@ void devices() {
   assert(cuDeviceGetCount(&count) == 0 && count == 1);
   assert(cuDeviceGet(&device, 1) == CUDA_ERROR_INVALID_DEVICE);
   assert(cuDeviceGet(&device, 0) == 0 && device == 0);
+  assert(cuDeviceCanAccessPeer(&count, 0, 0) == 0 && !count);
+  assert(cuDeviceCanAccessPeer(&count, 0, 1) == CUDA_ERROR_INVALID_DEVICE);
   assert(cuDeviceGetAttribute(&count, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, 0) == 0);
   assert(count == 1024);
   assert(cuDeviceGetAttribute(&count, CU_DEVICE_ATTRIBUTE_MAX, 0) == CUDA_ERROR_INVALID_VALUE);
@@ -483,17 +488,29 @@ void events(CUcontext primary) {
   CUcontext ctx;
   assert(cuStreamGetFlags(stream, &flags) == 0 && flags == CU_STREAM_NON_BLOCKING);
   assert(cuStreamGetPriority(stream, &priority) == 0 && priority == -2);
+  CUgreenCtx green = reinterpret_cast<CUgreenCtx>(1);
+  assert(cuStreamGetGreenCtx(stream, &green) == 0 && !green);
+  assert(cuCtxRecordEvent(nullptr, start) == CUDA_ERROR_INVALID_CONTEXT);
+  assert(cuCtxWaitEvent(nullptr, end) == CUDA_ERROR_INVALID_CONTEXT);
   assert(cuCtxSetCurrent(nullptr) == 0);
   assert(cuStreamGetCtx(stream, &ctx) == 0 && ctx == primary);
-  assert(cuCtxSetCurrent(primary) == 0);
-  assert(cuEventRecord(start, CU_STREAM_LEGACY) == 0);
+  assert(cuCtxRecordEvent(primary, start) == 0);
   assert(cuStreamWaitEvent(stream, start, 0) == 0);
   assert(cuEventRecord(end, stream) == 0);
   assert(cuEventQuery(end) == 0 && cuStreamSynchronize(stream) == 0);
+  CUcontext other;
+  assert(cuCtxCreate(&other, nullptr, 0, 0) == 0);
+  assert(cuCtxRecordEvent(other, start) == CUDA_ERROR_INVALID_HANDLE);
+  assert(cuEventRecord(start, nullptr) == CUDA_ERROR_INVALID_HANDLE);
+  assert(cuCtxWaitEvent(other, end) == 0);
+  assert(cuStreamWaitEvent(CU_STREAM_PER_THREAD, end, 0) == 0);
   float ms = 0;
   assert(cuEventElapsedTime(&ms, start, end) == 0 && ms == 3.25f);
   assert(cuStreamDestroy(reinterpret_cast<CUstream>(end)) == CUDA_ERROR_INVALID_HANDLE);
   assert(cuEventDestroy(end) == 0 && cuEventRecord(end, stream) == CUDA_ERROR_INVALID_HANDLE);
+  assert(cuCtxDestroy(other) == 0);
+  assert(cuCtxSetCurrent(primary) == 0);
+  assert(cuEventRecord(start, CU_STREAM_LEGACY) == 0);
   // Leave the other two resources alive to test context cleanup.
 }
 } // namespace
