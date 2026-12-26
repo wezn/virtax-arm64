@@ -149,6 +149,16 @@ struct Attribute {
   // A guest pointer only on the guest, or a byte offset in a bound buffer.
   uintptr_t pointer = 0;
 
+  bool detached = false;
+
+  void detach(GLuint id) {
+    if (id && buffer == id) {
+      buffer = 0;
+      // Keep the old offset queryable. Never interpret it as a client address.
+      detached = true;
+    }
+  }
+
   u64 bytes(u64 vertices) const {
     u32 width = componentBytes(type) * size;
     return vertices ? (vertices - 1) * (stride ? stride : width) + width : 0;

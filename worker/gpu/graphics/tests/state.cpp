@@ -217,9 +217,46 @@ int main() {
   require(glIsProgram(p), "current program retained");
   glUseProgram(0);
   require(!glIsProgram(p), "unused deleted program released");
-  glDeleteFramebuffers(1, &fbo);
+  // Deleting an object attached to an *unbound* FBO releases the public
+  // name. The attachment survives, even if NVIDIA reuses the native name.
   glDeleteTextures(2, textures);
   glDeleteRenderbuffers(1, &depth);
+  GLuint replacement, color;
+  glGenTextures(1, &replacement);
+  glBindTexture(GL_TEXTURE_2D, replacement);
+  glGenRenderbuffers(1, &color);
+  glBindRenderbuffer(GL_RENDERBUFFER, color);
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  target.present();
+  glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &value);
+  require(value == GLint(textures[0]), "retained color attachment name");
+  glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                                        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &value);
+  require(value == GLint(depth) && capture() == changed, "retained attachments");
+  for (GLenum internal : {GL_RGBA4, GL_RGB565, GL_RGB5_A1}) {
+    glRenderbufferStorage(GL_RENDERBUFFER, internal, W, H);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color);
+    require(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "color buffer");
+    glClearColor(.25f, .5f, .75f, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    GLenum format = integer(GL_IMPLEMENTATION_COLOR_READ_FORMAT);
+    GLenum type = integer(GL_IMPLEMENTATION_COLOR_READ_TYPE);
+    std::array<GLubyte, 48> packed;
+    packed.fill(0x42);
+    glReadPixels(0, 0, 3, 3, format, type, packed.data());
+    require(glGetError() == GL_NO_ERROR && packed.back() == 0x42,
+            "preferred read format with padding");
+    require(std::fwrite(packed.data(), 1, packed.size(), stdout) == packed.size(), "packed pixels");
+  }
+  glDeleteFramebuffers(1, &fbo);
+  glDeleteRenderbuffers(1, &color);
+  glDeleteTextures(1, &replacement);
+  glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, reinterpret_cast<void *>(8));
   glDeleteBuffers(2, buffers);
+  glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &value);
+  glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+  require(!value && ptr == reinterpret_cast<void *>(8), "released attribute binding");
   require(glGetError() == GL_NO_ERROR, "cleanup");
 }

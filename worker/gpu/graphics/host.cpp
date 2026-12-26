@@ -152,7 +152,22 @@ struct Name {
   GLuint real;
   bool deleted = false;
   Bytes bytes; // Buffer contents for bounds checks and indexed client arrays.
+  // A deleted texture/renderbuffer may remain attached to a non-current
+  // framebuffer, even after the driver reuses its native name.
+  std::array<GLuint, 3> attachments{};
 };
+size_t attachmentIndex(GLenum attachment) {
+  switch (attachment) {
+  case GL_COLOR_ATTACHMENT0:
+    return 0;
+  case GL_DEPTH_ATTACHMENT:
+    return 1;
+  case GL_STENCIL_ATTACHMENT:
+    return 2;
+  default:
+    throw Fault{GL_INVALID_ENUM};
+  }
+}
 struct Entry {
   Bytes request, result;
 };
@@ -162,7 +177,7 @@ struct Context::State {
   Target target;
   std::string driver;
   std::unordered_map<GLuint, Name> names;
-  GLuint next = 1, array = 0, element = 0;
+  GLuint next = 1, array = 0, element = 0, framebuffer = 0;
   size_t bufferBytes = 0;
   std::array<Attribute, MaxAttributes> attributes;
   u32 pack = 4, unpack = 4;
@@ -342,6 +357,8 @@ void Context::State::objects(Cmd cmd, Reader &in, Packet &out) {
     case Kind::Framebuffer:
       check(target == GL_FRAMEBUFFER, GL_INVALID_ENUM);
       glBindFramebuffer(target, name);
+      checkDriver();
+      framebuffer = id;
       break;
     case Kind::Renderbuffer:
       check(target == GL_RENDERBUFFER, GL_INVALID_ENUM);
@@ -374,6 +391,8 @@ void Context::State::objects(Cmd cmd, Reader &in, Packet &out) {
           array = 0;
         if (id == element)
           element = 0;
+        for (auto &attribute : attributes)
+          attribute.detach(id);
         bufferBytes -= it->second.bytes.size();
         break;
       case Kind::Texture:
@@ -381,6 +400,8 @@ void Context::State::objects(Cmd cmd, Reader &in, Packet &out) {
         break;
       case Kind::Framebuffer:
         glDeleteFramebuffers(1, &name);
+        if (framebuffer == id)
+          framebuffer = 0;
         break;
       case Kind::Renderbuffer:
         glDeleteRenderbuffers(1, &name);
@@ -391,6 +412,11 @@ void Context::State::objects(Cmd cmd, Reader &in, Packet &out) {
       case Kind::Program:
         glDeleteProgram(name);
         break;
+      }
+      if (framebuffer && (kind == Kind::Texture || kind == Kind::Renderbuffer)) {
+        for (auto &slot : lookup(Kind::Framebuffer, framebuffer).attachments)
+          if (slot == id)
+            slot = 0;
       }
       if (single) {
         it->second.deleted = true;
@@ -772,6 +798,7 @@ void Context::State::draw(Cmd cmd, Reader &in, Packet &out) {
     const auto &a = attributes[i];
     if (!a.enabled)
       continue;
+    check(!a.detached, GL_INVALID_OPERATION);
     u64 size = a.bytes(vertices);
     if (a.buffer) {
       const auto &buffer = lookup(Kind::Buffer, a.buffer).bytes;
@@ -818,8 +845,16 @@ void Context::State::images(Cmd cmd, Reader &in, Packet &out) {
   if (cmd == Cmd::ReadPixels) {
     auto [x, y, w, h, format, type] = words<6>(in);
     check(h <= MaxDimension && w <= MaxDimension);
-    check(format == GL_RGBA && type == GL_UNSIGNED_BYTE, GL_INVALID_OPERATION);
+    check(format == GL_RGBA || format == GL_RGB, GL_INVALID_ENUM);
     size_t size = rows(w, format, type, pack).bytes(h);
+    if (format != GL_RGBA || type != GL_UNSIGNED_BYTE) {
+      GLint preferredFormat = 0, preferredType = 0;
+      glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT, &preferredFormat);
+      glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_TYPE, &preferredType);
+      checkDriver();
+      check(format == GLenum(preferredFormat) && type == GLenum(preferredType),
+            GL_INVALID_OPERATION);
+    }
     check(size <= Transfer, GL_OUT_OF_MEMORY);
     out.data.resize(size);
     glReadPixels(x, y, w, h, format, type, out.data.data());
@@ -900,6 +935,8 @@ void Context::State::images(Cmd cmd, Reader &in, Packet &out) {
   case Cmd::AttachTexture: {
     check(target == GL_FRAMEBUFFER, GL_INVALID_ENUM);
     GLenum attachment = in.u(), type = in.u();
+    auto slot = attachmentIndex(attachment);
+    check(framebuffer != 0, GL_INVALID_OPERATION);
     GLuint id = in.u();
     if (cmd == Cmd::AttachTexture) {
       auto [level] = words<1>(in);
@@ -908,6 +945,8 @@ void Context::State::images(Cmd cmd, Reader &in, Packet &out) {
       in.end();
       glFramebufferRenderbuffer(target, attachment, type, real(Kind::Renderbuffer, id));
     }
+    checkDriver();
+    lookup(Kind::Framebuffer, framebuffer).attachments[slot] = id;
     break;
   }
   case Cmd::RenderbufferStorage: {
@@ -928,13 +967,13 @@ void Context::State::images(Cmd cmd, Reader &in, Packet &out) {
   case Cmd::GetAttachment: {
     auto [attachment, key] = words<2>(in);
     check(target == GL_FRAMEBUFFER, GL_INVALID_ENUM);
+    auto slot = attachmentIndex(attachment);
+    check(framebuffer != 0, GL_INVALID_OPERATION);
     glGetFramebufferAttachmentParameteriv(target, attachment, key, &value);
     checkDriver();
     if (key == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME && value) {
-      GLint type = 0;
-      glGetFramebufferAttachmentParameteriv(target, attachment,
-                                            GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
-      value = guest(type == GL_TEXTURE ? Kind::Texture : Kind::Renderbuffer, value);
+      value = lookup(Kind::Framebuffer, framebuffer).attachments[slot];
+      check(value != 0, GL_INVALID_OPERATION);
     }
     out.u(value);
     break;
@@ -1106,7 +1145,7 @@ void Context::State::query(Cmd cmd, Reader &in, Packet &out) {
     value = element;
     break;
   case GL_FRAMEBUFFER_BINDING:
-    value = binding(Kind::Framebuffer);
+    value = framebuffer;
     break;
   case GL_RENDERBUFFER_BINDING:
     value = binding(Kind::Renderbuffer);

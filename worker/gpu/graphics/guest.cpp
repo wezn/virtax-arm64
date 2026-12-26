@@ -133,6 +133,8 @@ void removeNames(Kind kind, GLsizei n, const GLuint *ids) {
           gl.array = 0;
         if (gl.element == ids[i])
           gl.element = 0;
+        for (auto &attribute : gl.attributes)
+          attribute.detach(ids[i]);
       }
     }
   });
@@ -468,7 +470,7 @@ void draw(GLenum mode, GLsizei count, u32 firstOrType, const void *indices, bool
     for (const auto &a : gl.attributes) {
       if (!vertices || !a.enabled || a.buffer)
         continue;
-      check(a.pointer != 0, GL_INVALID_OPERATION);
+      check(!a.detached && a.pointer != 0, GL_INVALID_OPERATION);
       u64 size = a.bytes(vertices);
       check(size <= Transfer - total, GL_OUT_OF_MEMORY);
       request.raw(reinterpret_cast<const void *>(a.pointer), size);
@@ -582,7 +584,7 @@ void glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum 
   invoke([&] {
     check(w >= 0 && u32(w) <= MaxDimension && h >= 0 && u32(h) <= MaxDimension &&
           y <= INT32_MAX - h);
-    check(format == GL_RGBA && type == GL_UNSIGNED_BYTE, GL_INVALID_OPERATION);
+    check(format == GL_RGBA || format == GL_RGB, GL_INVALID_ENUM);
     auto layout = rows(w, format, type, gl.pack);
     check(data || !w || !h);
     auto pixels = static_cast<Byte *>(data);
