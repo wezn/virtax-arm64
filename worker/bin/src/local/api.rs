@@ -198,6 +198,7 @@ pub(super) async fn summary(store: &Catalog) -> Result<Value> {
             "gpu": net.gpu,
             "vgpu": net.vgpu,
             "virgl": net.virgl,
+            "vgpu_memory_mib": net.vgpu.then(|| super::gpu::saved_limit(net.vgpu_memory_mib)),
             "internet": net.internet,
             "created": net.created,
             "info": info,
@@ -205,6 +206,7 @@ pub(super) async fn summary(store: &Catalog) -> Result<Value> {
     }
     let mut points = Vec::new();
     for p in list::<Point>(&store.home.join("points"))? {
+        let vgpu = matches!(p.format, super::gpu::FORMAT | super::gpu::VIRGL_FORMAT);
         let dir = store.dir("points", &p.name)?;
         let bytes: u64 = [
             "boot.ext4",
@@ -220,8 +222,9 @@ pub(super) async fn summary(store: &Catalog) -> Result<Value> {
         points.push(json!({
             "name": p.name,
             "source": p.machine.name,
-            "vgpu": matches!(p.format, super::gpu::FORMAT | super::gpu::VIRGL_FORMAT),
+            "vgpu": vgpu,
             "virgl": p.format == super::gpu::VIRGL_FORMAT,
+            "vgpu_memory_mib": vgpu.then(|| super::gpu::saved_limit(p.vgpu_memory_mib)),
             "gpu_bytes": allocated(&dir.join("gpu.bin")),
             "virgl_bytes": allocated(&dir.join("virgl.bin")),
             "created": p.created,
@@ -309,6 +312,7 @@ struct NewNetwork {
     vgpu: bool,
     #[serde(default)]
     virgl: bool,
+    vgpu_memory_mib: Option<u64>,
     #[serde(default)]
     internet: bool,
 }
@@ -322,8 +326,14 @@ async fn network(State(state): State<Shared>, Json(req): Json<NewNetwork>) -> Re
             !req.internet || store.has_egress(),
             "outbound networking is not installed"
         );
-        let network =
-            store.add_network_with_device(&req.name, req.gpu, req.internet, req.vgpu, req.virgl)?;
+        let network = store.add_network_with_device(
+            &req.name,
+            req.gpu,
+            req.internet,
+            req.vgpu,
+            req.virgl,
+            req.vgpu_memory_mib,
+        )?;
         Ok(json!(network))
     })
     .await

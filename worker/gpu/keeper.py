@@ -118,12 +118,13 @@ class Backend:
         self.channel = None
         self.child = None
 
-    async def start(self, home, directory):
+    async def start(self, home, directory, limit_mib=8192):
+        """The limit bounds the VM's CUDA memory, not its other GPU use."""
         self.channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.pool.attach(self.channel)
         try:
             with peer, (directory / 'gpu.log').open('wb') as log:
-                args = [home / 'bin/virtax-gpud', '--pool', str(peer.fileno())]
+                args = [home / 'bin/virtax-gpud', '--pool', str(peer.fileno()), '--limit-mib', str(limit_mib)]
                 if (directory / 'pending.bin').is_file() and (directory / 'gpu.required').is_file():
                     args += ['--restore', 'gpu.restore']
                 self.child = await asyncio.create_subprocess_exec(

@@ -8,9 +8,9 @@ import { Details, Table } from "../src/local/resources";
 const image = { reference: "alpine:3.22", digest: "sha256:abc", command: ["/bin/sh"] };
 const compute: Network = {
   name: "compute", serial: "original", created: 1, cidr: "10.77.1.0/24", gateway: "10.77.1.1",
-  vgpu: true, virgl: false, gpu: false, internet: false, info: null,
+  vgpu: true, virgl: false, vgpu_memory_mib: 8192, gpu: false, internet: false, info: null,
 };
-const matrix = { ...compute, name: "matrix", serial: "second", vgpu: false, gpu: true };
+const matrix = { ...compute, name: "matrix", serial: "second", vgpu: false, vgpu_memory_mib: null, gpu: true };
 const machine: Machine = {
   name: "work", created: 2, phase: "paused", address: "10.77.1.2", gateway: compute.gateway,
   network: compute.name, vgpu: true, virgl: false, cpus: 2, memory_mib: 512, disk: "work", data: null,
@@ -18,7 +18,7 @@ const machine: Machine = {
 };
 const point: Point = {
   name: "saved", created: 3, source: machine.name, image, memory_mib: 512, cpus: 2, allocated: 768 * 1024 ** 2,
-  vgpu: true, virgl: false, gpu_bytes: 128 * 1024 ** 2, virgl_bytes: 0, disk_mib: 1024, data_mib: null,
+  vgpu: true, virgl: false, vgpu_memory_mib: 8192, gpu_bytes: 128 * 1024 ** 2, virgl_bytes: 0, disk_mib: 1024, data_mib: null,
   network: compute.name, network_serial: compute.serial,
 };
 const inventory: Inventory = {
@@ -97,6 +97,27 @@ describe("Local GPU access", () => {
     expect(input("virgl").checked).toBe(false);
     expect(input("virgl").disabled).toBe(true);
     expect(await created()).toMatchObject({ vgpu: false, virgl: false });
+  });
+
+  test("the CUDA limit defaults to 8 GiB and is only sent with vGPU", async () => {
+    await edit({ kind: "networks", action: "create" });
+    input("name").value = "limited";
+    const limit = input("vgpu_memory_mib");
+    const created = async () => {
+      await act(async () => submit().click());
+      return sent.at(-1)!.body as { vgpu_memory_mib?: number };
+    };
+    expect(limit.disabled).toBe(true);
+    expect((await created()).vgpu_memory_mib).toBeUndefined();
+    await act(async () => input("vgpu").click());
+    expect(limit.disabled).toBe(false);
+    expect([limit.min, limit.max, limit.step]).toEqual(["2", "8192", "2"]);
+    expect(page.textContent).toContain("VirGL graphics and other GPU memory are not included");
+    expect((await created()).vgpu_memory_mib).toBe(8192);
+    limit.value = "4096";
+    expect((await created()).vgpu_memory_mib).toBe(4096);
+    await act(async () => input("vgpu").click());
+    expect((await created()).vgpu_memory_mib).toBeUndefined();
   });
 
   test("VirGL cannot be selected on a host without it", async () => {
@@ -205,8 +226,27 @@ describe("Local vGPU snapshots", () => {
     await edit(clone, { ...inventory, networks: [desktop] });
     expect(submit().disabled).toBe(true);
     expect(page.textContent).toContain("Create a vGPU network without VirGL");
-    await edit(clone, { ...inventory, networks, points: [{ ...point, vgpu: false, gpu_bytes: 0 }] });
+    await edit(clone, { ...inventory, networks, points: [{ ...point, vgpu: false, vgpu_memory_mib: null, gpu_bytes: 0 }] });
     expect(choices()).toEqual(["compute", "matrix"]);
+  });
+
+  test("a snapshot is never offered a network with a smaller CUDA limit", async () => {
+    const small = { ...compute, name: "small", serial: "third", vgpu_memory_mib: 4096 };
+    const choices = () => [...network().options].map((o) => o.value).filter(Boolean);
+    await edit(clone, { ...inventory, networks: [small, compute, matrix] });
+    expect(choices()).toEqual(["compute"]);
+    expect(page.textContent).toContain("a CUDA limit of at least 8 GiB");
+    await edit(clone, { ...inventory, networks: [small] });
+    expect(submit().disabled).toBe(true);
+    expect(page.textContent).toContain("Create a vGPU network (CUDA limit 8 GiB or more)");
+    await edit(clone, { ...inventory, networks: [small, compute], points: [{ ...point, vgpu_memory_mib: 4096 }] });
+    expect(choices()).toEqual(["small", "compute"]);
+    await details("points");
+    expect(field("CUDA limit")).toBe("8 GiB");
+    await details("networks", { ...inventory, networks: [small] });
+    expect(field("CUDA limit per machine")).toBe("4 GiB");
+    await details("networks", { ...inventory, networks: [matrix] });
+    expect(field("CUDA limit per machine")).toBe("—");
   });
 
   test("VirGL access and state are reported separately from CUDA", async () => {
