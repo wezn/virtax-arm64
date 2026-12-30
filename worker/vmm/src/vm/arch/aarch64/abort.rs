@@ -3,8 +3,8 @@
 //!
 //! A machine's kernel cleans the data cache of a page it maps to run (DC CVAU)
 //! unless the processor says it need not (CTR_EL0's IDC). Run on a page of the
-//! read-only assets that is not yet mapped at stage 2, the instruction faults
-//! (IC IVAU there does not); KVM takes a cache maintenance abort as
+//! read-only assets that is not yet mapped at stage 2, the instruction can fault.
+//! KVM takes a cache maintenance abort as
 //! a write, a write to a read-only slot as an access to emulate, and has no
 //! syndrome to emulate it with: without the vmm's asking, KVM_RUN fails with
 //! ENOSYS and the machine ends. The assets are never written, so there is
@@ -125,6 +125,7 @@ mod on_kvm {
     /// SCTLR_EL1's M, C and I.
     const PAGING: u64 = 1 | 1 << 2 | 1 << 12;
     const DC_CVAU_X1: u32 = 0xd50b_7b21;
+    const DC_CVAC_X1: u32 = 0xd50b_7a21;
     const IC_IVAU_X1: u32 = 0xd50b_7521;
     const DC_ZVA_X1: u32 = 0xd50b_7421;
     const LDP_X3_X4_X2: u32 = 0xa940_1043;
@@ -277,8 +278,10 @@ mod on_kvm {
     #[test]
     #[ignore = "needs /dev/kvm on an arm64 host"]
     fn unasked_kvm_fails_a_cache_maintenance_on_the_readonly_assets_with_enosys() {
+        // Use a clean to the point of coherency. On GB10 (CTR_EL0.IDC=1)
+        // a clean to the point of unification can complete without a fault.
         assert_eq!(
-            run(&mut machine(DC_CVAU_X1, false)),
+            run(&mut machine(DC_CVAC_X1, false)),
             Err(format!("KVM_RUN: errno {}", libc::ENOSYS))
         );
     }
@@ -286,11 +289,17 @@ mod on_kvm {
     #[test]
     #[ignore = "needs /dev/kvm on an arm64 host"]
     fn cache_maintenance_on_the_readonly_assets_is_stepped_over_and_the_machine_goes_on() {
-        assert_eq!(run(&mut machine(DC_CVAU_X1, true)), Ok(1));
-        // IC IVAU on an untouched page of the slot does not fault where this was tried; were a processor's to, it would be
-        // stepped over the same.
-        let ic = run(&mut machine(IC_IVAU_X1, true));
-        assert!(matches!(ic, Ok(0 | 1)), "{ic:?}");
+        assert_eq!(run(&mut machine(DC_CVAC_X1, true)), Ok(1));
+        // Processors differ on whether these instructions fault. Require
+        // exactly one step for each that unasked KVM failed to emulate.
+        for instruction in [DC_CVAU_X1, IC_IVAU_X1] {
+            let expected = match run(&mut machine(instruction, false)) {
+                Ok(0) => 0,
+                Err(error) if error == format!("KVM_RUN: errno {}", libc::ENOSYS) => 1,
+                other => panic!("unexpected result for {instruction:#x}: {other:?}"),
+            };
+            assert_eq!(run(&mut machine(instruction, true)), Ok(expected));
+        }
     }
 
     #[test]

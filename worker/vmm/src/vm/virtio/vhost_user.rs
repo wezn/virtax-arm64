@@ -1362,7 +1362,7 @@ mod tests {
     type Asked = Arc<Mutex<Vec<(u32, Option<u64>)>>>;
 
     /// A storage server's backend that keeps its requests in flight in a
-    /// region it gives (a new memfd for each GET_INFLIGHT_FD), and refuses
+    /// region it gives (a new file for each GET_INFLIGHT_FD), and refuses
     /// every SET_INFLIGHT_FD when `refusing`.
     fn serve_inflight_refusing(stream: UnixStream, asked: Asked, refusing: bool) {
         serve_inflight_settling(stream, asked, refusing, Duration::ZERO);
@@ -1545,6 +1545,9 @@ mod tests {
             "got, set, then the device: {first:?}"
         );
         let region = set_region(&first);
+        // Keep the inode allocated through the comparison below. A filesystem
+        // may reuse it as soon as reset drops the block's last descriptor.
+        let _original = block.region.as_ref().unwrap().file.try_clone().unwrap();
 
         let (again, serving) = joined(&mut block);
         block
