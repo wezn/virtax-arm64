@@ -6205,6 +6205,7 @@ dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
+ "libloading",
  "linux-loader",
  "nix 0.32.0",
  "opentelemetry",

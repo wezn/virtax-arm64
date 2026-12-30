@@ -73,6 +73,7 @@ fn device() -> (Gpu, GuestMemoryMmap, TempDir) {
         renderer: Arc::new(Mutex::new(renderer)),
         endings: tokio::sync::mpsc::unbounded_channel().0,
         worker: None,
+        venus: false,
     };
     (gpu, memory, dir)
 }
@@ -350,4 +351,33 @@ fn gpu_is_absent_by_default_and_requires_both_host_settings() {
     assert!(configure(None, None).unwrap().is_none());
     assert!(configure(Some("/bin/helper".into()), None).is_err());
     assert!(configure(None, Some("/machine".into())).is_err());
+}
+
+#[test]
+fn venus_requires_a_new_guest_and_advertises_an_extra_capset_only_when_enabled() {
+    let (mut gpu, memory, dir) = device();
+    assert_eq!(gpu.shared_memory(), None);
+    let ordinary = gpu.features();
+    assert_eq!(ordinary & venus::FEATURES, 0);
+    gpu.venus = true;
+    assert_eq!(gpu.features(), ordinary | venus::FEATURES);
+    assert_eq!(gpu.shared_memory(), Some((1, 1 << 30)));
+    let mut count = [0; 4];
+    gpu.read_config(12, &mut count);
+    assert_eq!(u32::from_le_bytes(count), 3);
+    let state = saved::Device {
+        device_config: CONFIG.to_vec(),
+        ..Default::default()
+    };
+    assert!(gpu.restore_more(&state).is_err());
+    assert!(
+        gpu.activate(Activation {
+            activated: Activated::AfterPause,
+            memory,
+            features: ordinary,
+            queues: vec![None, None],
+        })
+        .is_err()
+    );
+    assert_eq!(fs::read(dir.path().join("ops")).unwrap(), [0]);
 }

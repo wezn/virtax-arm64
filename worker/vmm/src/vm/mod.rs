@@ -1023,7 +1023,7 @@ impl Built {
             )?;
         }
 
-        if let Some(gpu) = virtio::gpu::Gpu::configured(backing, &guest, &endings)? {
+        if let Some(gpu) = virtio::gpu::Gpu::configured(backing, &guest, &endings, &kvm, &vm)? {
             add(
                 Label {
                     kind: saved::Kind::Gpu,

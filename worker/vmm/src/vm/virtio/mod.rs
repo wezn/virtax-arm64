@@ -48,6 +48,9 @@ const NOTIFY_MULTIPLIER: u32 = 4;
 const TABLE: u64 = 0x4000;
 const PENDING: u64 = 0x5000;
 const BAR_SIZE: u64 = 0x8000;
+// The common virtio registers occupy BAR0/1. A backend can request one
+// additional 64-bit shared memory BAR for mappings managed through KVM.
+const SHM_BAR: usize = pci::BAR0 + 8;
 
 pub struct Interrupt {
     msix: Arc<Msix>,
@@ -172,6 +175,12 @@ pub trait Backend: Send {
     fn queues(&self) -> u16;
     fn queue_size(&self) -> u16;
     fn read_config(&self, offset: u64, data: &mut [u8]);
+    fn shared_memory(&self) -> Option<(u8, u64)> {
+        None
+    }
+    fn locate_shared_memory(&mut self, _base: u64) -> anyhow::Result<()> {
+        anyhow::bail!("unexpected shared memory window")
+    }
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()>;
     fn quiesce(&mut self) -> anyhow::Result<Positions>;
     /// Tells the device's threads to stop and lets go of its queues: what
@@ -419,6 +428,9 @@ impl Transport {
                 Some(NOTIFY_MULTIPLIER),
             ),
         );
+        if let Some((id, size)) = backend.shared_memory() {
+            shared_memory_bar(&mut config, &windows, id, size)?;
+        }
         let mut express = vec![0u8; 0x3a];
         express[0..2].copy_from_slice(&(2u16 | (9 << 4)).to_le_bytes());
         config.capability(pci::CAPABILITY_EXPRESS, &express);
@@ -662,6 +674,13 @@ impl Transport {
         let queues = self
             .queues_from(activated, positions)
             .map_err(Unstarted::Queues)?;
+        if let Some((_, size)) = self.backend.shared_memory() {
+            let base =
+                shared_memory_base(&self.config, &self.windows, size).map_err(Unstarted::Queues)?;
+            self.backend
+                .locate_shared_memory(base)
+                .map_err(Unstarted::Backend)?;
+        }
         self.backend
             .activate(Activation {
                 activated,
@@ -924,6 +943,11 @@ impl Transport {
     }
 
     pub fn save(&mut self) -> anyhow::Result<saved::Device> {
+        anyhow::ensure!(
+            self.backend.shared_memory().is_none(),
+            "cannot snapshot {} with live host-visible GPU mappings",
+            self.label.shown()
+        );
         self.quiesce()?;
         let held = self.held.as_deref().unwrap_or_default();
         let queues = self
@@ -1104,6 +1128,51 @@ fn vector(value: u64, count: u16) -> u16 {
     }
 }
 
+fn shared_memory_bar(
+    config: &mut Config,
+    windows: &Windows,
+    id: u8,
+    size: u64,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        size.is_power_of_two() && size >= 4096,
+        "invalid shared memory size"
+    );
+    let mask = !(size - 1);
+    let base = windows
+        .0
+        .iter()
+        .rev()
+        .find_map(|&(at, len)| {
+            let base = at.checked_add(len)?.checked_sub(size)? & mask;
+            (base >= at && base >= (1 << 32)).then_some(base)
+        })
+        .context("no high PCI window for shared memory")?;
+    config.set32(SHM_BAR, base as u32 | 0xc); // prefetchable 64-bit BAR
+    config.set32(SHM_BAR + 4, (base >> 32) as u32);
+    config.writable(SHM_BAR, &mask.to_le_bytes());
+
+    // virtio_pci_cap64: cfg_type SHARED_MEMORY_CFG, BAR2, zero offset.
+    let mut body = vendor(8, 0, size, None);
+    body[0] = 24;
+    body[2] = 2;
+    body[3] = id;
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&((size >> 32) as u32).to_le_bytes());
+    config.capability(pci::CAPABILITY_VENDOR, &body);
+    Ok(())
+}
+
+fn shared_memory_base(config: &Config, windows: &Windows, size: u64) -> anyhow::Result<u64> {
+    let base =
+        (u64::from(config.get32(SHM_BAR + 4)) << 32) | u64::from(config.get32(SHM_BAR) & !0xf);
+    anyhow::ensure!(
+        base >= (1 << 32) && base.is_multiple_of(size) && windows.hold(base, size),
+        "invalid host-visible GPU BAR"
+    );
+    Ok(base)
+}
+
 fn vendor(kind: u8, offset: u64, size: u64, multiplier: Option<u32>) -> Vec<u8> {
     let length: u8 = if multiplier.is_some() { 20 } else { 16 };
     let mut body = vec![length, kind, 0, 0, 0, 0];
@@ -1172,6 +1241,15 @@ impl Function for Transport {
     }
 
     fn config_write(&mut self, offset: usize, data: &[u8]) {
+        // A running device may have live KVM slots at the assigned BAR.
+        // Only allow relocation before activation or after a device reset.
+        if self.begun
+            && self.backend.shared_memory().is_some()
+            && offset < SHM_BAR + 8
+            && offset + data.len() > SHM_BAR
+        {
+            return;
+        }
         self.config.write(offset, data);
         let control = self.msix_at + 2;
         if offset < control + 2 && offset + data.len() > control {

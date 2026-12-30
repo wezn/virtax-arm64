@@ -2,12 +2,14 @@
 //! synchronous renderer, which keeps its contexts while the CPUs are paused.
 
 mod renderer;
+mod venus;
 
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::ensure;
+use kvm_ioctls::{Kvm, VmFd};
 use tokio::sync::mpsc::UnboundedSender;
 use virtio_bindings::virtio_gpu::{VIRTIO_GPU_F_VIRGL, virtio_gpu_ctrl_hdr};
 use virtio_queue::desc::split::Descriptor;
@@ -33,6 +35,7 @@ pub struct Gpu {
     renderer: Arc<Mutex<Renderer>>,
     endings: UnboundedSender<vm::Ending>,
     worker: Option<Worker>,
+    venus: bool,
 }
 
 impl Gpu {
@@ -40,8 +43,22 @@ impl Gpu {
         backing: &Backing,
         memory: &GuestMemoryMmap,
         endings: &UnboundedSender<vm::Ending>,
+        kvm: &Kvm,
+        vm: &Arc<VmFd>,
     ) -> anyhow::Result<Option<Self>> {
-        Ok(Renderer::configured(backing, memory)?.map(|renderer| Self {
+        let server = std::env::var_os("VIRTAX_VENUS_SERVER");
+        let Some(mut renderer) = Renderer::configured(backing, memory)? else {
+            ensure!(server.is_none(), "Venus requires a configured VirGL device");
+            return Ok(None);
+        };
+        if let Some(server) = server {
+            // RAM occupies slots 0..num_regions, followed by optional assets.
+            let first = u32::try_from(memory.num_regions() + 1)?;
+            let end = u32::try_from(kvm.get_nr_memslots())?;
+            renderer.venus = Some(venus::Venus::new(server.as_ref(), vm.clone(), first..end)?);
+        }
+        Ok(Some(Self {
+            venus: renderer.venus.is_some(),
             renderer: Arc::new(Mutex::new(renderer)),
             endings: endings.clone(),
             worker: None,
@@ -59,7 +76,22 @@ impl Backend for Gpu {
     }
 
     fn features(&self) -> u64 {
-        VERSION_1 | RING_EVENT_IDX | (1 << VIRTIO_GPU_F_VIRGL)
+        VERSION_1
+            | RING_EVENT_IDX
+            | (1 << VIRTIO_GPU_F_VIRGL)
+            | if self.venus { venus::FEATURES } else { 0 }
+    }
+
+    fn shared_memory(&self) -> Option<(u8, u64)> {
+        self.venus.then_some((1, venus::WINDOW_SIZE))
+    }
+
+    fn locate_shared_memory(&mut self, base: u64) -> anyhow::Result<()> {
+        lock(&self.renderer)
+            .venus
+            .as_mut()
+            .expect("Venus backend")
+            .locate(base)
     }
 
     fn queues(&self) -> u16 {
@@ -72,7 +104,11 @@ impl Backend for Gpu {
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
         data.fill(0);
-        if let Some(source) = CONFIG.get(offset as usize..) {
+        let mut config = CONFIG;
+        if self.venus {
+            config[12] = 3;
+        }
+        if let Some(source) = config.get(offset as usize..) {
             let count = source.len().min(data.len());
             data[..count].copy_from_slice(&source[..count]);
         }
@@ -80,6 +116,12 @@ impl Backend for Gpu {
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
         ensure!(self.worker.is_none(), "GPU queues already running");
+        if self.venus {
+            ensure!(
+                activation.features & venus::FEATURES == venus::FEATURES,
+                "Venus requires blob and context support"
+            );
+        }
         lock(&self.renderer).check()?;
         let stop = Stop::new()?;
         let stopping = stop.clone();
@@ -91,6 +133,7 @@ impl Backend for Gpu {
                 let mut renderer = lock(&renderer);
                 let result = run(&mut renderer, activation, &stopping);
                 if let Err(error) = &result {
+                    tracing::error!(error = %format!("{error:#}"), "GPU queues failed");
                     renderer.failed = true;
                     let _ =
                         endings.send(vm::Ending::Crash(format!("GPU queues failed: {error:#}")));
@@ -139,7 +182,7 @@ impl Backend for Gpu {
 
     fn restore_more(&mut self, device: &saved::Device) -> anyhow::Result<()> {
         ensure!(
-            device.device_config.starts_with(&CONFIG),
+            !self.venus && device.device_config.starts_with(&CONFIG),
             "incompatible saved GPU configuration"
         );
         lock(&self.renderer).call(Op::Restore, &[])?;

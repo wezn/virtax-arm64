@@ -31,6 +31,7 @@ pub(super) struct Renderer {
     child: Child,
     pub socket: UnixStream,
     pub failed: bool,
+    pub(super) venus: Option<super::venus::Venus>,
 }
 
 impl Drop for Renderer {
@@ -104,6 +105,7 @@ impl Renderer {
             child,
             socket,
             failed: false,
+            venus: None,
         };
         renderer.call(Op::Hello, &hello)?;
         Ok(renderer)
@@ -114,6 +116,9 @@ impl Renderer {
         if let Some(status) = self.child.try_wait()? {
             anyhow::bail!("the virgl renderer exited with {status}");
         }
+        if let Some(venus) = &mut self.venus {
+            venus.check()?;
+        }
         Ok(())
     }
 
@@ -121,8 +126,18 @@ impl Renderer {
         ensure!(!self.failed, "the virgl renderer failed");
         // Never reuse the stream or checkpoint after an incomplete exchange.
         self.failed = true;
-        let reply = exchange(&mut self.socket, op, payload)
-            .with_context(|| format!("virgl {op:?} failed"))?;
+        let mut standard = |bytes: &[u8]| {
+            exchange(&mut self.socket, op, bytes).with_context(|| format!("virgl {op:?} failed"))
+        };
+        let reply = match (&mut self.venus, op) {
+            (Some(venus), Op::Control) => venus.control(payload, standard)?,
+            (Some(venus), Op::Reset) => {
+                venus.reset()?;
+                standard(payload)?
+            }
+            (Some(_), Op::Restore) => anyhow::bail!("cannot restore Vulkan state"),
+            _ => standard(payload)?,
+        };
         self.failed = false;
         Ok(reply)
     }

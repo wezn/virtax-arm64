@@ -1101,3 +1101,40 @@ fn a_block_its_driver_could_not_start_for_want_of_its_link_starts_once_the_link_
     assert!(!Function::unjoined(&device) && !device.lost());
     assert_eq!(activated.load(Ordering::SeqCst), 3);
 }
+
+#[test]
+fn shared_memory_has_a_separate_probeable_64_bit_pci_bar() {
+    let mut config = Config::new(&Identity {
+        vendor: 0x1af4,
+        device: 0x1050,
+        revision: 1,
+        class: 0x03_8000,
+        subsystem_vendor: 0x1af4,
+        subsystem: 0x40,
+    });
+    let gib = 1_u64 << 30;
+    let low = Windows(vec![(gib, 2 * gib)]);
+    let windows = Windows(vec![(gib, 2 * gib), (8 * gib, 4 * gib)]);
+    assert!(shared_memory_bar(&mut config, &low, 1, gib).is_err());
+    for bad in [0, 1024, gib - 1, 8 * gib] {
+        assert!(shared_memory_bar(&mut config, &windows, 1, bad).is_err());
+    }
+    shared_memory_bar(&mut config, &windows, 1, gib).unwrap();
+    assert_eq!(
+        shared_memory_base(&config, &windows, gib).unwrap(),
+        11 * gib
+    );
+    assert_eq!(&config.bytes()[0x40..0x48], &[9, 0, 24, 8, 2, 1, 0, 0]);
+    assert_eq!(config.get32(0x48), 0);
+    assert_eq!(config.get32(0x4c), gib as u32);
+    assert_eq!(config.get32(0x50), 0);
+    assert_eq!(config.get32(0x54), 0);
+    config.write(SHM_BAR, &[0xff; 8]);
+    assert_eq!(config.get32(SHM_BAR), 0xc000_000c);
+    assert_eq!(config.get32(SHM_BAR + 4), u32::MAX);
+    assert!(shared_memory_base(&config, &windows, gib).is_err());
+    config.write(SHM_BAR, &(9 * gib + 4096).to_le_bytes());
+    assert_eq!(shared_memory_base(&config, &windows, gib).unwrap(), 9 * gib);
+    config.write(SHM_BAR, &gib.to_le_bytes());
+    assert!(shared_memory_base(&config, &windows, gib).is_err());
+}
