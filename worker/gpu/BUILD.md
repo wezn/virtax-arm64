@@ -8,6 +8,13 @@ This directory builds two things for Linux ARM64.
   PyTorch's own convolution kernels in place of cuDNN. The bundle contains no NVIDIA
   driver or library files.
 
+The local keeper passes `--defer-context` to `virtax-gpud` for networks with
+a monitor. The backend's `gpu.ctrl` information reply includes `cuda_context`.
+It stays false during display-only operation and becomes true when a guest
+opens a session or a saved session needs restoration. The backend retains
+that context until exit. This option leaves the checkpoint format and the
+guest protocol unchanged.
+
 **Use this for trusted guests only.** A guest on a `--vgpu` network submits native GPU work to
 the host. See [protocol.md](protocol.md).
 

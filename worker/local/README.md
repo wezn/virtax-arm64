@@ -179,6 +179,16 @@ Networks from before this option have no VirGL device. The option cannot be chan
 
 ### Watch a guest on the virtual monitor
 
+On a display network, VirGL draws the monitor in its own process. The vGPU
+backend checks the driver and device at boot and waits for a guest GPU session
+before retaining a CUDA context. Inspecting the backend or saving and cloning
+an empty session table leaves that context unallocated. The first guest GPU
+session can still fail if the host has run out of GPU memory.
+
+A snapshot with an open GPU session restores its context and synchronizes
+before the machine resumes, even when the session has no mapped pages.
+Networks without a monitor retain a CUDA context at startup as before.
+
 With the VirGL installation above, create a network with a connected monitor.
 
 ```sh

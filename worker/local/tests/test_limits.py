@@ -57,6 +57,15 @@ class Backend(local.Temporary):
         args = self.launch(vgpu=True, vgpu_memory_mib=4096)
         self.assertEqual(args[2:], ["--limit-mib", "4096", "--restore", "gpu.restore"])
 
+    def test_only_display_networks_defer_the_cuda_context(self):
+        local.script(self.home / "bin/virtax-virgl", "")
+        (self.home / "bin/libvirglrenderer.so.1").touch()
+        for display in (True, False):
+            args = self.launch(vgpu=True, virgl=True, display=display, vgpu_memory_mib=256)
+            self.assertEqual(args.count("--defer-context"), int(display))
+            self.assertEqual(args[args.index("--limit-mib") + 1], "256")
+        self.assertNotIn("--defer-context", self.launch(vgpu=True))
+
     def test_a_damaged_setting_never_starts_a_backend(self):
         for value in (0, -2, 1, 3, 8194, True, 4096.0, "4096", "2 --pool 0", [2]):
             with self.subTest(value), self.assertRaisesRegex(ValueError, "invalid CUDA memory limit"):
