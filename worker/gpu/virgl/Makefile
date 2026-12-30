@@ -103,3 +103,13 @@ $(VENUS)/.ready: venus/build.sh
 	touch $@
 venus-info: venus-deps
 	bash venus/run.sh $(VENUS) $(VENUS)/usr/bin/vulkaninfo --summary
+
+.PHONY: test-venus
+$(VENUS)/%.h: venus/triangle.% $(VENUS)/.ready
+	$(VENUS)/usr/bin/glslangValidator -V --vn $* -o $@ $<
+$(VENUS)/verify.h: venus/verify.frag $(VENUS)/.ready
+	$(VENUS)/usr/bin/glslangValidator -V --vn verify -o $@ $<
+$(VENUS)/triangle: venus/triangle.c $(VENUS)/vert.h $(VENUS)/frag.h $(VENUS)/verify.h
+	$(CC) -std=c11 -Wall -Wextra -Werror -I$(VENUS)/usr/include -I$(VENUS) $< -l:libvulkan.so.1 -o $@
+test-venus: $(VENUS)/triangle
+	bash venus/run.sh $(VENUS) $<

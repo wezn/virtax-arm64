@@ -223,3 +223,44 @@ as slow. `PIGLIT_STEP=1` runs every shader test, which takes many hours.
 issues the virtio-gpu requests that Linux would, with every buffer scattered
 over two RAM regions. It does not cover the guest's kernel driver, the VMM's
 queues or a VM snapshot.
+
+## Vulkan development on GB10
+
+The experimental Venus target runs a Mesa Vulkan client and a separate NVIDIA
+renderer on the same Linux host. They communicate through a private vtest Unix
+socket. This exercises the Venus wire protocol without a VM, a display, or a
+running Virtax worker. It is for trusted local testing only.
+
+On Ubuntu 24.04 ARM64, use a host with the NVIDIA and Mesa virtio Vulkan
+ICDs, the runtime libraries above, a C compiler, dpkg-dev, pkg-config, curl,
+Python 3 and Ninja. From the repository root, run
+
+```sh
+make -C worker/gpu/virgl venus-info
+make -C worker/gpu/virgl test-venus
+```
+
+The first build downloads and extracts Ubuntu packages and a checksum-pinned
+virglrenderer 1.0.0 source archive under `.build/venus-lab`. It compiles a
+private render server with two build jobs. Neither target installs files or
+changes the default helper. Each invocation starts its own temporary server.
+The test deliberately rejects native Vulkan, software rendering and non-NVIDIA
+devices. It renders an RGBA8 coordinate pattern into a 64 × 64 image. A second
+shader reads it as an input attachment and discards mismatched pixels. Precise
+occlusion queries must report 4096 matches, 403 inside a 31 × 13 rectangle and
+zero when the expected red channel is deliberately wrong.
+
+### Current limits
+
+- With driver 580.173.02 on GB10, the packaged server loaded the NVIDIA driver
+  before forking and device creation in the child failed. The private build
+  defers that load to the child. Mesa 25.2.8 reported Vulkan 1.2 via Venus.
+- The vtest server rejected opaque file descriptors for mapped feedback buffers.
+  The client disables Mesa fence and query feedback for these tests. It still
+  submits real GPU work, waits on a fence and reads the query results.
+  This exercises device-local images. It leaves CPU mapping and presentation
+  untested.
+- The VM still advertises only VirGL and VirGL2. Before exposing Venus to a
+  guest, implement context selection, blob resources, guest-visible mappings,
+  per-context fence completion and a policy for unsupported snapshots.
+  A separate presentation path is needed for streaming rendered frames.

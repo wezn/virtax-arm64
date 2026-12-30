@@ -184,3 +184,6 @@ an opaque file descriptor shared between two logical devices on the host.
 This probe does not enable guest Vulkan or implement Vulkan snapshots.
 On the GB10 with driver 580.173.02 the coherent buffer check passed.
 The driver did not advertise DMA-BUF or sync FD support in this test.
+
+For a hardware-backed Venus rendering test over a private local socket, see
+[Vulkan development on GB10](virgl/README.md#vulkan-development-on-gb10).
