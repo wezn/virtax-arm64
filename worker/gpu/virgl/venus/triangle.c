@@ -1,8 +1,12 @@
 // Offscreen rasterization. The optional mapped-buffer check is for a VM, not vtest.
+#include <errno.h>
+#include <spawn.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <vulkan/vulkan.h>
 #include "vert.h"
 #include "frag.h"
@@ -34,10 +38,67 @@ static VkShaderModule shader(VkDevice dev, const uint32_t *code, size_t size) {
 
 enum { MiB = 1024 * 1024, Chunk = 64 * MiB, MaxPairs = 9 };
 
+// Start another Vulkan client while all of our mappings are live. It uses a
+// different pattern and destroys its context before we submit our own copy.
+static void peer_copy(void) {
+    extern char **environ;
+    char *argv[] = {"triangle", "--peer", NULL};
+    pid_t child, done;
+    int status;
+    fflush(stdout);
+    REQUIRE(posix_spawn(&child, "/proc/self/exe", NULL, NULL, argv, environ) == 0);
+    do {
+        done = waitpid(child, &status, 0);
+    } while (done < 0 && errno == EINTR);
+    REQUIRE(done == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void submit_copy(VkDevice dev, VkCommandBuffer cmd, VkQueue queue, VkFence fence) {
+    VkSemaphoreTypeCreateInfo type = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+    VkSemaphoreCreateInfo create = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type};
+    VkSemaphore timeline;
+    CHECK(vkCreateSemaphore(dev, &create, NULL, &timeline));
+    const uint64_t start = 1, finish = 2;
+    VkTimelineSemaphoreSubmitInfo values = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                                            .waitSemaphoreValueCount = 1,
+                                            .pWaitSemaphoreValues = &start,
+                                            .signalSemaphoreValueCount = 1,
+                                            .pSignalSemaphoreValues = &finish};
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                           .pNext = &values,
+                           .waitSemaphoreCount = 1,
+                           .pWaitSemaphores = &timeline,
+                           .pWaitDstStageMask = &stage,
+                           .commandBufferCount = 1,
+                           .pCommandBuffers = &cmd,
+                           .signalSemaphoreCount = 1,
+                           .pSignalSemaphores = &timeline};
+    CHECK(vkQueueSubmit(queue, 1, &submit, fence));
+    // The device must wait for the guest CPU. Even a fast GPU cannot have
+    // completed this fence yet. Release the queue before asserting the result.
+    VkResult pending = vkGetFenceStatus(dev, fence);
+    VkSemaphoreSignalInfo signal = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = timeline, .value = start};
+    CHECK(vkSignalSemaphore(dev, &signal));
+    REQUIRE(pending == VK_NOT_READY);
+    VkSemaphoreWaitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                                .semaphoreCount = 1,
+                                .pSemaphores = &timeline,
+                                .pValues = &finish};
+    CHECK(vkWaitSemaphores(dev, &wait, 5000000000ULL));
+    CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ULL));
+    uint64_t counter;
+    CHECK(vkGetSemaphoreCounterValue(dev, timeline, &counter));
+    REQUIRE(counter == finish);
+    vkDestroySemaphore(dev, timeline, NULL);
+}
+
 // Keep both sides mapped at the same time. GPU-local images alone do not
 // exercise the host-visible PCI BAR or the lifetime of multiple KVM slots.
 static void mapped_copy(VkDevice dev, const VkPhysicalDeviceMemoryProperties *memory,
-                        VkCommandBuffer cmd, VkQueue queue, VkFence fence, unsigned pairs) {
+                        VkCommandBuffer cmd, VkQueue queue, VkFence fence, unsigned pairs, bool peer) {
     VkBuffer buffers[2 * MaxPairs];
     VkDeviceMemory allocations[2 * MaxPairs];
     uint32_t *words[2 * MaxPairs];
@@ -47,6 +108,7 @@ static void mapped_copy(VkDevice dev, const VkPhysicalDeviceMemoryProperties *me
                                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     VkMemoryPropertyFlags flags =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const unsigned prefix = peer ? 0x80 : 0;
     REQUIRE(pairs && pairs <= MaxPairs);
     for (unsigned i = 0; i < 2 * pairs; ++i) {
         CHECK(vkCreateBuffer(dev, &info, NULL, &buffers[i]));
@@ -71,8 +133,10 @@ static void mapped_copy(VkDevice dev, const VkPhysicalDeviceMemoryProperties *me
         CHECK(vkMapMemory(dev, allocations[i], 0, Chunk, 0, &mapped));
         words[i] = mapped;
         for (unsigned j = 0; j < Chunk / sizeof(uint32_t); ++j)
-            words[i][j] = i < pairs ? ((i + 1) << 24) | j : 0;
+            words[i][j] = i < pairs ? ((prefix + i + 1) << 24) | j : 0;
     }
+    if (!peer)
+        peer_copy();
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     CHECK(vkBeginCommandBuffer(cmd, &begin));
     VkBufferCopy range = {.size = Chunk};
@@ -84,24 +148,23 @@ static void mapped_copy(VkDevice dev, const VkPhysicalDeviceMemoryProperties *me
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host,
                          0, NULL, 0, NULL);
     CHECK(vkEndCommandBuffer(cmd));
-    VkSubmitInfo submit = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
-    CHECK(vkQueueSubmit(queue, 1, &submit, fence));
-    CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ULL));
+    submit_copy(dev, cmd, queue, fence);
     for (unsigned i = 0; i < 2 * pairs; ++i) {
-        const unsigned tag = (i % pairs + 1) << 24;
+        const unsigned tag = (prefix + i % pairs + 1) << 24;
         for (unsigned j = 0; j < Chunk / sizeof(uint32_t); ++j)
             REQUIRE(words[i][j] == (tag | j));
         vkUnmapMemory(dev, allocations[i]);
         vkDestroyBuffer(dev, buffers[i], NULL);
         vkFreeMemory(dev, allocations[i], NULL);
     }
-    printf("Verified %u MiB mapped across %u buffers\n", 2 * pairs * (Chunk / MiB), 2 * pairs);
+    printf("Verified %s%u MiB mapped across %u buffers, timeline 0 -> 1 -> 2\n", peer ? "peer " : "",
+           2 * pairs * (Chunk / MiB), 2 * pairs);
 }
 
 int main(int argc, char **argv) {
     unsigned pairs = 0;
-    if (argc == 2 && !strcmp(argv[1], "--mapped"))
+    bool peer = argc == 2 && !strcmp(argv[1], "--peer");
+    if (peer || (argc == 2 && !strcmp(argv[1], "--mapped")))
         pairs = 1;
     else if (argc == 2 && !strcmp(argv[1], "--mapped-large"))
         pairs = MaxPairs;
@@ -139,7 +202,11 @@ int main(int argc, char **argv) {
                                           .queueCount = 1,
                                           .pQueuePriorities = &(float){1}};
     VkPhysicalDeviceFeatures features = {.occlusionQueryPrecise = VK_TRUE};
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+        .timelineSemaphore = VK_TRUE};
     VkDeviceCreateInfo device_info = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                                      .pNext = pairs ? &timeline : NULL,
                                       .queueCreateInfoCount = 1,
                                       .pQueueCreateInfos = &queue_info,
                                       .pEnabledFeatures = &features};
@@ -372,7 +439,7 @@ int main(int argc, char **argv) {
     if (pairs) {
         CHECK(vkResetFences(dev, 1, &fence));
         CHECK(vkResetCommandPool(dev, pool, 0));
-        mapped_copy(dev, &memory, cmd, queue, fence, pairs);
+        mapped_copy(dev, &memory, cmd, queue, fence, pairs, peer);
     }
     vkDestroyFence(dev, fence, NULL);
     vkDestroyCommandPool(dev, pool, NULL);

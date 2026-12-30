@@ -300,6 +300,21 @@ for the fence and checks every 32-bit word on both sides. With a window of
 the check twice in the same VM to exercise reclamation. This exceeds the
 default window. Device-local textures alone do not exercise this path.
 
+While those buffers are live, a second process maps another 128 MiB, copies
+a distinct pattern and exits. The original client then checks its own copy.
+Each process submits a copy that waits for timeline value 1. Its fence must
+still be pending before the CPU signals 1. The GPU signals 2 after the copy.
+Both the final timeline value and fence have to be visible before readback.
+
+To run two VMs concurrently on the same GPU, allow room for another 2 GiB
+guest plus graphics memory and run the following from the repository root.
+The second worker has its own catalog and a 1024 MiB window. After it shuts
+down, the first guest repeats the full test, including presentation.
+
+```sh
+python3 -B worker/gpu/tests/venus_vm.py --hostmem-mib 2048 --check-sharing
+```
+
 The `guest()` context manager in [venus_vm.py](../tests/venus_vm.py) is also
 used by local application tests. It defaults to 2 CPUs, 2048 MiB RAM, a
 4096 MiB temporary disk and a network without internet. The caller can

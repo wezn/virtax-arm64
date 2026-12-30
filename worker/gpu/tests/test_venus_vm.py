@@ -6,12 +6,34 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import venus_vm as vx
 
 
 class PrivateProfile(unittest.TestCase):
+    def test_both_clients_must_draw_and_finish_each_timeline(self):
+        worker = Mock()
+        worker.machine.side_effect = vx.Failure("cannot snapshot")
+        worker.record.return_value = {"phase": "running"}
+        worker.api.return_value = {"points": []}
+        driver = (
+            "apiVersion = 1.4.312\ndriverName = venus\nVirtio-GPU Venus (NVIDIA GB10)\n"
+        )
+        draw = "Matching pixels: 4096, clipped: 403, negative control: 0\n"
+        peer = "Verified peer 128 MiB mapped across 2 buffers, timeline 0 -> 1 -> 2\n"
+        main = "Verified 1152 MiB mapped across 18 buffers, timeline 0 -> 1 -> 2\n"
+        pair = draw + draw + peer + main
+        worker.script.side_effect = [driver + pair * 2, ""]
+        self.assertIn("Presented 30 Vulkan frames", vx.check(worker, 2048))
+        for missing in (draw, peer, main):
+            worker.script.side_effect = [
+                driver + pair + pair.replace(missing, "", 1),
+                "",
+            ]
+            with self.assertRaises(vx.Failure):
+                vx.check(worker, 2048)
+
     def test_only_temporary_wrapper_and_base_image_are_written(self):
         with tempfile.TemporaryDirectory(prefix="venus test ") as temp:
             root = Path(temp)

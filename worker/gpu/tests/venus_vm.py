@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Vulkan in one disposable Virtax VM. See virgl/README.md."""
+"""Run Vulkan in disposable Virtax VMs. See virgl/README.md."""
 
 import argparse
 import json
@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -246,7 +247,6 @@ def check(worker, hostmem_mib=1024):
         "machine after refused capture",
     )
     equal(worker.api()["points"], [], "snapshots after refused capture")
-    print("Vulkan snapshot rejected, guest still running", flush=True)
     large = hostmem_mib >= 2048
     output = worker.script(
         VM,
@@ -263,27 +263,53 @@ def check(worker, hostmem_mib=1024):
         "--mapped-large" if large else "--mapped",
         timeout=105 if large else 75,
     )
-    print(output.strip(), flush=True)
     require(re.search(r"apiVersion\s+= 1\.4\.", output), "missing Vulkan 1.4")
     require(re.search(r"driverName\s+= venus", output), "wrong guest driver")
     require("Virtio-GPU Venus (NVIDIA" in output, "no NVIDIA-backed Venus device")
-    require(
-        "Matching pixels: 4096, clipped: 403, negative control: 0" in output,
-        "bad Vulkan draw",
+    runs = 2 if large else 1
+    lines = output.splitlines()
+    equal(
+        lines.count("Matching pixels: 4096, clipped: 403, negative control: 0"),
+        2 * runs,
+        "verified Vulkan draws",
     )
     expected = (
         "1152 MiB mapped across 18 buffers"
         if large
         else "128 MiB mapped across 2 buffers"
     )
-    equal(output.count("Verified " + expected), 2 if large else 1, "mapped copy checks")
+    for buffers in (expected, "peer 128 MiB mapped across 2 buffers"):
+        marker = f"Verified {buffers}, timeline 0 -> 1 -> 2"
+        equal(lines.count(marker), runs, f"mapped copy checks for {buffers}")
     errors = worker.script(
         VM,
         "dmesg | grep -Ei 'virtio[_-]gpu.*(error|fail)|\\*ERROR\\*|BUG:|Oops:' || true",
         "kernel log",
     )
     require(not errors.strip(), f"guest kernel errors: {errors}")
-    print("Presented 30 Vulkan frames through XCB", flush=True)
+    return (
+        "Vulkan snapshot rejected, guest still running\n"
+        f"{output.strip()}\nPresented 30 Vulkan frames through XCB"
+    )
+
+
+def check_sharing(worker, args):
+    """Run the same test in two private workers and stop the second one first."""
+    worker.script(VM, "touch /tmp/first-guest", "mark first guest")
+    with guest(args.home, args.vmm, args.build) as other:
+        require(worker.home != other.home, "shared worker catalog")
+        other.script(
+            VM, "test ! -e /tmp/first-guest; touch /tmp/second-guest", "second guest"
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            second = pool.submit(check, other)
+            first = check(worker, args.hostmem_mib)
+            print(f"First guest\n{first}\nSecond guest\n{second.result()}", flush=True)
+    require(not other.home.exists(), "second worker still present")
+    worker.script(
+        VM, "test -e /tmp/first-guest; test ! -e /tmp/second-guest", "first guest"
+    )
+    print("Second worker removed. Rechecking first guest.", flush=True)
 
 
 def main():
@@ -292,6 +318,11 @@ def main():
     parser.add_argument("--build", type=Path, default=BUILD)
     parser.add_argument("--vmm", type=Path, default=VMM)
     parser.add_argument("--hostmem-mib", type=int, choices=HOSTMEM_MIB, default=1024)
+    parser.add_argument(
+        "--check-sharing",
+        action="store_true",
+        help="also test a second offline VM on the same GPU",
+    )
     args = parser.parse_args()
 
     def interrupted(number, _frame):
@@ -304,7 +335,9 @@ def main():
         with guest(
             args.home, args.vmm, args.build, hostmem_mib=args.hostmem_mib
         ) as worker:
-            check(worker, args.hostmem_mib)
+            if args.check_sharing:
+                check_sharing(worker, args)
+            print(check(worker, args.hostmem_mib), flush=True)
     except (Failure, OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"FAILED: {error}")
     print("Venus VM test passed and the private worker was removed.")
