@@ -2,7 +2,6 @@
 # Install into the current user's private directory. The unit is started
 # manually and is not enabled on login.
 set -euo pipefail
-umask 077
 here=$(dirname "$(realpath "$0")")
 cd "$here/../.."
 usage() {
@@ -73,6 +72,9 @@ else
     fi
 fi
 if [[ -z $prebuilt ]]; then "$here/build"; fi
+# Keep the build's normal permissions, including in older Bun worktrees that
+# share dependencies. The profile and everything staged into it stay private.
+umask 077
 [[ -s "$spa/local.html" && -d "$spa/assets" ]] || fail "Build the ARM64 console first."
 kernel=/boot/vmlinuz-$(uname -r)
 sudo -n test -r "$kernel" || fail "Noninteractive sudo is required to read the installed kernel and start isolated networks."

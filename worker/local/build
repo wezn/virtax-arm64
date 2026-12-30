@@ -26,6 +26,8 @@ export CARGO_BUILD_JOBS=${JOBS:-${CARGO_BUILD_JOBS:-4}}
 VIRTAX_NO_HOST_MODULE=1 cargo build --locked --release --target-dir target \
     -p virtax-worker -p virtax-vmm -p virtax-init --features virtax-init/guest -p virtax-cli
 cd console/spa
-bun install --frozen-lockfile
+# Bun sets executable modes on install. A hard link would also change the
+# cached tool and any other checkout sharing that inode.
+bun install --frozen-lockfile --backend=copyfile
 bun run build:arm64
 test -s dist/arm64/local.html && test -d dist/arm64/assets

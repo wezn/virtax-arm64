@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Exercise the checkout in temporary workers without installing a service.
 set -euo pipefail
-umask 077
 cd "$(dirname "$(realpath "$0")")/../.."
 
 usage() {
@@ -34,6 +33,7 @@ profile=$(worker/local/install --gpu --virgl --stage-only "${options[@]}")
     exit 1
 }
 trap 'rm -rf -- "$profile"' EXIT
+umask 077
 out=$(mktemp -d "$PWD/target/gpu-check.XXXXXXXX")
 echo "Writing test results to $out"
 python3 -B worker/local/smoke --home "$profile" --control-only
