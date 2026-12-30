@@ -510,23 +510,7 @@ async fn a_stuck_write_holds_nothing_behind_it_and_nothing_is_laid_after_its_att
         .expect(second())
         .await
         .expect("once the write ends the next attempt is expected");
-    // The background sweep removes the region before retiring its record.
-    // A new round during that interval can still find the old region in use.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while coming
-            .shared
-            .left_over
-            .lock()
-            .unwrap()
-            .get(&machine)
-            .is_some_and(|entries| entries.iter().any(|entry| entry.kept.is_none()))
-        {
-            coming.shared.wake.send(()).unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the old region is released after its final write");
+    wait_for_old_regions(&coming.shared, &machine).await;
     let mut round_0 = page_chunk("second", true, 62, 0x63);
     round_0.round = 0;
     coming

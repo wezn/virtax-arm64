@@ -27,6 +27,28 @@ struct Coming {
     steps: Arc<durable::recording::Recording>,
 }
 
+/// The background sweep removes a region before retiring its record. A new
+/// round in that interval can still find the previous attempt's region in use.
+async fn wait_for_old_regions(
+    shared: &crate::work::Shared<Local, FakeProcesses>,
+    machine: &MachineId,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while shared
+            .left_over
+            .lock()
+            .unwrap()
+            .get(machine)
+            .is_some_and(|entries| entries.iter().any(|entry| entry.kept.is_none()))
+        {
+            shared.wake.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the previous attempt's regions are released");
+}
+
 async fn coming() -> Coming {
     coming_built(None).await
 }
@@ -913,6 +935,7 @@ async fn a_worker_that_lost_a_machines_last_runs_it_once_it_is_sent_again() {
     })
     .unwrap()
     .answering(asked);
+    let shared = worker.shared();
     let working = tokio::spawn(worker.work(stop.clone()));
     coming
         .local
@@ -963,6 +986,7 @@ async fn a_worker_that_lost_a_machines_last_runs_it_once_it_is_sent_again() {
         })
         .await
         .expect("it expects the machine again though the cluster has it here");
+    wait_for_old_regions(&shared, &MachineId::from("m")).await;
     let mut round = page(0, 0xab);
     round.attempt = "again".into();
     client
