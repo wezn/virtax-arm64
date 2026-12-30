@@ -226,7 +226,9 @@ queues or a VM snapshot.
 
 ## Vulkan development on GB10
 
-The experimental Venus target runs a Mesa Vulkan client and a separate NVIDIA
+### Host protocol test
+
+The first test runs a Mesa Vulkan client and a separate NVIDIA
 renderer on the same Linux host. They communicate through a private vtest Unix
 socket. This exercises the Venus wire protocol without a VM, a display, or a
 running Virtax worker. It is for trusted local testing only.
@@ -242,15 +244,14 @@ make -C worker/gpu/virgl test-venus
 
 The first build downloads and extracts Ubuntu packages and a checksum-pinned
 virglrenderer 1.3.0 source archive under `.build/venus-lab`. It compiles a
-matching private proxy, vtest client endpoint and render server with two jobs. Neither target installs files or
-changes the default helper. Each invocation starts its own temporary server.
+matching private proxy, vtest client endpoint and render server with two jobs.
+Neither target installs files or changes the default helper. Each invocation
+starts its own temporary server.
 The test deliberately rejects native Vulkan, software rendering and non-NVIDIA
 devices. It renders an RGBA8 coordinate pattern into a 64 × 64 image. A second
 shader reads it as an input attachment and discards mismatched pixels. Precise
 occlusion queries must report 4096 matches, 403 inside a 31 × 13 rectangle and
 zero when the expected red channel is deliberately wrong.
-
-### Current limits
 
 - With driver 580.173.02 on GB10, the packaged server loaded the NVIDIA driver
   before forking and device creation in the child failed. The private 1.3.0
@@ -261,7 +262,56 @@ zero when the expected red channel is deliberately wrong.
   submits real GPU work, waits on a fence and reads the query results.
   This exercises device-local images. It leaves CPU mapping and presentation
   untested.
-- The VM still advertises only VirGL and VirGL2. Before exposing Venus to a
-  guest, implement context selection, blob resources, guest-visible mappings,
-  per-context fence completion and a policy for unsupported snapshots.
-  A separate presentation path is needed for streaming rendered frames.
+
+### Disposable VM test
+
+The second test boots Ubuntu 24.04 in a private local worker. It requires
+the [local GPU profile](../../local/README.md), its existing network setup
+permissions, and a GB10 host with 4 KiB pages. The default profile path is
+`~/infrastructure/virtax-gpu`. The test uses its binaries, guest assets and a
+copy of the cached Ubuntu base image if present. Its catalog, storage, control
+socket and VM are temporary. The guest network has internet access disabled.
+
+Build on Ubuntu 24.04 ARM64 with the host test prerequisites, Rust, uv,
+Xvfb, x11-utils, x11-xkb-utils, xkb-data, and the X11, zlib, zstd, expat and
+ELF development libraries. Use the repository's normal VMM build prerequisites.
+
+```sh
+VIRTAX_NO_HOST_MODULE=1 cargo build --locked -p virtax-vmm
+make -C worker/gpu/virgl test-venus-vm
+```
+
+Use `VMM=/absolute/path/to/virtax-vmm` for a different build. To select another
+installed profile, run `make -C worker/gpu/virgl venus-guest` followed by
+`python3 worker/gpu/tests/venus_vm.py --home /absolute/path/to/profile`.
+[guest.sh](venus/guest.sh) builds the X11 Venus ICD from checksum-pinned
+Mesa 26.3.3 and venus-protocol 1.1.3 sources without installing packages.
+The guest uses normal Mesa feedback settings. There is no software ICD or
+NVIDIA device in it. The test checks the PCI identity, refuses a snapshot,
+checks that the guest still runs, repeats the shader checks, presents 30
+frames in an XCB window on Xvfb and checks the kernel log. On GB10 with
+driver 580.173.02 this path reported Vulkan 1.4.312.
+
+### VMM contract and limitations
+
+Only the temporary VMM wrapper sets `VIRTAX_VENUS_SERVER` to the absolute
+path of the private `virgl_render_server`. Its matching
+`libvirglrenderer.so.1` must be next to it. Without the setting, the device
+still advertises only VirGL and VirGL2. The normal local worker does not
+forward arbitrary environment variables to the VMM.
+
+* The extra capset is Venus (4). A driver must negotiate context selection
+  and blob resources. A prefetchable 64-bit PCI BAR exposes a 1 GiB virtio
+  host-visible window. The VMM validates page ranges and maps each live
+  region into its own KVM slot. Up to 16 Vulkan contexts and 4096 blobs can
+  coexist, subject to the total blob size and host KVM slot limit.
+* The render server executes Vulkan commands. Its proxy in the VMM can also
+  load the NVIDIA driver to import opaque memory. The device is for trusted
+  local experiments only. The window size does not bound GPU allocations.
+* A fenced submit waits for its own ring's completion before returning.
+  Host-visible memory and driver state cannot be captured or replayed yet.
+  A Venus device rejects capture and restore, even before its first draw.
+  Use the default VirGL path for forkable graphics.
+* Xvfb exercises window presentation inside the VM. Its pixels are separate
+  from the Virtual KMS monitor served on `virgl.ctrl`. This test measures
+  neither browser streaming nor application compatibility.

@@ -113,3 +113,11 @@ $(VENUS)/triangle: venus/triangle.c $(VENUS)/vert.h $(VENUS)/frag.h $(VENUS)/ver
 	$(CC) -std=c11 -Wall -Wextra -Werror -I$(VENUS)/usr/include -I$(VENUS) $< -l:libvulkan.so.1 -o $@
 test-venus: $(VENUS)/triangle
 	bash venus/run.sh $(VENUS) $<
+
+.PHONY: venus-guest test-venus-vm
+VMM ?= ../../../target/debug/virtax-vmm
+venus-guest: $(VENUS)/triangle $(VENUS)/guest/libvulkan_virtio.so
+$(VENUS)/guest/libvulkan_virtio.so: venus/guest.sh
+	bash $< $(VENUS)/guest
+test-venus-vm: venus-guest
+	python3 ../tests/venus_vm.py --build "$(VENUS)" --vmm "$(VMM)"

@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Run Vulkan in one disposable Virtax VM. See virgl/README.md."""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+from mesa_vm import DEVICES, Failure, Worker, equal, require
+
+GPU = Path(__file__).resolve().parents[1]
+BUILD = GPU / "virgl/.build/venus-lab"
+PROFILE = Path.home() / "infrastructure/virtax-gpu"
+VMM = GPU.parents[1] / "target/debug/virtax-vmm"
+IMAGE = "docker.io/library/ubuntu:24.04"
+VM = "venus"
+GUEST = "/opt/venus"
+HOST_DRIVER = Path("/usr/share/vulkan/icd.d/nvidia_icd.json")
+LIB = Path("/lib/aarch64-linux-gnu")
+# A consumer can install its own long-lived program and then create 'start'.
+LAUNCH = """trap 'exit 0' TERM INT
+until test -e /opt/venus/start; do sleep 0.1; done
+cd /opt/venus
+exec ./run ./app >app.log 2>&1"""
+INSTALL = """cd /opt/venus
+tar xf runtime.tar --no-same-owner
+rm runtime.tar
+mkdir -p /usr/share/X11 /var/lib/xkb /tmp/.X11-unix
+ln -s "$PWD/xkb" /usr/share/X11/xkb
+ln -s "$PWD/xkbcomp" /usr/bin/xkbcomp
+chmod 700 .
+cat >run <<'EOF'
+#!/bin/sh
+set -eu
+cd /opt/venus
+export DISPLAY=:1 XDG_RUNTIME_DIR=$PWD PATH=$PWD:$PATH LD_LIBRARY_PATH=$PWD
+export VK_DRIVER_FILES=$PWD/virtio_icd.json
+Xvfb :1 -screen 0 1920x1080x24 -nolisten tcp -noreset -extension GLX >x.log 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
+for i in $(seq 1 50); do
+    if xdpyinfo >/dev/null 2>&1; then "$@"; exit 0; fi
+    sleep 0.1
+done
+cat x.log >&2
+exit 1
+EOF
+chmod 700 run"""
+
+
+def runtime(path, build, extra):
+    """Stage only Venus, X11 and their runtime dependencies in the guest."""
+    with tarfile.open(path, "w", dereference=True) as archive:
+        added = set()
+
+        def add(source):
+            if source.name in added:
+                return
+            added.add(source.name)
+            archive.add(source, arcname=source.name)
+
+        add(Path("/usr/share/X11/xkb"))
+        add(build / "guest/virtio_icd.json")
+        for binary in [
+            LIB / "libvulkan.so.1",
+            build / "guest/libvulkan_virtio.so",
+            build / "triangle",
+            build / "usr/bin/vulkaninfo",
+            build / "usr/bin/vkcube",
+            Path("/usr/bin/Xvfb"),
+            Path("/usr/bin/xkbcomp"),
+            Path("/usr/bin/xdpyinfo"),
+            *extra,
+        ]:
+            add(binary)
+            libraries = subprocess.check_output(
+                ["ldd", binary], text=True, env={"PATH": "/usr/bin:/bin"}
+            )
+            require(
+                "not found" not in libraries,
+                f"missing dependencies for {binary}: {libraries}",
+            )
+            for lib in re.findall(r"=> (/\S+)", libraries):
+                if Path(lib).name not in {
+                    "libc.so.6",
+                    "libm.so.6",
+                    "libdl.so.2",
+                    "libpthread.so.0",
+                }:
+                    add(Path(lib))
+
+
+def private_profile(profile, home, vmm, build):
+    """Only the throwaway worker launches the experimental VMM."""
+    server = build / "renderer/server/virgl_render_server"
+    for path in (vmm, server, server.with_name("libvirglrenderer.so.1"), HOST_DRIVER):
+        require(path.is_file(), f"missing {path}")
+    wrapper = home / "bin/virtax-vmm"
+    require(wrapper.is_symlink(), "missing VMM in the installed GPU profile")
+    wrapper.unlink()
+    with wrapper.open("x") as output:
+        output.write(
+            "#!/bin/sh\n"
+            f"export VIRTAX_VENUS_SERVER={shlex.quote(str(server))}\n"
+            f"export VK_DRIVER_FILES={HOST_DRIVER}\n"
+            f'exec {shlex.quote(str(vmm))} "$@"\n'
+        )
+    wrapper.chmod(0o700)
+    # Reuse a clean cached root filesystem, never a VM disk or live catalog.
+    for config in (profile / "images").glob("*/config.json"):
+        if json.loads(config.read_text()).get("reference") == IMAGE:
+            dest = home / "images" / config.parent.name
+            dest.mkdir(parents=True)
+            subprocess.run(
+                ["cp", "--reflink=auto", config, config.parent / "base.ext4", dest],
+                check=True,
+            )
+            break
+
+
+@contextmanager
+def guest(profile=PROFILE, vmm=VMM, build=BUILD, *, cpus=2, memory=2048, extra=()):
+    """Start a private local worker. Yield its API after checking the guest GPU."""
+    require(
+        os.geteuid() != 0 and os.uname().machine == "aarch64",
+        "use an unprivileged ARM64 host",
+    )
+    available = (
+        int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1])
+        >> 10
+    )
+    require(available >= memory + 4096, f"only {available} MiB of available host RAM")
+    profile, vmm, build = profile.resolve(), vmm.resolve(), build.resolve()
+    with tempfile.TemporaryDirectory(prefix="vx-vk-", dir="/tmp") as temp:
+        home = Path(temp) / "local"
+        home.mkdir(mode=0o700)
+        payload = Path(temp) / "runtime.tar"
+        runtime(payload, build, extra)
+        worker = Worker(profile, home)
+        try:
+            private_profile(profile, home, vmm, build)
+            worker.start()
+            worker.api(
+                "networks",
+                {
+                    "name": "graphics",
+                    "vgpu": True,
+                    "virgl": True,
+                    "display": True,
+                    "vgpu_memory_mib": 256,
+                    "internet": False,
+                },
+            )
+            worker.api(
+                "machines",
+                {
+                    "name": VM,
+                    "network": "graphics",
+                    "image": IMAGE,
+                    "cpus": cpus,
+                    "memory_mib": memory,
+                    "disk_mib": 4096,
+                    "command": ["/bin/sh", "-ec", LAUNCH],
+                },
+            )
+            nodes = worker.script(VM, DEVICES, "devices", "/dev/dri/renderD128")
+            equal(nodes.split(), ["0x1af4", "0x1050"], "guest PCI GPU")
+            print("Host VirGL renderer", worker.helper(VM)["renderer"], flush=True)
+            worker.script(VM, "mkdir /opt/venus", "stage")
+            worker.write(VM, payload, GUEST + "/runtime.tar")
+            worker.script(VM, INSTALL, "install")
+            yield worker
+        except Exception:
+            print("\n".join(worker.tails()), file=sys.stderr)
+            raise
+        finally:
+            left = worker.cleanup()
+            require(not left, f"private worker cleanup failed: {left}")
+
+
+def check(worker):
+    # A refused snapshot must leave a usable guest and no unusable point.
+    try:
+        worker.machine("capture", VM, "--name", "denied", timeout=60)
+    except Failure as error:
+        require("cannot snapshot" in str(error), str(error))
+    else:
+        raise Failure("the worker accepted a snapshot of a Venus device")
+    equal(
+        worker.record("machines", VM)["phase"],
+        "running",
+        "machine after refused capture",
+    )
+    equal(worker.api()["points"], [], "snapshots after refused capture")
+    print("Vulkan snapshot rejected, guest still running", flush=True)
+    output = worker.script(
+        VM,
+        """cd /opt/venus
+./run sh -ec '
+    timeout -k 1 15 vulkaninfo >info 2>&1 || { tail -20 info >&2; exit 1; }
+    grep -E "(apiVersion|deviceName|driverName|driverInfo) " info
+    grep -q VK_KHR_swapchain info
+    timeout -k 1 15 triangle
+    timeout -k 1 20 vkcube --wsi xcb --c 30
+' 2>&1""",
+        "render",
+        timeout=60,
+    )
+    print(output.strip(), flush=True)
+    require(re.search(r"apiVersion\s+= 1\.4\.", output), "missing Vulkan 1.4")
+    require(re.search(r"driverName\s+= venus", output), "wrong guest driver")
+    require("Virtio-GPU Venus (NVIDIA" in output, "no NVIDIA-backed Venus device")
+    require(
+        "Matching pixels: 4096, clipped: 403, negative control: 0" in output,
+        "bad Vulkan draw",
+    )
+    errors = worker.script(
+        VM,
+        "dmesg | grep -Ei 'virtio[_-]gpu.*(error|fail)|\\*ERROR\\*|BUG:|Oops:' || true",
+        "kernel log",
+    )
+    require(not errors.strip(), f"guest kernel errors: {errors}")
+    print("Presented 30 Vulkan frames through XCB", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--home", type=Path, default=PROFILE)
+    parser.add_argument("--build", type=Path, default=BUILD)
+    parser.add_argument("--vmm", type=Path, default=VMM)
+    args = parser.parse_args()
+
+    def interrupted(number, _frame):
+        raise KeyboardInterrupt(signal.Signals(number).name)
+
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, interrupted)
+    os.umask(0o077)
+    try:
+        with guest(args.home, args.vmm, args.build) as worker:
+            check(worker)
+    except (Failure, OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f"FAILED: {error}")
+    print("Venus VM test passed and the private worker was removed.")
+
+
+if __name__ == "__main__":
+    main()
