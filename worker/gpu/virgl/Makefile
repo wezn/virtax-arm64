@@ -120,4 +120,5 @@ venus-guest: $(VENUS)/triangle $(VENUS)/guest/libvulkan_virtio.so
 $(VENUS)/guest/libvulkan_virtio.so: venus/guest.sh
 	bash $< $(VENUS)/guest
 test-venus-vm: venus-guest
+	python3 -B ../tests/test_venus_vm.py
 	python3 ../tests/venus_vm.py --build "$(VENUS)" --vmm "$(VMM)"

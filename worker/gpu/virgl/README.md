@@ -292,6 +292,14 @@ checks that the guest still runs, repeats the shader checks, presents 30
 frames in an XCB window on Xvfb and checks the kernel log. On GB10 with
 driver 580.173.02 this path reported Vulkan 1.4.312.
 
+The `guest()` context manager in [venus_vm.py](../tests/venus_vm.py) is also
+used by local application tests. It defaults to 2 CPUs, 2048 MiB RAM, a
+4096 MiB temporary disk and a network without internet. The caller can
+set `disk` in MiB or supply `internet_via` as a path to an existing trusted
+`slirp` directory from the [local worker](../../local/README.md). This
+enables the worker's outbound IPv4 mode for that temporary network only.
+The normal GPU test always runs offline.
+
 ### VMM contract and limitations
 
 Only the temporary VMM wrapper sets `VIRTAX_VENUS_SERVER` to the absolute

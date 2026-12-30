@@ -111,7 +111,7 @@ def private_profile(profile, home, vmm, build):
         output.write(
             "#!/bin/sh\n"
             f"export VIRTAX_VENUS_SERVER={shlex.quote(str(server))}\n"
-            f"export VK_DRIVER_FILES={HOST_DRIVER}\n"
+            f"export VK_DRIVER_FILES={shlex.quote(str(HOST_DRIVER))}\n"
             f'exec {shlex.quote(str(vmm))} "$@"\n'
         )
     wrapper.chmod(0o700)
@@ -128,8 +128,18 @@ def private_profile(profile, home, vmm, build):
 
 
 @contextmanager
-def guest(profile=PROFILE, vmm=VMM, build=BUILD, *, cpus=2, memory=2048, extra=()):
-    """Start a private local worker. Yield its API after checking the guest GPU."""
+def guest(
+    profile=PROFILE,
+    vmm=VMM,
+    build=BUILD,
+    *,
+    cpus=2,
+    memory=2048,
+    disk=4096,
+    extra=(),
+    internet_via=None,
+):
+    """Boot an isolated GPU guest. Only an explicit slirp directory enables egress."""
     require(
         os.geteuid() != 0 and os.uname().machine == "aarch64",
         "use an unprivileged ARM64 host",
@@ -143,6 +153,11 @@ def guest(profile=PROFILE, vmm=VMM, build=BUILD, *, cpus=2, memory=2048, extra=(
     with tempfile.TemporaryDirectory(prefix="vx-vk-", dir="/tmp") as temp:
         home = Path(temp) / "local"
         home.mkdir(mode=0o700)
+        if internet_via is not None:
+            slirp = internet_via.resolve()
+            for name in ("slirp4netns", "libslirp.so.0"):
+                require((slirp / name).is_file(), f"missing {slirp / name}")
+            (home / "slirp").symlink_to(slirp, target_is_directory=True)
         payload = Path(temp) / "runtime.tar"
         runtime(payload, build, extra)
         worker = Worker(profile, home)
@@ -157,7 +172,7 @@ def guest(profile=PROFILE, vmm=VMM, build=BUILD, *, cpus=2, memory=2048, extra=(
                     "virgl": True,
                     "display": True,
                     "vgpu_memory_mib": 256,
-                    "internet": False,
+                    "internet": internet_via is not None,
                 },
             )
             worker.api(
@@ -168,7 +183,7 @@ def guest(profile=PROFILE, vmm=VMM, build=BUILD, *, cpus=2, memory=2048, extra=(
                     "image": IMAGE,
                     "cpus": cpus,
                     "memory_mib": memory,
-                    "disk_mib": 4096,
+                    "disk_mib": disk,
                     "command": ["/bin/sh", "-ec", LAUNCH],
                 },
             )
