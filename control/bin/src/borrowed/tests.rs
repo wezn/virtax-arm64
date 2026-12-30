@@ -224,12 +224,12 @@ const C: &str = "mch_00000000000000000c0c";
 
 /// The report's three machines after their three captures and 0.1.27's
 /// pick: B runs on its region, whose live layer A's freeze named for A; A on
-/// a region made from its point over B's frozen layers; C on A's region, its
-/// own live layer above A's, which A's second point lists. A runs on B's
-/// memory and C on A's: each is to be stopped, with the other named; B runs
-/// on its own memory, and A holds a copy of it.
+/// a region made from its point over B's frozen layers; C on A's region.
+/// No machine's chain holds a layer another runs on now, and whose layer
+/// lies above whose own is no sign (a merge before this release could leave
+/// a sound copy's so): none is said.
 #[test]
-fn the_report_s_three_machines_are_each_said_with_their_part() {
+fn the_report_s_three_machines_after_the_pick_are_not_said_without_a_live_layer_under_another() {
     let mut state = State::default();
     let (b0, a_s, a_s0, a_new) = (own(B, "b0"), own(A, "a5"), own(A, "a1"), own(A, "a7"));
     let (a0, a2, c3, c_s3) = (own(A, "a0"), own(A, "a2"), own(C, "c3"), own(C, "c6"));
@@ -242,9 +242,7 @@ fn the_report_s_three_machines_are_each_said_with_their_part() {
         A,
         &[(0, &[&b0, &a_s0]), (0, &[&a0, &a2, &c3])],
     );
-    assert_eq!(runs(&state, A), Some((of(&[B]), Role::RunsOnOthers)));
-    assert_eq!(runs(&state, C), Some((of(&[A]), Role::RunsOnOthers)));
-    assert_eq!(runs(&state, B), Some((of(&[A]), Role::Copied)));
+    assert_eq!(running_over(&state), Vec::new());
 }
 
 /// A machine on a layer another runs on now: said to run on the other's
@@ -329,11 +327,11 @@ fn a_layer_another_runs_on_is_found_whatever_its_name_and_the_others_need_own_na
 /// The rows of the worker's own test of the report's three captures (a: rb,
 /// ra; c: ra, rc; a: rb, ra), before any start from them: A runs on B's
 /// memory (B's region, which B runs on, under A's) and on C's (C's live
-/// layer under A's newest), and C on A's (C's layer above A's own in A's
-/// point and region). Every pair is said: A runs on B's and C's, C on A's,
-/// and B runs on its own, A holding a copy.
+/// layer under A's newest): A is told so with both. B, whose row is its own
+/// alone, runs on its own. C, on A's layers itself, is not said: what lies
+/// above whose own is no sign.
 #[test]
-fn the_worker_s_three_captures_are_said_pair_by_pair() {
+fn the_worker_s_three_captures_say_a_on_b_s_and_c_s_live_layers_and_c_no_longer() {
     let mut state = State::default();
     let (b_made, a_made, c_made) = (own(B, "01"), own(A, "02"), own(C, "03"));
     let (a_1, a_2, c_3, c_4, a_5, a_6) = (
@@ -365,7 +363,7 @@ fn the_worker_s_three_captures_are_said_pair_by_pair() {
     let mut both = of(&[B, C]);
     both.sort();
     assert_eq!(runs(&state, A), Some((both, Role::RunsOnOthers)));
-    assert_eq!(runs(&state, C), Some((of(&[A]), Role::RunsOnOthers)));
+    assert_eq!(runs(&state, C), None);
     assert_eq!(runs(&state, B), Some((of(&[A]), Role::Copied)));
 }
 
@@ -412,4 +410,23 @@ fn one_newest_layer_two_machines_rows_have_is_said_as_shared() {
         assert_eq!(runs(&state, A), Some((of(&[B]), Role::Shares)), "{live}");
         assert_eq!(runs(&state, B), Some((of(&[A]), Role::Shares)), "{live}");
     }
+}
+
+/// A deep line of copies whose parent point held the upper base, merged by a
+/// build before this release: the merged layer named for the copy lies
+/// under its source's layers, [copy.M, src.top, copy.x]. Sound, whether the
+/// source runs on past it or is gone: not said.
+#[test]
+fn a_sound_merged_deep_line_of_copies_is_not_said() {
+    let (merged, top, x) = (own(A, "a0"), own(B, "b5"), own(A, "a7"));
+    let mut state = State::default();
+    taken(&mut state, "pnt_parent", C, &[(0, &[&merged, &top])]);
+    region(&mut state, A, 0, &[&merged, &top, &x]);
+    assert_eq!(running_over(&state), Vec::new(), "the source gone");
+    region(&mut state, B, 0, &[&own(B, "b0"), &top, &own(B, "b6")]);
+    assert_eq!(
+        running_over(&state),
+        Vec::new(),
+        "the source running past it"
+    );
 }

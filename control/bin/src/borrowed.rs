@@ -200,34 +200,25 @@ pub struct Running {
     pub role: Role,
 }
 
-/// The machine other than `machine` an own layer named `layer` was made
-/// for; none for `machine`'s own and for a name no own layer has.
-fn other_than<'a>(layer: &'a str, machine: &str) -> Option<&'a str> {
-    made_for(layer).filter(|other| *other != machine)
-}
-
 /// Every machine that runs, or is paused, and whose memory is mixed with
-/// another's, by machine. Read over every chain of layers, oldest first, of
-/// the machines' current regions and of their points:
-/// - a layer made for one machine above one of another's own, in a chain of
-///   that other's: the first froze into the other's memory, and runs, and
-///   anything made from its points since runs, on it. No sound chain is so:
-///   a copy's own layers lie above its source's, never under them;
-/// - a layer under a machine's newest that another machine's newest is now,
-///   a layer that other runs on, and that no point of that other lists: a
-///   copy lies only on a point's frozen layers, and a point and the row of
-///   the region it froze come in two changes. Found by the layer's name,
-///   whatever the name.
+/// another's, by machine, read from the machines' current regions and the
+/// layers their points list: a layer of a machine's chain that another
+/// running machine's newest is now, a layer that other runs on, and that no
+/// point of that other lists. A copy lies only on a point's frozen layers,
+/// and a point and the row of the region it froze come in two changes.
+/// Found by the layer's name, whatever the name. Whose layer lies above
+/// whose own is no sign: a merge before this release named a run inside a
+/// copy's base for the copy, so a sound copy's chain may hold its source's
+/// layers above its own lowest.
 ///
-/// A machine that runs on another's memory is said so; one only another
-/// runs on is said to run on its own; and a newest layer two machines' rows
-/// both have makes neither role, but has both said to share it.
+/// A machine on another's live layer runs on that other's memory, and is
+/// said so; the other is said to run on its own only where its row holds
+/// its own layers alone. A newest layer two machines' rows both have makes
+/// neither role, but has both said to share it.
 pub fn running_over(state: &State) -> Vec<Running> {
-    let mut chains: Vec<(&str, &[String])> = Vec::new();
     let mut current: BTreeMap<&str, Vec<&[String]>> = BTreeMap::new();
     for row in state.table::<Regions>().in_order() {
         let machine = row.region.machine.as_str();
-        chains.push((machine, &row.region.layers));
         current.entry(machine).or_default().push(&row.region.layers);
     }
     let owners: Vec<(String, &PointTaken)> = state
@@ -235,11 +226,6 @@ pub fn running_over(state: &State) -> Vec<Running> {
         .in_order()
         .filter_map(|taken| machine_of(state, taken).map(|machine| (machine, taken)))
         .collect();
-    for (machine, taken) in &owners {
-        for region in taken.taken.iter().flat_map(|of| &of.memory) {
-            chains.push((machine.as_str(), &region.layers));
-        }
-    }
     // Who runs on whose memory: (the one on it, the one whose it is).
     let mut on: BTreeSet<(String, String)> = BTreeSet::new();
     // A newest layer two machines' rows both have: the region of one of
@@ -260,22 +246,6 @@ pub fn running_over(state: &State) -> Vec<Running> {
         .filter(|(_, machines)| machines.len() > 1)
         .map(|(layer, machines)| (*layer, machines))
         .collect();
-    for (owner, layers) in &chains {
-        let Some(lowest_own) = layers
-            .iter()
-            .position(|layer| made_for(layer) == Some(*owner))
-        else {
-            continue;
-        };
-        for layer in &layers[lowest_own..] {
-            if shared.contains_key(layer.as_str()) {
-                continue;
-            }
-            if let Some(other) = other_than(layer, owner) {
-                on.insert((other.to_owned(), (*owner).to_owned()));
-            }
-        }
-    }
     // The layers each machine's points list: frozen, what a copy lies on.
     let mut frozen: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (machine, taken) in &owners {
@@ -291,10 +261,24 @@ pub fn running_over(state: &State) -> Vec<Running> {
             _ => None,
         })
         .collect();
+    // The rows each machine runs on, by their newest layer: whether the
+    // machine a layer is the newest of holds only its own layers there.
+    let own_row: BTreeMap<&str, bool> = current
+        .iter()
+        .flat_map(|(machine, regions)| {
+            regions.iter().filter_map(move |layers| {
+                let newest = layers.last()?;
+                let own = layers.iter().all(|layer| made_for(layer) == Some(*machine));
+                Some((newest.as_str(), own))
+            })
+        })
+        .collect();
+    // Whose memory, run on by another, is the other's own throughout: what
+    // can be said to run on its own.
+    let mut own_memory: BTreeSet<String> = BTreeSet::new();
     for (machine, regions) in &current {
         for layers in regions {
-            let under = layers.split_last().map_or(&[][..], |(_, under)| under);
-            for layer in under {
+            for layer in *layers {
                 if let Some(runner) = runs_on.get(layer.as_str()).filter(|runner| {
                     *runner != machine
                         && !frozen
@@ -302,6 +286,9 @@ pub fn running_over(state: &State) -> Vec<Running> {
                             .is_some_and(|layers| layers.contains(layer.as_str()))
                 }) {
                     on.insert(((*machine).to_owned(), (*runner).to_owned()));
+                    if own_row.get(layer.as_str()) == Some(&true) {
+                        own_memory.insert((*runner).to_owned());
+                    }
                 }
             }
         }
@@ -315,7 +302,7 @@ pub fn running_over(state: &State) -> Vec<Running> {
             .collect();
         let holders: Vec<String> = on
             .iter()
-            .filter(|(_, whose)| whose == machine)
+            .filter(|(_, whose)| whose == machine && own_memory.contains(whose))
             .map(|(runner, _)| runner.clone())
             .collect();
         let sharing: Vec<String> = shared
