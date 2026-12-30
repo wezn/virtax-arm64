@@ -52,7 +52,7 @@ workerjson() {
   "addresses": "10.240.0.0/16", "gateway": "10.240.0.1", "this": "$worker_address", "underlay": "$worker_address", "mtu": 1450, "name_servers": ["1.1.1.1"],
   "nets": [{"address": "10.240.1.4", "network": "blue", "here": "virtax-net-d", "at": 1}],
   "hosts": [{"address": "$ingress_address", "underlay": "$ingress_address", "kind": "ingress"}],
-  "replies": [{"address": "10.240.1.4", "protocol": "tcp", "port": 80, "ingress": "$ingress_address"}]
+  "replies": [{"address": "10.240.1.4", "protocol": "tcp", "port": 80, "ingress": "$ingress_address", "public": "$public:8080"}]
 }
 JSON
 }

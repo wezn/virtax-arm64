@@ -5,6 +5,7 @@ fn parse(only: &str) -> Result<Configuration, Unusable> {
         r#"
         [common]
         controls = [{{ name = "ctl-0", at = "10.0.0.1" }}]
+        node_key = "node"
         ranges = [
             {{ name = "web", use = "hosts", blocks = ["109.94.97.83/32"] }},
             {{ name = "public", use = "ports", blocks = ["109.94.97.83/32"]{only} }},

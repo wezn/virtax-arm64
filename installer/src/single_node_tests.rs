@@ -779,6 +779,53 @@ fn the_release_s_program_reads_storage_s_and_the_worker_s_configurations_before_
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_run_stopped_while_the_program_reads_its_configurations_leaves_no_directory_of_its_own() {
+    let dir = TempDir::new().expect("a directory");
+    let program = dir.path().join("virtax-worker");
+    // The run is stopped as the program reads storage.toml, from the program itself.
+    executable(
+        &program,
+        "#!/bin/sh\ncase \"$*\" in\n*--help*) echo '      --as <READ_AS>' ;;\n*'--as storage'*) kill -TERM \"$RUN\"; sleep 5 ;;\n*) exit 0 ;;\nesac\n",
+    );
+    let run = dir.path().join("run");
+    std::fs::write(
+        &run,
+        format!(
+            "set -euo pipefail\nexport RUN=$$\nvirtax_etc={d}\nvirtax_lib={d}\nswap_put_back() {{ :; }}\n{}\n{}\n{}trap on_exit EXIT\n{}programs_read_their_configurations {}\necho went on\n",
+            line("scratch"),
+            line("reading"),
+            function("on_exit"),
+            function("programs_read_their_configurations"),
+            program.display(),
+            d = dir.path().display(),
+        ),
+    )
+    .expect("the run's script");
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "bash {}; echo \"stopped $?\"; ls -A {} | grep -c '^\\.reading' || true",
+            run.display(),
+            dir.path().display(),
+        ))
+        .output()
+        .expect("bash runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("stopped 143") && !stdout.contains("went on"),
+        "the run is stopped in the middle of the read: {stdout}"
+    );
+    assert!(
+        stdout.trim_end().ends_with("\n0"),
+        "its directory under /var/lib/virtax is gone: {stdout}"
+    );
+}
+
 #[test]
 fn the_configurations_are_read_before_the_module_s_swap_kvm_s_reload_and_the_units_enabled() {
     let at = |text: &str| {

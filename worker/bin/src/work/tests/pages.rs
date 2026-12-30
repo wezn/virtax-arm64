@@ -136,7 +136,7 @@ async fn a_coming_machines_pages_are_written_into_its_regions_here_and_let_go_if
     .unwrap()
     .answering(asked);
     let working = tokio::spawn(worker.work(stop.clone()));
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    let tap = crate::taps::first("vx", "m", "eth0");
     local
         .change(|state| {
             if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
@@ -332,7 +332,7 @@ async fn the_pages_sent_straight_stand_in_place_of_the_layer_they_were_sent_from
     .unwrap()
     .answering(asked);
     let working = tokio::spawn(worker.work(stop.clone()));
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    let tap = crate::taps::first("vx", "m", "eth0");
     local
         .change(|state| {
             if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
@@ -416,6 +416,7 @@ async fn the_pages_sent_straight_stand_in_place_of_the_layer_they_were_sent_from
                     shape,
                     boot,
                     taken: Some(crate::state::Taken {
+                        of: None,
                         on: "worker-0".into(),
                         state: Saved(Vec::new()),
                         memory: vec![Region {

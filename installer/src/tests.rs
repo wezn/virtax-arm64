@@ -538,7 +538,7 @@ nguid = "00000000-0000-4000-8000-0000000000aa"
 
     let w0_cfg: Configuration =
         toml::from_str(&rendered.workers[0].worker_toml).expect("valid worker-0.toml");
-    assert_eq!(w0_cfg.own.overcommit, Overcommit::Times(3.5));
+    assert_eq!(w0_cfg.own.overcommit(), Overcommit::Times(3.5));
     assert_eq!(
         w0_cfg.own.put_away,
         Some(PutAway {
@@ -582,7 +582,7 @@ nguid = "00000000-0000-4000-8000-0000000000aa"
 
     let w1_cfg: Configuration =
         toml::from_str(&rendered.workers[1].worker_toml).expect("valid worker-1.toml");
-    assert_eq!(w1_cfg.own.overcommit, Overcommit::Disabled);
+    assert_eq!(w1_cfg.own.overcommit(), Overcommit::Disabled);
     assert_eq!(w1_cfg.own.move_way, MoveWay::Straight);
     assert_eq!(w1_cfg.own.move_connections, MoveConnections::Shared);
     assert!(rendered.workers[1].worker_env.contains("--outside ens3"));
@@ -970,7 +970,7 @@ size = "32GiB"
     assert_eq!(config.own.move_reader(), Ok(MoveReader::Mapping));
     assert_eq!(config.own.move_self_check(), Ok(false));
     assert_eq!(config.own.put_away, None);
-    assert_eq!(config.own.overcommit, Overcommit::default());
+    assert_eq!(config.own.overcommit(), Overcommit::Times(1.0));
     assert_eq!(config.own.worker().spare, 2);
     assert_eq!(config.own.longest(), 8);
 }
@@ -1403,4 +1403,126 @@ at = "10.0.0.1"
     );
     assert_eq!(from_crlf, from_lf, "the same bytes for every host");
     assert!(from_crlf.iter().all(|file| !file.contains('\r')));
+}
+
+/// registry_token_hosts = "any" reaches every node's `[common]`; "own-domain", or the key left out,
+/// reaches none, which then takes its own domain as when it is not given. Any other value is refused
+/// in words that say both.
+#[test]
+fn registry_token_hosts_is_rendered_into_every_node_only_as_any() {
+    let nodes = format!(
+        "{}\n{}",
+        controls(1),
+        r#"
+[[worker]]
+name = "worker-0"
+ssh = "ubuntu@10.0.0.20"
+at = "10.0.0.20"
+
+[worker.storage.pools.local-file]
+file = "/var/lib/virtax/pool.img"
+size = "32GiB"
+
+[[cluster.ranges]]
+name = "hosts"
+use = "hosts"
+blocks = ["203.0.113.0/24"]
+
+[[ingress]]
+name = "ingress-0"
+ssh = "ubuntu@10.0.0.30"
+at = "10.0.0.30"
+addresses = ["203.0.113.10"]
+"#
+    );
+    let texts = |cluster: &crate::render::RenderedCluster| -> Vec<String> {
+        vec![
+            cluster.controls[0].control_toml.clone(),
+            cluster.workers[0].worker_toml.clone(),
+            cluster.ingress[0].ingress_toml.clone(),
+        ]
+    };
+    let said = |text: &str| -> Option<String> {
+        let table: toml::Table = toml::from_str(text).expect("valid node toml");
+        table["common"]
+            .get("registry_token_hosts")
+            .map(|value| value.as_str().expect("a string").to_owned())
+    };
+    let taken = |text: &str| {
+        let config: Configuration = toml::from_str(text).expect("a node takes its file");
+        config.common.registry_token_hosts
+    };
+    let any = rendered(&format!(
+        "[cluster]\nregistry_token_hosts = \"any\"\n\n{nodes}"
+    ));
+    for text in texts(&any) {
+        assert_eq!(said(&text).as_deref(), Some("any"), "{text}");
+        assert_eq!(
+            taken(&text),
+            virtax_cluster::configuration::RegistryTokenHosts::Any
+        );
+    }
+    for cluster in [
+        rendered(&format!(
+            "[cluster]\nregistry_token_hosts = \"own-domain\"\n\n{nodes}"
+        )),
+        rendered(&nodes),
+    ] {
+        for text in texts(&cluster) {
+            assert_eq!(said(&text), None, "{text}");
+            assert_eq!(
+                taken(&text),
+                virtax_cluster::configuration::RegistryTokenHosts::OwnDomain
+            );
+        }
+    }
+    let refused = ClusterSpec::parse(&format!(
+        "[cluster]\nregistry_token_hosts = \"anywhere\"\n\n{nodes}"
+    ))
+    .expect_err("refused");
+    assert!(
+        format!("{refused:#}").contains(
+            "cluster.registry_token_hosts is \"anywhere\": it is \"own-domain\" (a registry's token endpoint in the registry's own registrable domain, as when it is left out) or \"any\" (any host the registry names)"
+        ),
+        "{refused:#}"
+    );
+}
+
+/// Each host service runs as a system user of its own: a cluster file in
+/// which two host services would run as one is refused before any host is
+/// touched, in the words every node's start would say, naming both.
+#[test]
+fn rejects_two_host_services_that_would_run_as_one_user() {
+    let spec = |first: &str, second: &str| {
+        format!(
+            r#"
+[[cluster.host_services]]
+name = "{first}"
+at = "10.64.0.10"
+image = "ghcr.io/example/one:latest"
+
+[[cluster.host_services]]
+name = "{second}"
+at = "10.64.0.11"
+image = "ghcr.io/example/two:latest"
+
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@10.0.0.1"
+at = "10.0.0.1"
+"#
+        )
+    };
+    let err = ClusterSpec::parse(&spec(
+        "tenant-metrics-collector-east",
+        "tenant-metrics-collector-west",
+    ))
+    .expect_err("one user for two services must be rejected");
+    assert!(
+        err.to_string().contains(
+            "the host services \"tenant-metrics-collector-east\" and \"tenant-metrics-collector-west\" would run as one system user, virtax-tenant-metrics-collector-"
+        ),
+        "{err}"
+    );
+    assert!(ClusterSpec::parse(&spec("mesh-a", "mesh-b")).is_ok());
 }

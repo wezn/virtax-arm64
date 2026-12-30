@@ -71,6 +71,65 @@ mod tests {
         assert!(decode(&old).unwrap().owed.is_empty());
     }
 
+    /// The legacy devices as a vmm of the build before saves them: no clock
+    /// setting, no timer.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyBefore {
+        #[prost(uint32, tag = "2")]
+        clock_index: u32,
+        #[prost(uint32, tag = "3")]
+        pci_address: u32,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct StateBefore {
+        #[prost(uint32, tag = "2")]
+        cpus: u32,
+        #[prost(message, optional, tag = "6")]
+        legacy: Option<LegacyBefore>,
+    }
+
+    /// The clock's setting and the timer's count are fields of their own in
+    /// the same version: a state of a build before is read with neither (the
+    /// setting 0, the timer counting from nothing, as that build did), and a
+    /// build before reads a state of this one, only not knowing them.
+    #[test]
+    fn the_clock_s_setting_and_the_timer_s_count_are_read_by_builds_either_side() {
+        let before = StateBefore {
+            cpus: 2,
+            legacy: Some(LegacyBefore {
+                clock_index: 5,
+                pci_address: 9,
+            }),
+        };
+        let mut old = MAGIC.to_vec();
+        old.extend_from_slice(&VERSION.to_le_bytes());
+        old.extend_from_slice(&before.encode_to_vec());
+        let legacy = decode(&old).unwrap().legacy.unwrap();
+        assert_eq!(
+            (legacy.clock_index, legacy.clock_setting, legacy.timer),
+            (5, 0, 0)
+        );
+        let state = State {
+            cpus: 2,
+            legacy: Some(crate::proto::saved::Legacy {
+                clock_index: 5,
+                pci_address: 9,
+                clock_setting: -3_600,
+                timer: 12_345,
+                ..Default::default()
+            }),
+            ..State::default()
+        };
+        let bytes = encode(&state);
+        let read_before = StateBefore::decode(&bytes[MAGIC.len() + 4..]).unwrap();
+        assert_eq!(
+            read_before, before,
+            "a build before carries it on, as a state of its own"
+        );
+        assert_eq!(decode(&bytes).unwrap(), state);
+    }
+
     #[test]
     fn a_state_reads_back_as_it_was_saved() {
         let state = State {

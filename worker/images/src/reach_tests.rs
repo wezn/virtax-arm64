@@ -190,7 +190,14 @@ fn converted(
     digest: &ImageDigest,
     reach: &Reach,
 ) -> Result<Converted, ImageError> {
-    convert(image, digest, None, reach, &mut Memory(Vec::new()))
+    convert(
+        image,
+        digest,
+        None,
+        reach,
+        &std::env::temp_dir(),
+        &mut Memory(Vec::new()),
+    )
 }
 
 #[test]

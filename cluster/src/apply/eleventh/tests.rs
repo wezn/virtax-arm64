@@ -138,6 +138,7 @@ fn a_disk_in_use_where_it_is_open_and_held_by_none_is_held_by_it_again() {
     at_the_raise(
         &mut state,
         &crate::proto::RaiseRules {
+            controls: Vec::new(),
             to: 11,
             judged: Vec::new(),
         },
@@ -170,6 +171,7 @@ fn a_disk_let_go_for_a_hibernation_is_held_by_none_once_the_machine_hibernates()
     at_the_raise(
         &mut state,
         &crate::proto::RaiseRules {
+            controls: Vec::new(),
             to: 11,
             judged: Vec::new(),
         },
@@ -218,6 +220,7 @@ fn a_disk_let_go_for_a_move_is_held_by_the_worker_it_moved_to() {
     at_the_raise(
         &mut state,
         &crate::proto::RaiseRules {
+            controls: Vec::new(),
             to: 11,
             judged: Vec::new(),
         },

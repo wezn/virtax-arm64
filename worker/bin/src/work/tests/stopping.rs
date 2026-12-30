@@ -877,6 +877,295 @@ async fn a_switch_cut_short_after_it_was_agreed_is_the_still_copy_and_nothing_is
     worker.end().await;
 }
 
+/// A machine of this worker's paused here, whose program stopped, and that
+/// the cluster has since run elsewhere and ended as `phase`, then placed here
+/// again to run: its vmm here is no run of it any more. When `released`, the
+/// storage server says the disk is let go as it is. Answers the vmm's socket.
+async fn outlived(
+    worker: &mut Restartable,
+    machine: &str,
+    phase: Phase,
+    released: bool,
+    late: Option<Duration>,
+) -> std::path::PathBuf {
+    worker.create_on(machine, eth0("10.64.0.9")).await;
+    want(
+        &worker.local,
+        Want::Want {
+            machine: machine.into(),
+            phase: Phase::Paused,
+        },
+    )
+    .await;
+    want(&worker.local, phase_of(machine, Phase::Paused)).await;
+    eventually("the machine is paused in its vmm", || {
+        worker.in_vmm(machine) == Some(i32::from(machine::Phase::Paused))
+    })
+    .await;
+    worker.stop().await;
+    let socket = held_at(worker, machine).expect("a vmm holds the machine");
+    worker
+        .local
+        .change(|state| {
+            let here = state.machines.get_mut(&MachineId::from(machine)).unwrap();
+            here.on = Some("worker-0".into());
+            here.moving = None;
+            here.wanted = Phase::Running;
+            here.phase = phase;
+        })
+        .unwrap();
+    if released {
+        worker
+            .here
+            .lock()
+            .unwrap()
+            .released_on_connect
+            .push(format!("{machine}.root"));
+    }
+    worker.here.lock().unwrap().tells_released_late = late;
+    worker.start();
+    socket
+}
+
+/// The socket of the vmm that holds `machine`, and the phase it holds it in.
+fn held_at(worker: &Restartable, machine: &str) -> Option<std::path::PathBuf> {
+    worker
+        .processes
+        .running
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|(at, (_, vmm))| {
+            vmm.0
+                .lock()
+                .unwrap()
+                .holding
+                .as_ref()
+                .filter(|(held, _)| held.id == machine)
+                .map(|_| at.clone())
+        })
+}
+
+/// Whether the vmm at `socket` still holds `machine`.
+fn still_holds(worker: &Restartable, socket: &std::path::Path, machine: &str) -> bool {
+    worker
+        .processes
+        .running
+        .lock()
+        .unwrap()
+        .get(socket)
+        .is_some_and(|(_, vmm)| {
+            vmm.0
+                .lock()
+                .unwrap()
+                .holding
+                .as_ref()
+                .is_some_and(|(held, _)| held.id == machine)
+        })
+}
+
+fn given_up_disks(worker: &Restartable, machine: &str) -> usize {
+    let volume = format!("{machine}.root");
+    worker
+        .here
+        .lock()
+        .unwrap()
+        .disks
+        .iter()
+        .filter(|(what, of)| *what == "give up" && *of == volume)
+        .count()
+}
+
+/// The vmm is ended, never resumed, and nothing of the disk is taken back
+/// from it; a disk let go here is given up.
+async fn outlived_is_ended(machine: &str, phase: Phase, released: bool, late: Option<Duration>) {
+    let mut worker = Restartable::new().await;
+    let socket = outlived(&mut worker, machine, phase, released, late).await;
+    eventually("the vmm that is no run of the machine is ended", || {
+        !still_holds(&worker, &socket, machine)
+    })
+    .await;
+    if released {
+        eventually("the disk let go here is given up", || {
+            given_up_disks(&worker, machine) > 0
+        })
+        .await;
+    }
+    assert_eq!(
+        resumed_disks(&worker, machine),
+        0,
+        "nothing of its disk is taken back from it"
+    );
+    assert_eq!(
+        given_up_disks(&worker, machine),
+        usize::from(released),
+        "a disk let go here is given up, once"
+    );
+    worker.end().await;
+}
+
+#[tokio::test]
+async fn a_vmm_found_holding_a_machine_the_cluster_has_stopped_is_ended_never_resumed() {
+    outlived_is_ended("outlived-stopped", Phase::Stopped, false, None).await;
+}
+
+#[tokio::test]
+async fn a_vmm_found_holding_a_machine_the_cluster_has_stopped_gives_up_its_disk_let_go() {
+    outlived_is_ended("outlived-stopped-released", Phase::Stopped, true, None).await;
+}
+
+#[tokio::test]
+async fn a_vmm_found_holding_a_machine_the_cluster_has_hibernated_is_ended_never_resumed() {
+    outlived_is_ended("outlived-hibernated", Phase::Hibernated, false, None).await;
+}
+
+#[tokio::test]
+async fn a_vmm_found_holding_a_machine_the_cluster_has_hibernated_gives_up_its_disk_let_go() {
+    outlived_is_ended(
+        "outlived-hibernated-released",
+        Phase::Hibernated,
+        true,
+        None,
+    )
+    .await;
+}
+
+/// A storage server that says late what it holds let go: the vmm waits for
+/// its word, and the disk is given up all the same.
+#[tokio::test]
+async fn a_vmm_found_holding_a_machine_the_cluster_has_stopped_waits_to_hear_its_disk_let_go() {
+    outlived_is_ended(
+        "outlived-told-late",
+        Phase::Stopped,
+        true,
+        Some(Duration::from_secs(2)),
+    )
+    .await;
+}
+
+/// A machine of this worker's whose disk the storage server here still holds
+/// let go for a switch, and whose vmm ended with the worker's program; the
+/// cluster has it here, in `phase`, wanted running. Its start gives the disk
+/// up before it opens it, and the machine runs in a vmm of its own.
+async fn let_go_with_no_vmm_is_given_up_at_the_start(machine: &str, phase: Phase) {
+    let mut worker = Restartable::new().await;
+    worker.create_on(machine, eth0("10.64.0.9")).await;
+    worker.stop().await;
+    let socket = held_at(&worker, machine).expect("a vmm holds the machine");
+    crate::vmm::Processes::end(worker.processes.as_ref(), &socket, Duration::ZERO)
+        .await
+        .expect("the vmm ends");
+    worker
+        .local
+        .change(|state| {
+            let here = state.machines.get_mut(&MachineId::from(machine)).unwrap();
+            here.on = Some("worker-0".into());
+            here.moving = None;
+            here.wanted = Phase::Running;
+            here.phase = phase;
+        })
+        .unwrap();
+    worker
+        .here
+        .lock()
+        .unwrap()
+        .released_on_connect
+        .push(format!("{machine}.root"));
+    worker.start();
+    eventually("the machine runs in a vmm of its own", || {
+        worker.in_vmm(machine) == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    assert_eq!(
+        given_up_disks(&worker, machine),
+        1,
+        "the disk let go here is given up before the start opens it"
+    );
+    assert_eq!(
+        resumed_disks(&worker, machine),
+        0,
+        "nothing of it is taken back"
+    );
+    worker.end().await;
+}
+
+#[tokio::test]
+async fn a_disk_let_go_here_of_a_machine_stopped_since_is_given_up_before_its_start() {
+    let_go_with_no_vmm_is_given_up_at_the_start("let-go-stopped", Phase::Stopped).await;
+}
+
+#[tokio::test]
+async fn a_disk_let_go_here_of_a_machine_whose_vmm_ended_is_given_up_before_its_start() {
+    let_go_with_no_vmm_is_given_up_at_the_start("let-go-ended", Phase::Running).await;
+}
+
+/// While the record still has the machine moving to another worker, a disk
+/// let go here for that move is not given up until the cluster has agreed
+/// that the move is called off: a copy of its switch may still be on its way,
+/// and the call-off agreed first refuses it. This worker asks for the call-off
+/// itself, so a move that nothing else calls off does not keep the machine
+/// down for good: once it is agreed, the disk is given up and the machine
+/// starts here.
+#[tokio::test]
+async fn a_disk_let_go_for_a_move_not_called_off_is_given_up_once_this_worker_calls_the_move_off() {
+    let machine = "let-go-moving";
+    let mut worker = Restartable::new().await;
+    worker.create_on(machine, eth0("10.64.0.9")).await;
+    worker.stop().await;
+    let socket = held_at(&worker, machine).expect("a vmm holds the machine");
+    crate::vmm::Processes::end(worker.processes.as_ref(), &socket, Duration::ZERO)
+        .await
+        .expect("the vmm ends");
+    worker
+        .local
+        .change(|state| {
+            let here = state.machines.get_mut(&MachineId::from(machine)).unwrap();
+            here.on = Some("worker-0".into());
+            here.moving = Some("worker-1".into());
+            here.wanted = Phase::Running;
+            here.phase = Phase::Running;
+        })
+        .unwrap();
+    worker
+        .here
+        .lock()
+        .unwrap()
+        .released_on_connect
+        .push(format!("{machine}.root"));
+    worker.start();
+    eventually("the machine runs here once its move is called off", || {
+        worker.in_vmm(machine) == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    assert_eq!(
+        worker.local.state().machines[&MachineId::from(machine)].moving,
+        None,
+        "the cluster has the move called off"
+    );
+    assert_eq!(
+        given_up_disks(&worker, machine),
+        1,
+        "its disk is given up before the start opens it"
+    );
+    assert_eq!(resumed_disks(&worker, machine), 0);
+    worker.end().await;
+}
+
+/// The machine then starts as any does, in a vmm of its own.
+#[tokio::test]
+async fn a_machine_stopped_elsewhere_whose_old_vmm_is_ended_starts_as_any_does() {
+    let mut worker = Restartable::new().await;
+    let socket = outlived(&mut worker, "outlived-starts", Phase::Stopped, true, None).await;
+    eventually("the machine runs in a vmm of its own", || {
+        held_at(&worker, "outlived-starts").is_some_and(|at| at != socket)
+            && worker.in_vmm("outlived-starts") == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    assert!(!still_holds(&worker, &socket, "outlived-starts"));
+    assert_eq!(resumed_disks(&worker, "outlived-starts"), 0);
+    worker.end().await;
+}
+
 /// The undo has the cluster agree that the move is called off before it takes
 /// anything back, so a switch the stopped program had handed to the leader
 /// and that comes after it is refused: the machine is moving nowhere.
@@ -967,5 +1256,417 @@ async fn a_still_copy_asked_back_is_brought_back_and_reports_nothing_of_the_mach
         "no call-off of the move is reported from here"
     );
     worker_1.cancel();
+    worker.end().await;
+}
+
+/// A wanted stop whose vmm cannot be ended yet neither lets the machine's
+/// disks go nor says it stopped; a later pass ends it, and then it is.
+#[tokio::test]
+async fn a_stop_whose_vmm_does_not_end_is_said_only_once_a_later_pass_ends_it() {
+    let worker = Restartable::new().await;
+    worker.create("end-fails").await;
+    worker.processes.ends_fail.store(true, Ordering::SeqCst);
+    want(
+        &worker.local,
+        Want::Want {
+            machine: "end-fails".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_ne!(
+        worker.local.state().machines[&MachineId::from("end-fails")].phase,
+        Phase::Stopped,
+        "not said stopped while its vmm does not end"
+    );
+    assert_eq!(
+        holders(&worker.processes, "end-fails"),
+        1,
+        "its vmm is there"
+    );
+    let volume = String::from("end-fails.root");
+    let let_go = |worker: &Restartable| {
+        let here = worker.here.lock().unwrap();
+        here.dropped.contains(&volume) || here.disks.iter().any(|(_, disk)| *disk == volume)
+    };
+    assert!(
+        !let_go(&worker),
+        "its disks are not let go while its vmm may still write"
+    );
+    worker.processes.ends_fail.store(false, Ordering::SeqCst);
+    want(&worker.local, phase_of("end-fails", Phase::Stopped)).await;
+    assert!(let_go(&worker), "and then its disks are let go");
+    assert_eq!(
+        holders(&worker.processes, "end-fails"),
+        0,
+        "a later pass ends it"
+    );
+    worker.end().await;
+}
+
+/// A vmm there that says nothing at all is hung whole: a machine wanted
+/// stopped is given up from it after as many looks as a vmm may take no
+/// connection, and is said stopped.
+#[tokio::test]
+async fn a_machine_wanted_stopped_whose_vmm_says_nothing_is_given_up_from_it() {
+    let worker = Restartable::new().await;
+    worker.create("hung-stop").await;
+    worker
+        .processes
+        .starts
+        .holding_fails
+        .store(usize::MAX, Ordering::SeqCst);
+    want(
+        &worker.local,
+        Want::Want {
+            machine: "hung-stop".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    want(&worker.local, phase_of("hung-stop", Phase::Stopped)).await;
+    assert_eq!(
+        holders(&worker.processes, "hung-stop"),
+        0,
+        "its vmm is ended"
+    );
+    worker
+        .processes
+        .starts
+        .holding_fails
+        .store(0, Ordering::SeqCst);
+    worker.end().await;
+}
+
+/// A machine wanted running whose vmm says nothing keeps its vmm: it is
+/// looked at again, however many looks find it silent.
+#[tokio::test]
+async fn a_machine_wanted_running_whose_vmm_says_nothing_keeps_it() {
+    let worker = Restartable::new().await;
+    worker.create("hung-run").await;
+    let starts = &worker.processes.starts;
+    let before = starts.holdings.load(Ordering::SeqCst);
+    starts.holding_fails.store(usize::MAX, Ordering::SeqCst);
+    for nudge in 0..6 {
+        worker.nudge(&format!("hung-run-nudge-{nudge}")).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    eventually("several looks find it silent", || {
+        starts.holdings.load(Ordering::SeqCst) >= before + 4
+    })
+    .await;
+    assert_eq!(
+        holders(&worker.processes, "hung-run"),
+        1,
+        "the vmm is not ended"
+    );
+    assert_eq!(
+        worker.local.state().machines[&MachineId::from("hung-run")].phase,
+        Phase::Running
+    );
+    starts.holding_fails.store(0, Ordering::SeqCst);
+    worker.end().await;
+}
+
+/// A vmm that answers what it holds with an error is not hung, however many
+/// looks it answers so: a machine wanted stopped is not given up from it.
+#[tokio::test]
+async fn a_vmm_that_answers_with_an_error_is_not_taken_for_one_hung() {
+    let worker = Restartable::new().await;
+    worker.create("refuses").await;
+    let starts = &worker.processes.starts;
+    starts.holding_refuses.store(true, Ordering::SeqCst);
+    let before = starts.holdings.load(Ordering::SeqCst);
+    want(
+        &worker.local,
+        Want::Want {
+            machine: "refuses".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    for nudge in 0..6 {
+        worker.nudge(&format!("refuses-nudge-{nudge}")).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    eventually("several looks are answered with an error", || {
+        starts.holdings.load(Ordering::SeqCst) >= before + 4
+    })
+    .await;
+    assert_eq!(
+        holders(&worker.processes, "refuses"),
+        1,
+        "its vmm is not ended as one hung"
+    );
+    assert_ne!(
+        worker.local.state().machines[&MachineId::from("refuses")].phase,
+        Phase::Stopped
+    );
+    starts.holding_refuses.store(false, Ordering::SeqCst);
+    want(&worker.local, phase_of("refuses", Phase::Stopped)).await;
+    worker.end().await;
+}
+
+/// A machine whose vmm ended while the worker's program was stopped is
+/// started again at the program's start, over its regions made anew: the
+/// regions its run that ended left in the host module are given up first,
+/// never kept beside the new ones at the same place, holding memory for
+/// nothing and named in every later point.
+#[tokio::test]
+async fn a_machine_started_again_after_its_vmm_ended_unseen_keeps_no_region_of_the_run_before() {
+    let machine = "ended-unseen-regions";
+    let mut worker = Restartable::new().await;
+    worker.create_on(machine, eth0("10.64.0.9")).await;
+    let before: Vec<RegionName> = worker
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .regions
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(before.len(), 1, "one region of the machine: {before:?}");
+    worker.stop().await;
+    let socket = held_at(&worker, machine).expect("a vmm holds the machine");
+    crate::vmm::Processes::end(worker.processes.as_ref(), &socket, Duration::ZERO)
+        .await
+        .expect("the vmm ends");
+    // The run before's region lies on a frozen layer of its own that nothing
+    // else holds: as a freeze of it leaves it.
+    let frozen = MemoryLayerName::from("ended-unseen-regions.f0");
+    {
+        let mut module = worker.memory.0.lock().unwrap();
+        module.layers.insert(frozen.clone());
+        if let Some((under, _)) = module.regions.get_mut(&before[0]) {
+            under.push(frozen.clone());
+        }
+    }
+    let path = worker.directory.path().join("held.json");
+    let mut held: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    held[machine]["regions"][0]["under"] = serde_json::json!([frozen.0.clone()]);
+    std::fs::write(&path, serde_json::to_vec(&held).unwrap()).unwrap();
+    worker.start();
+    eventually("the machine runs in a vmm of its own again", || {
+        held_at(&worker, machine).is_some_and(|at| at != socket)
+            && worker.in_vmm(machine) == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    let regions: Vec<RegionName> = worker
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .regions
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(regions.len(), 1, "only the region made anew: {regions:?}");
+    assert!(
+        !regions.contains(&before[0]),
+        "the run before's region is given up"
+    );
+    let held: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(worker.directory.path().join("held.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        held[machine]["regions"].as_array().map(Vec::len),
+        Some(1),
+        "the record names the new region alone: {held}"
+    );
+    assert!(
+        !worker.memory.0.lock().unwrap().layers.contains(&frozen),
+        "the run before's layer that nothing lies on is given up"
+    );
+    worker.end().await;
+}
+
+/// A machine hibernated whose point lists two regions of its own at 0 (a
+/// run that ended unseen left one beside the next) wakes: one region is
+/// made, the one made last, and it runs.
+#[tokio::test]
+async fn a_wake_from_a_point_with_two_own_regions_at_one_place_makes_the_newer_and_runs() {
+    let machine = "two-at-zero";
+    let worker = Restartable::new().await;
+    worker.create_on(machine, eth0("10.64.0.9")).await;
+    want(
+        &worker.local,
+        Want::Want {
+            machine: machine.into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(&worker.local, phase_of(machine, Phase::Hibernated)).await;
+    let point = worker.local.state().machines[&MachineId::from(machine)]
+        .from
+        .clone()
+        .expect("hibernated from its point");
+    let older = MemoryLayerName::from(format!("{machine}.1"));
+    worker
+        .local
+        .change(|state| {
+            let taken = state
+                .points
+                .get_mut(&point)
+                .and_then(|point| point.taken.as_mut())
+                .expect("taken");
+            let size = taken.memory[0].size;
+            taken.memory.push(crate::state::Region {
+                at: 0,
+                size,
+                layers: vec![older.clone()],
+            });
+        })
+        .unwrap();
+    let before = worker.memory.0.lock().unwrap().regions.len();
+    want(
+        &worker.local,
+        Want::Want {
+            machine: machine.into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    eventually("the machine runs again", || {
+        worker.in_vmm(machine) == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    let (count, older_made) = {
+        let module = worker.memory.0.lock().unwrap();
+        (
+            module.regions.len(),
+            module
+                .regions
+                .values()
+                .any(|(under, _)| under.contains(&older)),
+        )
+    };
+    assert_eq!(count, before + 1, "one region is made for the place");
+    assert!(!older_made, "the older region of the place is not made");
+    worker.end().await;
+}
+
+/// What makes "made last" the run that went on, pinned: a record that holds a
+/// borrowed region R first, lying on another machine's layer, and the
+/// machine's own N after it, at one place, as a release before 2966's mend
+/// could leave it. Each hold freezes R before N, so N's newest layer is
+/// stamped later at every freeze; after two captures and a hibernation the
+/// wake makes N's place from N, never from R.
+#[tokio::test]
+async fn a_borrowed_region_recorded_first_is_frozen_first_and_the_wake_makes_the_machine_s_own() {
+    let machine = "pinned-order";
+    let mut worker = Restartable::new().await;
+    worker.create_on(machine, eth0("10.64.0.9")).await;
+    worker.stop().await;
+    let theirs = MemoryLayerName::from("other.18ed");
+    let borrowed = RegionName::from("region-b");
+    let size = {
+        let mut module = worker.memory.0.lock().unwrap();
+        module.layers.insert(theirs.clone());
+        module.regions.insert(
+            borrowed.clone(),
+            (
+                vec![theirs.clone()],
+                MemoryLayerName::from(format!("{machine}.1")),
+            ),
+        );
+        module.mapped.insert(
+            borrowed.clone(),
+            crate::work::memory_name(&MachineId::from(machine)),
+        );
+        64 * MIB
+    };
+    let path = worker.directory.path().join("held.json");
+    let mut held: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let regions = held[machine]["regions"].as_array_mut().expect("regions");
+    regions.insert(
+        0,
+        serde_json::json!({
+            "name": borrowed.0,
+            "at": 0,
+            "size": size,
+            "under": [theirs.0],
+            "own": format!("{machine}.1"),
+        }),
+    );
+    std::fs::write(&path, serde_json::to_vec(&held).unwrap()).unwrap();
+    worker.start();
+    for point in ["p1", "p2"] {
+        want(
+            &worker.local,
+            Want::Capture {
+                machine: machine.into(),
+                point: point.into(),
+            },
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while worker
+                .local
+                .state()
+                .points
+                .get(&PointId::from(point))
+                .is_none_or(|found| found.taken.is_none())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the capture is taken");
+    }
+    let regions = worker.local.state().points[&PointId::from("p2")]
+        .taken
+        .clone()
+        .expect("taken")
+        .memory;
+    let stamp = |region: &crate::state::Region| {
+        let newest = region.layers.last().expect("a layer");
+        u128::from_str_radix(newest.0.rsplit_once('.').expect("stamped").1, 16).unwrap()
+    };
+    let (on_theirs, own): (Vec<_>, Vec<_>) = regions
+        .iter()
+        .partition(|region| region.layers.contains(&theirs));
+    assert_eq!((on_theirs.len(), own.len()), (1, 1), "{regions:?}");
+    assert!(
+        stamp(own[0]) > stamp(on_theirs[0]),
+        "the region recorded after is frozen after, at every freeze: {regions:?}"
+    );
+    want(
+        &worker.local,
+        Want::Want {
+            machine: machine.into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(&worker.local, phase_of(machine, Phase::Hibernated)).await;
+    want(
+        &worker.local,
+        Want::Want {
+            machine: machine.into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    eventually("the machine wakes and runs", || {
+        worker.in_vmm(machine) == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    let over_theirs = worker
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .regions
+        .values()
+        .any(|(under, _)| under.contains(&theirs));
+    assert!(
+        !over_theirs,
+        "no region is made over the other machine's layer"
+    );
     worker.end().await;
 }

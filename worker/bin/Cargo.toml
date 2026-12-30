@@ -52,7 +52,7 @@ protox.workspace = true
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
-virtax-cluster = { workspace = true, features = ["counted", "from-rest", "rules-at", "rules-five", "telemetry"] }
+virtax-cluster = { workspace = true, features = ["apply-held", "counted", "from-rest", "proposals-said", "rules-at", "rules-five", "telemetry"] }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }

@@ -13,9 +13,9 @@ use super::erofs::{BadPlan, Image};
 use crate::proto::saved::Plan;
 
 const MAGIC: &[u8; 8] = b"virtax-a";
-const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 1;
 const FIXED: u64 = 20;
-const PAGE: u64 = 4096;
+pub(super) const PAGE: u64 = 4096;
 const CHUNK: usize = 1 << 20;
 const MOST_PLAN: u64 = 64 << 20;
 
@@ -140,6 +140,14 @@ pub fn open(path: &Path) -> Result<Opened, Unseen> {
             at + image.bytes()
         )));
     }
+    // Found again: said used, for the worker's sweep, by its modification
+    // time, which no read moves and no mount option (noatime, relatime)
+    // leaves out. Nothing else reads it: the image is named by what it holds.
+    if let Err(error) =
+        file.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()))
+    {
+        tracing::debug!(file = %path.display(), %error, "the assets found again are not said used");
+    }
     Ok(Opened { file, image, at })
 }
 
@@ -178,6 +186,41 @@ pub fn opened_as(path: &Path, wanted: &SeenName) -> Result<Opened, Unseen> {
         });
     }
     Ok(opened)
+}
+
+/// The files under `directory` some process here maps, as /proc/*/maps
+/// says. The kernel prints a mapping's path with every link in it resolved,
+/// so `directory` is resolved too before the two are compared: a cache
+/// reached through a link (a directory moved to another disk and linked
+/// back) is found mapped as well.
+pub fn mapped_under(directory: &Path) -> std::collections::BTreeSet<PathBuf> {
+    let directory = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+    let mut mapped = std::collections::BTreeSet::new();
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return mapped;
+    };
+    for process in processes.filter_map(Result::ok) {
+        if !process
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            continue;
+        }
+        let Ok(maps) = std::fs::read_to_string(process.path().join("maps")) else {
+            continue;
+        };
+        for line in maps.lines() {
+            let Some(at) = line.find('/') else {
+                continue;
+            };
+            let path = Path::new(line[at..].trim_end_matches(" (deleted)"));
+            if path.starts_with(&directory) {
+                mapped.insert(path.to_path_buf());
+            }
+        }
+    }
+    mapped
 }
 
 pub fn kept(cache: &Path, name: &SeenName) -> PathBuf {

@@ -9,6 +9,18 @@ judge, the outside echo host).
   judge LOG FROM TO      from a LOG and a window of epoch seconds: the longest time without an answer in it,
                          and how many times the connection broke in it, as JSON
 
+For worker/try/fork-flows, a machine that speaks first and a caller that only listens:
+  talk PORT LOG          to each connection, a line every 50 ms, the caller's echo of each timed
+  stream PORT            to each connection, a line every 50 ms, never reading
+  echo HOST PORT LOG     the caller of talk: echo each line back, each written down as it comes
+  listen HOST PORT LOG   the caller of stream: never write, each line written down as it comes
+  fork DIR OUTHOST OUTPORT PEERHOST PEERPORT
+                         talk on 7001 (DIR/talk.log), stream on 7002, and a kept connection to OUTHOST OUTPORT
+                         (DIR/outbound.log) and to PEERHOST PEERPORT (DIR/east-west.log); and on 127.0.0.1:7009 a
+                         token it drew at its start and keeps in memory alone (never on its disk): a machine started
+                         from a point of it answers the same token, one started anew another
+  marker                 the token 127.0.0.1:7009 answers, on one line
+
 A LOG has one line per event: "ok SENT ANSWERED", "broke WHEN why", "fail WHEN why".
 """
 
@@ -90,6 +102,80 @@ def ask(host, port, log):
         time.sleep(max(0, EVERY - (time.time() - sent)))
 
 
+def talk(port, log):
+    os.makedirs(os.path.dirname(log) or ".", exist_ok=True)
+    out = open(log, "a", buffering=1)
+
+    def speak(connection):
+        with connection:
+            reader = connection.makefile("rb")
+            sequence = 0
+            try:
+                while True:
+                    sent = time.time()
+                    sequence += 1
+                    connection.sendall(b"%d\n" % sequence)
+                    if not reader.readline():
+                        raise OSError("closed by the other side")
+                    out.write("ok %.3f %.3f\n" % (sent, time.time()))
+                    time.sleep(max(0, EVERY - (time.time() - sent)))
+            except OSError as error:
+                out.write("broke %.3f %s\n" % (time.time(), str(error).replace(" ", "_")))
+
+    accept(port, speak)
+
+
+def stream(port):
+    def send(connection):
+        with connection:
+            try:
+                while True:
+                    connection.sendall(b"%.3f\n" % time.time())
+                    time.sleep(EVERY)
+            except OSError:
+                pass
+
+    accept(port, send)
+
+
+def accept(port, each, address="0.0.0.0"):
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((address, port))
+    listener.listen(64)
+    while True:
+        connection, _ = listener.accept()
+        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        threading.Thread(target=each, args=(connection,), daemon=True).start()
+
+
+def follow(host, port, log, answer):
+    """A caller that reads what the other side sends first, writing each line down as it comes, and echoes it
+    back when ANSWER; a broken connection is written down and made again."""
+    out = open(log, "a", buffering=1)
+    while True:
+        try:
+            connection = connect(host, port)
+            connection.settimeout(30)
+            reader = connection.makefile("rb")
+        except OSError as error:
+            out.write("fail %.3f %s\n" % (time.time(), str(error).replace(" ", "_")))
+            time.sleep(EVERY)
+            continue
+        try:
+            while True:
+                line = reader.readline()
+                if not line:
+                    raise OSError("closed by the other side")
+                if answer:
+                    connection.sendall(line)
+                now = time.time()
+                out.write("ok %.3f %.3f\n" % (now, now))
+        except OSError as error:
+            out.write("broke %.3f %s\n" % (time.time(), str(error).replace(" ", "_")))
+            connection.close()
+
+
 def judge(log, start, end):
     last, longest, broke, failed, answers = None, 0.0, 0, 0, 0
     for line in open(log):
@@ -123,5 +209,30 @@ if __name__ == "__main__":
     elif what == "both":
         threading.Thread(target=serve, args=(int(sys.argv[2]),), daemon=True).start()
         keep(sys.argv[3], int(sys.argv[4]), sys.argv[5])
+    elif what == "talk":
+        talk(int(sys.argv[2]), sys.argv[3])
+    elif what == "stream":
+        stream(int(sys.argv[2]))
+    elif what == "echo":
+        follow(sys.argv[2], int(sys.argv[3]), sys.argv[4], True)
+    elif what == "listen":
+        follow(sys.argv[2], int(sys.argv[3]), sys.argv[4], False)
+    elif what == "marker":
+        with socket.create_connection(("127.0.0.1", 7009), timeout=5) as connection:
+            print(connection.makefile("r").readline().strip())
+    elif what == "fork":
+        folder = sys.argv[2]
+        token = os.urandom(16).hex().encode() + b"\n"
+
+        def answer(connection):
+            with connection:
+                connection.sendall(token)
+
+        threading.Thread(target=lambda: accept(7009, answer, "127.0.0.1"), daemon=True).start()
+        threading.Thread(target=talk, args=(7001, folder + "/talk.log"), daemon=True).start()
+        threading.Thread(target=stream, args=(7002,), daemon=True).start()
+        threading.Thread(target=keep, args=(sys.argv[3], int(sys.argv[4]), folder + "/outbound.log"),
+                         daemon=True).start()
+        keep(sys.argv[5], int(sys.argv[6]), folder + "/east-west.log")
     elif what == "judge":
         judge(sys.argv[2], float(sys.argv[3]), float(sys.argv[4]))

@@ -3,7 +3,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use tokio::sync::oneshot;
 use tonic::Status;
 
-use super::failure::{Failure, Kind};
+use super::failure::Failure;
 use super::passwd::{self, Unresolved};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,9 +47,6 @@ impl Place {
                 let user = User::resolve(self.root(), name).map_err(|unresolved| {
                     Status::from(match unresolved {
                         Unresolved::NoSuchUser(user) => Failure::NoSuchUser(user),
-                        Unresolved::Unreadable { path, errno } => {
-                            Failure::At(Kind::of(errno), path.as_bytes().to_vec())
-                        }
                     })
                 })?;
                 Ok(Self { user, ..self })

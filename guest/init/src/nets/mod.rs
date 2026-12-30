@@ -57,6 +57,13 @@ pub fn mac(address: Ipv4Addr) -> Mac {
     [0x02, 0x00, a, b, c, d]
 }
 
+/// The address a hardware address follows from, when it is one [`mac`]
+/// gives.
+fn address_of(mac: Mac) -> Option<Ipv4Addr> {
+    let [first, second, a, b, c, d] = mac;
+    (first == 0x02 && second == 0x00).then(|| Ipv4Addr::new(a, b, c, d))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wanted {
     pub net: String,
@@ -65,9 +72,33 @@ pub struct Wanted {
     pub largest: u32,
     pub servers: Vec<String>,
     pub routes: Vec<(Ipv4Addr, u8)>,
+    /// The net's address at the point the machine was carried on from,
+    /// which its device's hardware address follows from until init sets it;
+    /// none when not told (no point of another machine, a worker before).
+    pub former: Option<Ipv4Addr>,
 }
 
 impl Wanted {
+    /// The settings this was read from.
+    fn settings(&self) -> NetSettings {
+        NetSettings {
+            net: self.net.clone(),
+            address: self.address.to_string(),
+            gateway: self.gateway.to_string(),
+            largest: self.largest,
+            name_servers: self.servers.clone(),
+            routes: self
+                .routes
+                .iter()
+                .map(|(address, prefix)| format!("{address}/{prefix}"))
+                .collect(),
+            former: self
+                .former
+                .map(|former| former.to_string())
+                .unwrap_or_default(),
+        }
+    }
+
     /// Whether `other` needs the interface set anew: all but the routes,
     /// which are set without taking the interface down.
     fn same_link(&self, other: &Self) -> bool {
@@ -129,6 +160,7 @@ impl TryFrom<&NetSettings> for Wanted {
             })?,
             largest: settings.largest,
             servers: settings.name_servers.clone(),
+            former: settings.former.parse().ok(),
             routes: settings
                 .routes
                 .iter()
@@ -170,6 +202,123 @@ pub struct Known {
     patience: Duration,
 }
 
+#[cfg(test)]
+impl Known {
+    /// For a test: init knows `net` as the interface `index`.
+    pub(crate) fn remember(&mut self, net: &str, index: u32) {
+        self.interfaces.insert(net.to_owned(), index);
+    }
+
+    /// For a test: the interface init knows `net` as.
+    pub(crate) fn interface_of(&self, net: &str) -> Option<u32> {
+        self.interfaces.get(net).copied()
+    }
+}
+
+impl Known {
+    /// What init knows of the nets, for the next library (a replace): each
+    /// net's interface, what was set of it, the first net, the masters.
+    pub fn handed(&self) -> crate::handoff::Nets {
+        let pairs = |map: &BTreeMap<String, u32>| {
+            map.iter()
+                .map(|(net, index)| crate::handoff::NetIndex {
+                    net: net.clone(),
+                    index: *index,
+                })
+                .collect()
+        };
+        // Every field is named: one added is handed, or said here not to be.
+        let Self {
+            interfaces,
+            set,
+            first,
+            masters,
+            drivers: _,
+            patience: _,
+        } = self;
+        crate::handoff::Nets {
+            interfaces: pairs(interfaces),
+            set: set.values().map(Wanted::settings).collect(),
+            first: first.clone(),
+            masters: pairs(masters),
+        }
+    }
+
+    /// What the library before knew of the nets, as it handed it: none from
+    /// a library that handed nothing of them.
+    /// What the library before knew of the nets: as it handed them, or,
+    /// from a library that handed nothing of them, rebuilt from the nets it
+    /// was told (`begun`): each net's interface is the one whose hardware
+    /// address follows from the net's address, which the library before gave
+    /// it when it set it. Exact, and kept through a hibernation with this
+    /// library's memory, so that a begin told no former address after it (a
+    /// wake) still finds every net where it is.
+    pub fn taken_or_rebuilt(nets: Option<crate::handoff::Nets>, begun: &[NetSettings]) -> Self {
+        match nets {
+            Some(nets) => Self::taken(Some(nets)),
+            None => {
+                let mut known = Self::default();
+                known.rebuild(begun);
+                known
+            }
+        }
+    }
+
+    /// Learns, from the nets `told` the library before set, which of the
+    /// machine's interfaces each is: the one whose hardware address follows
+    /// from its address. A net none is found for stays unknown.
+    pub fn rebuild(&mut self, told: &[NetSettings]) {
+        let Ok(found) = interfaces(self.drivers) else {
+            return;
+        };
+        for wanted in told
+            .iter()
+            .filter_map(|settings| Wanted::try_from(settings).ok())
+        {
+            let interface = found.iter().find(|interface| {
+                interface.ours
+                    && interface.mac == mac(wanted.address)
+                    && !self
+                        .interfaces
+                        .values()
+                        .any(|index| *index == interface.index)
+            });
+            // The first net told is the first, found or not, as the library
+            // before took it.
+            if self.first.is_none() {
+                self.first = Some(wanted.net.clone());
+            }
+            if let Some(interface) = interface {
+                self.interfaces.insert(wanted.net.clone(), interface.index);
+                self.set.insert(wanted.net.clone(), wanted);
+            }
+        }
+    }
+
+    pub fn taken(nets: Option<crate::handoff::Nets>) -> Self {
+        let Some(nets) = nets else {
+            return Self::default();
+        };
+        let pairs = |list: Vec<crate::handoff::NetIndex>| {
+            list.into_iter()
+                .map(|pair| (pair.net, pair.index))
+                .collect::<BTreeMap<_, _>>()
+        };
+        Self {
+            interfaces: pairs(nets.interfaces),
+            set: nets
+                .set
+                .iter()
+                .filter_map(|settings| Wanted::try_from(settings).ok())
+                .map(|wanted| (wanted.net.clone(), wanted))
+                .collect(),
+            first: nets.first,
+            masters: pairs(nets.masters),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for Known {
     fn default() -> Self {
         Self {
@@ -200,10 +349,52 @@ struct Interface {
     /// Whether it is one of the machine's own nets, by its driver.
     ours: bool,
     up: bool,
+    /// Whether it is one of the machine's own nets, up, with the address its
+    /// hardware address follows from: a net an init set before, whose
+    /// address has changed since (a machine carried on from a point).
+    carried: bool,
+}
+
+/// Takes off every address of another machine an interface still has while
+/// init waits for a net's device: the device of a net told with a former
+/// address (its hardware address follows from it), still carrying it, which
+/// is no net's address now. Nothing else is touched: no interface a net was
+/// not told for, no address a worker did not name.
+fn another_machines_taken_off(found: &[Interface], wanted: &[Wanted]) {
+    let Ok(mut netlink) = Netlink::open() else {
+        return;
+    };
+    for interface in found.iter().filter(|interface| interface.carried) {
+        let Some(own) = address_of(interface.mac) else {
+            continue;
+        };
+        if wanted.iter().any(|net| net.address == own)
+            || !wanted.iter().any(|net| net.former == Some(own))
+        {
+            continue;
+        }
+        let Ok(addresses) = netlink.addresses(interface.index) else {
+            continue;
+        };
+        for (address, prefix) in addresses.into_iter().filter(|(address, _)| *address == own) {
+            match netlink.forget(interface.index, address, prefix) {
+                Ok(()) => {
+                    tracing::info!(interface = %interface.name, %address, "an address of another machine is taken off while its net waits")
+                }
+                Err(error) => {
+                    tracing::warn!(interface = %interface.name, %address, %error, "cannot take off an address of another machine")
+                }
+            }
+        }
+    }
 }
 
 /// The interface of each net: the one it was set on before, else the one
-/// whose hardware address follows from its address. Once `late`, a net still
+/// whose hardware address follows from its address, else the one whose
+/// hardware address follows from the address it had at the point the machine
+/// was carried on from (`former`, as the worker tells it): exactly, by its
+/// device, under an init that knows nothing of the nets (one given an older
+/// library's hand-off, or a point of one). Once `late`, a net still
 /// without one takes, by order, one of the machine's nets not taken that is
 /// up or came while init waited (`before` lists those there when it began):
 /// for a net whose address changed (a machine carried on from a point) under
@@ -253,6 +444,40 @@ fn choose(
         if chosen.iter().any(|(chosen, _)| *chosen == at) {
             continue;
         }
+        let Some(former) = net.former else {
+            continue;
+        };
+        let device = ours
+            .iter()
+            .find(|interface| interface.mac == mac(former) && !claimed.contains(&interface.index));
+        if let Some(interface) = device {
+            claimed.push(interface.index);
+            chosen.push((at, (*interface).clone()));
+        }
+    }
+    // By order only where nothing better can be told and order is all there
+    // is: a worker before, which tells no former address, one net left, and
+    // one of the machine's nets an init set before under an address since
+    // changed. A worker that tells former addresses is never second-guessed:
+    // a carried device no told net names is another net's.
+    let unmatched: Vec<usize> = (0..wanted.len())
+        .filter(|at| !chosen.iter().any(|(chosen, _)| chosen == at))
+        .collect();
+    let carried: Vec<&Interface> = ours
+        .iter()
+        .filter(|interface| interface.carried && !claimed.contains(&interface.index))
+        .copied()
+        .collect();
+    if let ([at], [interface]) = (unmatched.as_slice(), carried.as_slice())
+        && wanted.iter().all(|net| net.former.is_none())
+    {
+        claimed.push(interface.index);
+        chosen.push((*at, (*interface).clone()));
+    }
+    for (at, net) in wanted.iter().enumerate() {
+        if chosen.iter().any(|(chosen, _)| *chosen == at) {
+            continue;
+        }
         let interface = ours
             .iter()
             .find(|interface| {
@@ -287,10 +512,25 @@ fn interfaces(drivers: &[&str]) -> io::Result<Vec<Interface>> {
                 name: net.name,
                 mac,
                 ours,
+                carried: false,
             })
         })
         .collect::<io::Result<_>>()?;
     found.sort_by_key(|interface| interface.index);
+    // Which of them carry the address their hardware address follows from:
+    // none is said to when the addresses cannot be read.
+    if let Ok(mut netlink) = Netlink::open() {
+        for interface in found
+            .iter_mut()
+            .filter(|interface| interface.ours && interface.up)
+        {
+            interface.carried = address_of(interface.mac).is_some_and(|own| {
+                netlink
+                    .addresses(interface.index)
+                    .is_ok_and(|addresses| addresses.iter().any(|(address, _)| *address == own))
+            });
+        }
+    }
     Ok(found)
 }
 
@@ -590,6 +830,7 @@ impl Known {
                     if !waited {
                         tracing::info!(%net, "the net has no interface in the machine yet; waiting for its device");
                         waited = true;
+                        another_machines_taken_off(&found, &wanted);
                     }
                     std::thread::sleep(LOOK_AGAIN);
                 }
@@ -748,6 +989,7 @@ mod tests {
             largest: 1500,
             servers: vec!["1.1.1.1".into()],
             routes: Vec::new(),
+            former: None,
         }
     }
 
@@ -758,6 +1000,7 @@ mod tests {
             mac,
             ours: true,
             up: true,
+            carried: false,
         }
     }
 
@@ -768,13 +1011,14 @@ mod tests {
     }
 
     fn passes_inside_a_namespace_of_its_own(test: &str) -> bool {
-        let mut child = std::process::Command::new("unshare")
-            .args(["--map-root-user", "--net"])
-            .arg(std::env::current_exe().expect("the test's own program"))
-            .args(["--exact", test, "--ignored"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("unshare runs");
+        let mut child =
+            crate::off_the_host::command("unshare", &[crate::off_the_host::Namespace::Net])
+                .args(["--map-root-user", "--net"])
+                .arg(std::env::current_exe().expect("the test's own program"))
+                .args(["--exact", test, "--ignored"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("unshare runs");
         let mut said = String::new();
         std::io::Read::read_to_string(
             child.stdout.as_mut().expect("the child's output"),
@@ -788,6 +1032,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by the_loopback_comes_up_in_a_namespace_of_its_own"]
     fn inside_the_loopback_is_up() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         loopback().expect("the loopback comes up");
         for at in ["127.0.0.1:0", "[::1]:0"] {
             let listener = std::net::TcpListener::bind(at).expect("the loopback has its address");
@@ -977,6 +1222,7 @@ mod tests {
             largest: 1400,
             name_servers: vec!["1.1.1.1".into()],
             routes: Vec::new(),
+            former: String::new(),
         }
     }
 
@@ -991,6 +1237,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_net_is_set_and_changed_in_place_in_a_namespace_of_its_own"]
     fn inside_a_net_is_set_and_changed_in_place() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         let made = std::process::Command::new("ip")
             .args([
                 "link", "add", "virtax0", "type", "veth", "peer", "name", "virtax1",
@@ -1094,6 +1341,16 @@ mod tests {
             largest: 1400,
             name_servers: vec!["10.64.0.1".into()],
             routes: routes.iter().map(|route| (*route).to_owned()).collect(),
+            former: String::new(),
+        }
+    }
+
+    /// `net` as told to a machine carried on from a point where it had
+    /// `former`.
+    fn carried_on(net: NetSettings, former: &str) -> NetSettings {
+        NetSettings {
+            former: former.into(),
+            ..net
         }
     }
 
@@ -1199,6 +1456,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by two_nets_from_the_start_send_through_the_first_in_a_namespace_of_its_own"]
     fn inside_two_nets_from_the_start_send_through_the_first() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let mut known = known();
         known
@@ -1228,6 +1486,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_block_a_net_is_no_longer_the_way_to_goes_in_a_namespace_of_its_own"]
     fn inside_a_block_a_net_is_no_longer_the_way_to_goes() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let mut known = known();
         let side = |routes: &[&str]| net("side", "10.64.1.2", routes);
@@ -1272,6 +1531,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_net_given_to_a_running_machine_never_takes_the_first_place_in_a_namespace_of_its_own"]
     fn inside_a_net_given_to_a_running_machine_never_takes_the_first_place() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let mut known = known();
         known.set(&[main_net()]).expect("the first net is set");
@@ -1308,6 +1568,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by when_the_first_net_is_taken_away_the_next_is_the_first_in_a_namespace_of_its_own"]
     fn inside_when_the_first_net_is_taken_away_the_next_is_the_first() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let mut known = known();
         known
@@ -1348,6 +1609,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by an_answer_leaves_by_the_net_it_came_in_on_in_a_namespace_of_its_own"]
     fn inside_an_answer_leaves_by_the_net_it_came_in_on() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let mut known = known();
         known
@@ -1396,6 +1658,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by one_net_alone_is_as_it_was_in_a_namespace_of_its_own"]
     fn inside_one_net_alone_is_as_it_was() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let rules = shown(&["rule"]);
         let tables = other_tables();
@@ -1410,6 +1673,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by the_machine_s_own_rules_and_routes_are_left_as_they_are_in_a_namespace_of_its_own"]
     fn inside_the_machine_s_own_rules_and_routes_are_left_as_they_are() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let tables = ["virtax0", "virtax1"].map(table_of_interface);
         // What a machine makes itself, as source-routing and multi-NIC setups
@@ -1497,6 +1761,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_connected_net_alone_is_the_way_to_everything_in_a_namespace_of_its_own"]
     fn inside_a_connected_net_alone_is_the_way_to_everything() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let rules = shown(&["rule"]);
         let mut known = known();
@@ -1564,6 +1829,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_net_whose_device_comes_late_waits_for_it_and_bond0_is_left_in_a_namespace_of_its_own"]
     fn inside_a_net_whose_device_comes_late_waits_for_it_and_bond0_is_left() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         let bond = bond0();
         tap("vxm", "10.64.0.2");
         let mut known = the_machine_s_nets(Duration::from_secs(10));
@@ -1605,6 +1871,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_net_whose_device_never_comes_is_refused_for_now_in_a_namespace_of_its_own"]
     fn inside_a_net_whose_device_never_comes_is_refused_for_now() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         let bond = bond0();
         tap("vxm", "10.64.0.2");
         let mut known = the_machine_s_nets(Duration::from_millis(500));
@@ -1633,12 +1900,237 @@ mod tests {
         );
     }
 
+    /// Issue 2454: a machine carried on from a point, under an init that
+    /// knows nothing of its nets (one an older library handed nothing of
+    /// them, or a point of one), is told its net with a new address: the
+    /// device its net was set on before, with the address its hardware
+    /// address follows from, is that net, and takes the new address at once,
+    /// not after the patience; the source's address is gone from it. And one
+    /// handed what the library before knew of the nets sets it at once too.
+    #[test]
+    #[ignore = "run inside a net namespace of its own by a_carried_net_an_init_knows_nothing_of_is_set_at_once_in_a_namespace_of_its_own"]
+    fn inside_a_carried_net_an_init_knows_nothing_of_is_set_at_once() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
+        tap("vxm", "10.64.0.2");
+        let mut before = the_machine_s_nets(Duration::from_secs(10));
+        before
+            .set(&[main_net()])
+            .expect("the source's init sets its net");
+        let told = net("main", "10.64.0.9", &[]);
+        let handed = before.handed();
+        for (known, carried, how) in [
+            (
+                the_machine_s_nets(Duration::from_secs(10)),
+                carried_on(told.clone(), "10.64.0.2"),
+                "knowing nothing, told its former address",
+            ),
+            (
+                the_machine_s_nets(Duration::from_secs(10)),
+                told.clone(),
+                "knowing nothing, one net and one device, nothing told",
+            ),
+            (
+                Known {
+                    drivers: &["tun"],
+                    patience: Duration::from_secs(10),
+                    ..Known::taken(Some(handed.clone()))
+                },
+                told.clone(),
+                "handed what the library before knew",
+            ),
+        ] {
+            let mut known = known;
+            let started = Instant::now();
+            known
+                .set(std::slice::from_ref(&carried))
+                .expect("the carried net is set");
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(1), "{how}: it waited {took:?}");
+            let addresses = addresses_of("vxm");
+            assert!(addresses.contains("10.64.0.9/32"), "{how}: {addresses}");
+            assert!(
+                !addresses.contains("10.64.0.2/"),
+                "{how}: the source's address is gone: {addresses}"
+            );
+            the_machine_s_nets(Duration::from_secs(10))
+                .set(&[main_net()])
+                .expect("set back for the next");
+        }
+    }
+
+    /// A carried net that cannot be paired (another net's device has not
+    /// come) waits as before, but its source's address is taken off at once:
+    /// the machine never answers on another machine's address while it waits.
+    #[test]
+    #[ignore = "run inside a net namespace of its own by a_waiting_carried_net_loses_its_source_s_address_at_once_in_a_namespace_of_its_own"]
+    fn inside_a_waiting_carried_net_loses_its_source_s_address_at_once() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
+        tap("vxm", "10.64.0.2");
+        tap("vxo", "10.64.2.2");
+        the_machine_s_nets(Duration::from_secs(10))
+            .set(&[main_net(), net("other", "10.64.2.2", &[])])
+            .expect("the source's init sets its nets");
+        let mut known = the_machine_s_nets(Duration::from_secs(2));
+        let watching = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            (addresses_of("vxm"), addresses_of("vxo"))
+        });
+        // `other` is not told: a net the worker names no address for.
+        let _ = known.set(&[
+            carried_on(net("main", "10.64.0.9", &[]), "10.64.0.2"),
+            side_net(),
+        ]);
+        let (meanwhile, untold) = watching.join().unwrap();
+        assert!(
+            !meanwhile.contains("10.64.0.2/"),
+            "the source's address stays while the net waits: {meanwhile}"
+        );
+        assert!(
+            untold.contains("10.64.2.2/"),
+            "a net not told keeps its address: {untold}"
+        );
+    }
+
+    #[test]
+    fn a_waiting_carried_net_loses_its_source_s_address_at_once_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_waiting_carried_net_loses_its_source_s_address_at_once"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    /// A library handed nothing of the nets by the one before (an older
+    /// build) rebuilds which interface each is from the nets it was told, by
+    /// the hardware addresses the library before gave them: two nets told new
+    /// addresses and no former address (a wake after the replace, before the
+    /// begin set them) are set at once, each on its own device.
+    #[test]
+    #[ignore = "run inside a net namespace of its own by a_library_handed_no_nets_rebuilds_them_from_what_was_told_in_a_namespace_of_its_own"]
+    fn inside_a_library_handed_no_nets_rebuilds_them_from_what_was_told() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
+        tap("vxm", "10.64.0.2");
+        tap("vxs", "10.64.1.2");
+        let told = [main_net(), side_net()];
+        the_machine_s_nets(Duration::from_secs(10))
+            .set(&told)
+            .expect("the library before sets its nets");
+        let mut lost = the_machine_s_nets(Duration::from_secs(10));
+        lost.rebuild(&[net("gone", "10.64.9.2", &[]), side_net()]);
+        assert_eq!(
+            lost.first.as_deref(),
+            Some("gone"),
+            "the first told stays the first, its device found or not"
+        );
+        let mut known = the_machine_s_nets(Duration::from_secs(10));
+        known.rebuild(&told);
+        let started = Instant::now();
+        known
+            .set(&[
+                net("main", "10.64.0.9", &[]),
+                net("side", "10.64.1.9", &["10.200.0.0/16"]),
+            ])
+            .expect("the nets are set");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(1), "it waited {took:?}");
+        assert!(
+            addresses_of("vxm").contains("10.64.0.9/32"),
+            "{}",
+            addresses_of("vxm")
+        );
+        assert!(
+            addresses_of("vxs").contains("10.64.1.9/32"),
+            "{}",
+            addresses_of("vxs")
+        );
+    }
+
+    #[test]
+    fn a_library_handed_no_nets_rebuilds_them_from_what_was_told_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_library_handed_no_nets_rebuilds_them_from_what_was_told"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    #[test]
+    fn a_carried_net_an_init_knows_nothing_of_is_set_at_once_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_carried_net_an_init_knows_nothing_of_is_set_at_once"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    /// The carried interfaces are taken only when they and the nets without
+    /// an interface are as many: a net whose device has not come while the
+    /// others are known waits as before, and an interface without the
+    /// address its hardware address follows from is never taken so.
+    #[test]
+    fn a_carried_net_is_paired_by_its_former_address_and_by_order_only_when_sure() {
+        let carried = |index, name, from: &str| Interface {
+            carried: true,
+            ..interface(index, name, mac(from.parse().unwrap()))
+        };
+        let formerly = |net: &str, address: &str, former: &str| Wanted {
+            former: Some(former.parse().unwrap()),
+            ..wanted(net, address)
+        };
+        let both = [
+            carried(2, "eth0", "10.64.0.2"),
+            carried(3, "eth1", "10.64.1.2"),
+        ];
+        let swapped = [
+            formerly("b", "10.64.1.9", "10.64.1.2"),
+            formerly("a", "10.64.0.9", "10.64.0.2"),
+        ];
+        let chosen = choose(&BTreeMap::new(), &swapped, &both, false, &[]).expect("both are named");
+        assert_eq!(
+            chosen
+                .iter()
+                .map(|(net, interface)| (net.net.as_str(), interface.index))
+                .collect::<Vec<_>>(),
+            [("b", 3), ("a", 2)],
+            "by the device each former address names, not by order"
+        );
+        let untold = [wanted("a", "10.64.0.9"), wanted("b", "10.64.1.9")];
+        assert!(
+            choose(&BTreeMap::new(), &untold, &both, false, &[]).is_err(),
+            "several nets with nothing told are never paired by order"
+        );
+        let one = [carried(2, "eth0", "10.64.0.2")];
+        let chosen = choose(&BTreeMap::new(), &untold[..1], &one, false, &[])
+            .expect("one net and one device is sure");
+        assert_eq!(chosen[0].1.index, 2);
+        assert!(
+            choose(
+                &BTreeMap::new(),
+                &[formerly("a", "10.64.0.9", "10.64.5.5")],
+                &one,
+                false,
+                &[]
+            )
+            .is_err(),
+            "a former address naming no device waits"
+        );
+        let uncarried = [interface(2, "eth0", mac("10.64.0.2".parse().unwrap()))];
+        assert!(
+            choose(&BTreeMap::new(), &untold[..1], &uncarried, false, &[]).is_err(),
+            "an interface with no sign of an init before is not taken before the patience"
+        );
+    }
+
     /// What 0.1.16 left in a machine whose plugged net came late: bond0 with
     /// the net's hardware address and address, up, and the net's own device
     /// down with nothing. A new init, which knows nothing of it, heals it.
     #[test]
     #[ignore = "run inside a net namespace of its own by a_net_0_1_16_gave_to_bond0_moves_to_its_device_in_a_namespace_of_its_own"]
     fn inside_a_net_0_1_16_gave_to_bond0_moves_to_its_device() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         bond0();
         tap("vxm", "10.64.0.2");
         tap("vxs", "10.64.1.2");
@@ -1688,6 +2180,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by what_the_machine_makes_over_its_nets_is_left_as_it_is_in_a_namespace_of_its_own"]
     fn inside_what_the_machine_makes_over_its_nets_is_left_as_it_is() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         tap("vxm", "10.64.0.2");
         tap("vxs", "10.64.1.2");
         let mut known = the_machine_s_nets(Duration::from_secs(10));
@@ -1772,6 +2265,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_net_s_device_the_machine_made_a_port_is_left_as_it_set_it_in_a_namespace_of_its_own"]
     fn inside_a_net_s_device_the_machine_made_a_port_is_left_as_it_set_it() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         tap("vxm", "10.64.0.2");
         tap("vxs", "10.64.1.2");
         let mut known = the_machine_s_nets(Duration::from_secs(10));
@@ -1838,6 +2332,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_port_s_net_taken_away_leaves_no_route_of_init_s_through_its_master_in_a_namespace_of_its_own"]
     fn inside_a_port_s_net_taken_away_leaves_no_route_of_init_s_through_its_master() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         tap("vxm", "10.64.0.2");
         tap("vxs", "10.64.1.2");
         let mut known = the_machine_s_nets(Duration::from_secs(10));
@@ -1903,6 +2398,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by an_older_telling_gives_up_as_a_newer_one_comes_and_sets_nothing_in_a_namespace_of_its_own"]
     fn inside_an_older_telling_gives_up_as_a_newer_one_comes_and_sets_nothing() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         let state = the_machine_s_nets(Duration::from_secs(2));
         let newer = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut older = state.clone();
@@ -1955,6 +2451,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_newer_telling_by_the_last_look_takes_no_card_by_order_in_a_namespace_of_its_own"]
     fn inside_a_newer_telling_by_the_last_look_takes_no_card_by_order() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         let patience = Duration::from_millis(500);
         let mut older = the_machine_s_nets(patience);
         let since = std::time::Instant::now();

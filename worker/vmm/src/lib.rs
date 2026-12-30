@@ -11,6 +11,8 @@ pub mod proto {
 pub mod assets;
 pub mod call;
 pub mod fitting;
+#[cfg(test)]
+mod lacking;
 pub mod orders;
 pub mod saved;
 pub mod storage;

@@ -14,6 +14,8 @@ pub type Hops = BTreeSet<(u32, Ipv6Addr)>;
 pub struct Reaching {
     pub endpoint: Ipv4Addr,
     pub router: RouterAddress,
+    /// The VNI the route came under: a packet sent this way is wrapped under it.
+    pub vni: Vni,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -192,6 +194,74 @@ impl Rib {
         }
     }
 
+    /// The pairs of the cluster's networks on two routed networks where a
+    /// route of one's range, carrying a target the other imports, was passed
+    /// over: the learner's number and range, then the other's.
+    pub fn joined_own(&self, networks: &[Network]) -> BTreeSet<(Vni, Ipv4Net, Vni, Ipv4Net)> {
+        let mut pairs = BTreeSet::new();
+        for reach in self
+            .links
+            .values()
+            .filter(|heard| heard.alive.carries())
+            .flat_map(|heard| heard.evpn.values())
+        {
+            for network in networks {
+                let imported = reach
+                    .targets
+                    .iter()
+                    .any(|target| network.import.contains(target));
+                if !imported || network.range.contains(&reach.block) {
+                    continue;
+                }
+                if let Some(other) = joined_own(networks, network, reach) {
+                    pairs.insert((network.vni, network.range, other.vni, other.range));
+                }
+            }
+        }
+        pairs
+    }
+
+    /// Whether the switch of `link` has said all it holds of EVPN.
+    pub fn evpn_told(&self, link: &Link) -> bool {
+        self.links
+            .get(link)
+            .is_some_and(|heard| heard.said_all.contains(&Family::Evpn))
+    }
+
+    /// Of the EVPN routes the switch of `link` gave a way to, how many no
+    /// network of `networks` takes in, and the commonest five targets among
+    /// them with how many carry each.
+    pub fn unimported(
+        &self,
+        link: &Link,
+        networks: &[Network],
+    ) -> (usize, Vec<(RouteTarget, usize)>) {
+        let Some(heard) = self.links.get(link) else {
+            return (0, Vec::new());
+        };
+        let mut count = 0;
+        let mut targets: BTreeMap<RouteTarget, usize> = BTreeMap::new();
+        for reach in heard.evpn.values() {
+            let taken = networks.iter().any(|network| {
+                reach
+                    .targets
+                    .iter()
+                    .any(|target| network.import.contains(target))
+            });
+            if taken {
+                continue;
+            }
+            count += 1;
+            for target in &reach.targets {
+                *targets.entry(*target).or_default() += 1;
+            }
+        }
+        let mut commonest: Vec<(RouteTarget, usize)> = targets.into_iter().collect();
+        commonest.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        commonest.truncate(5);
+        (count, commonest)
+    }
+
     /// Every configured link's switch has said all it holds, in both families.
     #[must_use]
     pub fn all_said(&self) -> bool {
@@ -263,13 +333,19 @@ impl Rib {
                     .iter()
                     .any(|target| network.import.contains(target));
                 let ours = network.range.contains(&reach.block);
-                if imported && !ours && reach.vni == network.vni {
+                // Taken in by its target, whatever number it came under: a
+                // joined routed network keeps its own, which its way keeps.
+                // Never a block of another of the cluster's networks on
+                // another routed network: that reach would follow placement
+                // (a host's own routes are never learned), so it is not given.
+                if imported && !ours && joined_own(networks, network, reach).is_none() {
                     learned
                         .entry((network.vni, reach.block))
                         .or_default()
                         .insert(Reaching {
                             endpoint: reach.endpoint,
                             router: reach.router,
+                            vni: reach.vni,
                         });
                 }
             }
@@ -281,6 +357,21 @@ impl Rib {
 #[cfg(test)]
 #[path = "rib_tests.rs"]
 mod tests;
+
+/// The network of `networks`, on another routed network than `network`'s,
+/// whose own route `reach` is: one that came under its number, of a block in
+/// its range. One of the cluster's own, which `network` does not take in
+/// through the fabric. A route of a block in its range that came under
+/// another number is no route of it, and is taken in.
+fn joined_own<'a>(
+    networks: &'a [Network],
+    network: &Network,
+    reach: &Reach,
+) -> Option<&'a Network> {
+    networks.iter().find(|other| {
+        other.vni != network.vni && other.vni == reach.vni && other.range.contains(&reach.block)
+    })
+}
 
 /// What is our own is told by our endpoint, never by our number: an EVPN route
 /// under a distinguisher of our endpoint's address is ours coming back (as is one

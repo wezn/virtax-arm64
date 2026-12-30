@@ -6,7 +6,7 @@ const HERE: &str =
 impl Gateways {
     /// m1 as the cluster's state has it: on `worker`, in `phase`, wanted
     /// running.
-    fn m1(&self, worker: &str, phase: &str) {
+    pub(crate) fn m1(&self, worker: &str, phase: &str) {
         let state = std::fs::read_to_string(&self.state).unwrap();
         let start = state.find("id = \"m1\"").unwrap();
         let end = start + state[start..].find("\n\n").unwrap();

@@ -680,3 +680,103 @@ async fn a_machine_carried_on_with_a_plugged_disk_still_grows() {
     .await;
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
 }
+
+/// A machine with no memory it can give back (made with no room to grow:
+/// its most is its size) keeps all it has of a shrink, and answers so: its
+/// size is what it was, and the guest keeps all of it. It has none to grow
+/// into.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine: needs KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT"]
+async fn a_machine_with_no_memory_it_can_give_back_keeps_all_of_a_shrink() {
+    virtax_program::logs();
+    let mib = 1u64 << 20;
+    let directory = tempfile::tempdir().unwrap();
+    let disk = directory.path().join("boot.ext4");
+    std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).unwrap();
+    let boot = BlockName::from("boot");
+    let machine = Machine {
+        id: MachineId::from("virtax-no-room"),
+        cpus: 1,
+        memory: Bytes(512 * mib),
+        most: Most {
+            cpus: 1,
+            memory: Bytes(512 * mib),
+        },
+        blocks: Blocks {
+            first: Block {
+                name: boot.clone(),
+                volume: VolumeName::from("virtax-no-room"),
+            },
+            rest: Vec::new(),
+        },
+        boot: Boot {
+            by: By::Kernel,
+            block: boot.clone(),
+        },
+        nets: Vec::new(),
+    };
+    let fittings = Fittings {
+        interrupt_controller: fitting::InterruptController::GicV3,
+        seen: None,
+        boot: fitting::Boot::Kernel {
+            kernel: wanted("VIRTAX_TRY_KERNEL").into(),
+            command_line:
+                "console=ttyS0 root=/dev/vda rw init=/init panic=-1 memhp_default_state=online_movable"
+                    .into(),
+            initramfs: None,
+        },
+        taps: [].into(),
+        memory: None,
+        files: [(boot, disk.display().to_string().into())].into(),
+        state: None,
+        assets: None,
+    };
+    let storage = Storage::new(
+        &directory.path().join("no-storage.sock"),
+        tokio::runtime::Handle::current(),
+    );
+    let held = Arc::new(memory::plain(512 * mib).unwrap());
+    let backing = Backing::File(held.clone());
+    let (mut console, out) = Console::open();
+    let vm = {
+        let (machine, fittings, backing, storage) = (
+            machine.clone(),
+            fittings.clone(),
+            backing.clone(),
+            storage.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            start(&machine, &fittings, &backing, &storage, out, None)
+        })
+        .await
+        .unwrap()
+    };
+    let vm = Arc::new(vm);
+    console.wait(UP).await;
+    let before = said(&mut console, &vm).await;
+    let shrunk = {
+        let vm = vm.clone();
+        tokio::task::spawn_blocking(move || vm.resize_memory(256 * mib))
+            .await
+            .unwrap()
+    };
+    assert!(shrunk.is_ok(), "a shrink is answered: {shrunk:?}");
+    assert_eq!(vm.size().memory, 512 * mib, "it keeps all it has");
+    assert_eq!(
+        said(&mut console, &vm).await,
+        before,
+        "its guest keeps all of it"
+    );
+    let grown = {
+        let vm = vm.clone();
+        tokio::task::spawn_blocking(move || vm.resize_memory(1024 * mib))
+            .await
+            .unwrap()
+    };
+    assert!(
+        matches!(grown, Err(virtax_vmm::vm::Unresizable::NoRoom)),
+        "it has none to grow into: {grown:?}"
+    );
+    drop(console);
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+}

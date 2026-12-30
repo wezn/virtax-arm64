@@ -99,16 +99,21 @@ class AsyncCluster:
         meanwhile undrained it, with the worker serving again, as a wait on a machine ends when someone has asked for
         something else of it. It follows the node's events from before the call is made and reads the node at each,
         and every three seconds beside them, with no time limit of its own; giving the wait up gives up only the wait,
-        never the drain."""
+        never the drain. A read that shows the worker serving ends the wait only once a read in it has shown the
+        worker draining: before, it may be answered by a control node that has not applied the drain yet."""
         request = cluster_pb2.DrainRequest(node=node_name(node, "node"))
         if not wait:
             return read_member(await self._wire.unary(DRAIN, request))
         async with AsyncFollowing(self._wire, node=request.node) as following:
             await self._wire.unary(DRAIN, request)
+            seen_draining = False
             while True:
                 now = await self._member(request.node)
-                if not isinstance(now, Worker) or now.membership in ("drained", "serving"):
+                if not isinstance(now, Worker) or now.membership == "drained":
                     return now
+                if now.membership == "serving" and seen_draining:
+                    return now
+                seen_draining = seen_draining or now.membership == "draining"
                 await following.next(READ_EVERY)
 
     async def exclude(self, node: NodeRef) -> Member:

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::awake::{Awake, Hold};
 use crate::config::{PoolSource, Target};
 use crate::engine::{FilePool, PoolIo, PoolName};
 
@@ -21,27 +22,44 @@ pub enum PoolsError {
     Bucket { name: String, reason: String },
 }
 
+/// The pool volumes opened, and for each reached through a target its hold
+/// of the host's processors out of deep idle ([`Awake`]): kept for as long
+/// as the volumes are.
+pub struct Opened {
+    pub pools: HashMap<PoolName, Arc<dyn PoolIo>>,
+    pub awake: Vec<Hold>,
+}
+
 /// Opens every pool volume the configuration names, all at once: each pool
 /// volume is connected on a thread of its own, so a worker's start waits for
 /// the slowest one rather than for them all in turn. The first that fails, in
-/// name order, is the error.
+/// name order, is the error. Each one reached through a target holds `awake`:
+/// a pool read waits on the host's processors as on the target. A file or a
+/// bucket does not, as a local read gains little from it and a bucket's read
+/// takes milliseconds.
 pub fn open(
     pools: &std::collections::BTreeMap<String, PoolSource>,
-) -> Result<HashMap<PoolName, Arc<dyn PoolIo>>, PoolsError> {
+    awake: &Arc<Awake>,
+) -> Result<Opened, PoolsError> {
     std::thread::scope(|scope| {
         let opening: Vec<_> = pools
             .iter()
-            .map(|(name, source)| (name, scope.spawn(move || open_one(name, source))))
+            .map(|(name, source)| (name, source, scope.spawn(move || open_one(name, source))))
             .collect();
-        opening
-            .into_iter()
-            .map(|(name, opening)| {
-                let opened = opening
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
-                Ok((PoolName::from(name.as_str()), opened))
-            })
-            .collect()
+        let mut opened = Opened {
+            pools: HashMap::new(),
+            awake: Vec::new(),
+        };
+        for (name, source, opening) in opening {
+            let pool = opening
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+            if matches!(source, PoolSource::Namespace { .. }) {
+                opened.awake.push(awake.hold());
+            }
+            opened.pools.insert(PoolName::from(name.as_str()), pool);
+        }
+        Ok(opened)
     })
 }
 
@@ -123,7 +141,13 @@ mod tests {
                 )
             })
             .collect();
-        let opened = open(&pools).expect("both open");
+        let awake = Awake::at(dir.path().join("cpu_dma_latency"));
+        let opened = open(&pools, &awake).expect("both open");
+        assert!(
+            opened.awake.is_empty() && !awake.held(),
+            "a file pool keeps the host's processors as they are"
+        );
+        let opened = opened.pools;
         assert_eq!(opened.len(), 2);
         for name in ["storage-1", "storage-2"] {
             assert_eq!(opened[&PoolName::from(name)].size(), 1 << 20);
@@ -148,7 +172,8 @@ mod tests {
                 size: 1 << 20,
             },
         );
-        match open(&pools) {
+        let awake = Awake::at(dir.path().join("cpu_dma_latency"));
+        match open(&pools, &awake) {
             Err(PoolsError::File { name, .. }) => assert_eq!(name, "storage-2"),
             Err(other) => panic!("storage-2 is named: {other}"),
             Ok(_) => panic!("storage-2 cannot be opened"),
@@ -180,10 +205,15 @@ mod tests {
                 )
             })
             .collect();
+        let dir = tempfile::tempdir().expect("a directory");
+        let device = dir.path().join("cpu_dma_latency");
+        std::fs::write(&device, b"").expect("the device's stand-in");
+        let awake = Awake::at(device);
         let started = Instant::now();
-        let opened = open(&pools);
+        let opened = open(&pools, &awake);
         let took = started.elapsed();
         assert!(opened.is_err(), "nothing answers there");
+        assert!(!awake.held(), "a target never reached holds nothing");
         assert!(
             took < timeout * 2 - Duration::from_millis(200),
             "two pool volumes are waited for at once: {took:?}"

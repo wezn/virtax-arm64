@@ -121,6 +121,29 @@ def run(stage, arguments, timeout, checks=True):
     if process.returncode < 0:
         stage.check(f"hosts-proof {arguments[0]} ended within the stage's budget", False, f"stopped after {timeout:.0f} s")
     return figures, verdict, refused
+def host_command(file, host, command, timeout):
+    """COMMAND on HOST over the run's ssh: (status, its output); 255 when HOST does not answer within TIMEOUT."""
+    ssh = ["ssh", "-i", file["ssh"]["key"], "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+           "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=20", f"{file['ssh']['user']}@{host['public']}"]
+    try:
+        done = subprocess.run(ssh + [command], capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)
+        return done.returncode, done.stdout + done.stderr
+    except subprocess.TimeoutExpired:
+        return 255, f"no answer from {host['public']} within {timeout} s"
+
+
+def copy_to_host(file, host, local, remote, timeout=300):
+    """LOCAL copied to REMOTE on HOST over the run's ssh: whether it was."""
+    scp = ["scp", "-q", "-i", file["ssh"]["key"], "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+           "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=20", str(local),
+           f"{file['ssh']['user']}@{host['public']}:{remote}"]
+    try:
+        return subprocess.run(scp, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
 def keep(stage, figures, kept):
     """The figures of KEPT (hosts-proof's name -> (the stage's name, unit, which way is better)) that hosts-proof gave."""
     for name, (as_named, unit, better) in kept.items():

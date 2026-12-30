@@ -147,6 +147,14 @@ impl Forgets {
 /// next sweep tries them again.
 const REFUSED: &str = "their forget was refused or failed, and is tried again";
 
+/// Whose a region a left-over entry names is, as the host module lists it.
+enum Listed {
+    Its,
+    Another,
+    Not,
+    Unknown(String),
+}
+
 /// What became of one region left over when it was asked to go: removed,
 /// its layers given up or kept for its machine; still mapped; or not removed.
 enum Removal {
@@ -474,6 +482,40 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// vmm). Removed or found gone, the layers it stood for are given up or
     /// kept for the machine (`give_up_or_keep`) before its entry goes.
     fn remove_one(&self, id: &MachineId, left: &LeftOver) -> Removal {
+        // The name kept is that region's only while the host module has it
+        // with the entry's own layer, or in the machine's memory: after the
+        // module was loaded anew, the name may be another machine's region,
+        // which is never removed for this entry. Then the region kept is gone.
+        match self.listed_as(id, left) {
+            Listed::Another => {
+                tracing::warn!(%id, region = %left.region, "a region left over is not the host module's any more, and its name is another region's now: that region is not removed; the layers the entry stood for are given up or kept");
+                self.give_up_or_keep(id, left);
+                return Removal::Removed;
+            }
+            Listed::Unknown(why) => {
+                tracing::warn!(%id, region = %left.region, "a region left over is not removed while the host module does not say whose it is: tried again later: {why}");
+                return Removal::Kept;
+            }
+            Listed::Not => {
+                // Never removed by a name the listing does not show: a paged
+                // listing may miss a region while another is removed, and the
+                // name may be another machine's. Left out twice in a row, it
+                // is gone: what the entry stood for is given up or kept, and
+                // nothing is removed.
+                let key = (id.clone(), left.region.clone());
+                if lock(&self.left_unlisted).insert(key.clone()) {
+                    tracing::info!(%id, region = %left.region, "a region left over is not among those the host module listed: it is looked for again at the next sweep");
+                    return Removal::Kept;
+                }
+                lock(&self.left_unlisted).remove(&key);
+                tracing::info!(%id, region = %left.region, "a region left over was not listed twice in a row: it is gone, and the layers the entry stood for are given up or kept");
+                self.give_up_or_keep(id, left);
+                return Removal::Removed;
+            }
+            Listed::Its => {
+                lock(&self.left_unlisted).remove(&(id.clone(), left.region.clone()));
+            }
+        }
         let bytes = self.parts.memory.held(&left.own).ok();
         match self.remove_counted(&left.region) {
             Ok(Outcome::InUse) => Removal::StillMapped,
@@ -491,6 +533,28 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 tracing::warn!(%id, region = %left.region, "a region left over from an earlier attempt's pages is not removed: {error:#}");
                 Removal::Kept
             }
+        }
+    }
+
+    /// Whose the region `left` names is, as the host module lists it now:
+    /// another region than the one kept (an own layer not the entry's, in a
+    /// memory not machine `id`'s), the one kept, or none; unknown while the
+    /// module cannot list or its listing fails, when nothing is removed.
+    fn listed_as(&self, id: &MachineId, left: &LeftOver) -> Listed {
+        let listed = match self.parts.memory.regions() {
+            Ok(Some(listed)) => listed,
+            Ok(None) => return Listed::Unknown(String::from("it cannot list its regions")),
+            Err(error) => return Listed::Unknown(format!("{error:#}")),
+        };
+        let memory = super::memory_name(id);
+        match listed.iter().find(|listed| listed.name == left.region) {
+            None => Listed::Not,
+            Some(listed)
+                if listed.own != left.own && listed.memory.as_deref() != Some(memory.as_str()) =>
+            {
+                Listed::Another
+            }
+            Some(_) => Listed::Its,
         }
     }
 

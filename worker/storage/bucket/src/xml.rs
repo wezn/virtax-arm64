@@ -16,6 +16,7 @@ pub enum Code {
     InvalidWriteOffset,
     TooManyParts,
     ExpiredToken,
+    RequestTimeout,
     Other(String),
 }
 
@@ -34,6 +35,7 @@ impl Code {
             "InvalidWriteOffset" => Self::InvalidWriteOffset,
             "TooManyParts" => Self::TooManyParts,
             "ExpiredToken" => Self::ExpiredToken,
+            "RequestTimeout" => Self::RequestTimeout,
             other => Self::Other(other.to_owned()),
         }
     }

@@ -1247,15 +1247,20 @@ async fn console(id: Id, cx: &mut Cx) -> Ran {
         .send(start)
         .await
         .map_err(|_| Failure::unavailable("the console cannot be reached"))?;
-    let mut answers = cx
-        .control()
-        .await?
-        .machine
-        .console(ReceiverStream::new(receiver))
-        .await?
-        .into_inner();
-    let terminal = std::io::stdin().is_terminal();
     let mut interrupt = crate::system::Interrupt::listen()?;
+    let opened = async {
+        Ok(cx
+            .control()
+            .await?
+            .machine
+            .console(ReceiverStream::new(receiver))
+            .await?
+            .into_inner())
+    };
+    let Some(mut answers) = interrupt.before(opened).await? else {
+        return Ok(INTERRUPTED);
+    };
+    let terminal = std::io::stdin().is_terminal();
     if terminal {
         cx.out.status(
             Status::Doing,
@@ -1273,26 +1278,36 @@ async fn console(id: Id, cx: &mut Cx) -> Ran {
     );
     let mut keys = inside::stdin();
     let mut typing = true;
+    // What was typed and waits for room in the queue, and whether Ctrl-] came
+    // after it. Nothing waits in an arm's body, so what the serial port writes
+    // and an interrupt are taken while what is typed waits.
+    let mut waiting: Option<(api::ConsoleRequest, bool)> = None;
     loop {
+        let mut leave = false;
         tokio::select! {
-            key = keys.recv(), if typing => match key {
+            key = keys.recv(), if typing && waiting.is_none() => match key {
                 Some(bytes) => {
                     let left = terminal.then(|| bytes.iter().position(|byte| *byte == LEAVE)).flatten();
                     let before = left.map_or(bytes.as_slice(), |at| bytes.get(..at).unwrap_or_default());
-                    if !before.is_empty() {
-                        let _ = sender.send(typed(before.to_vec())).await;
-                    }
-                    if left.is_some() {
-                        drop(raw);
-                        drop(sender);
-                        let _ = tokio::time::timeout(DELIVERED_WITHIN, async {
-                            while let Ok(Some(_)) = answers.message().await {}
-                        })
-                        .await;
-                        return Ok(0);
+                    if before.is_empty() {
+                        leave = left.is_some();
+                    } else {
+                        waiting = Some((typed(before.to_vec()), left.is_some()));
                     }
                 }
                 None => typing = false,
+            },
+            room = sender.reserve(), if waiting.is_some() => match room {
+                Ok(room) => {
+                    if let Some((next, then_leave)) = waiting.take() {
+                        room.send(next);
+                        leave = then_leave;
+                    }
+                }
+                Err(_) => {
+                    waiting = None;
+                    typing = false;
+                }
             },
             answer = answers.message() => match answer {
                 Ok(Some(chunk)) => {
@@ -1321,6 +1336,17 @@ async fn console(id: Id, cx: &mut Cx) -> Ran {
                 drop(raw);
                 return Ok(INTERRUPTED);
             }
+        }
+        // Ctrl-]: what was typed before it has gone, and what the serial port
+        // still writes is taken for a moment before vx leaves.
+        if leave {
+            drop(raw);
+            drop(sender);
+            let _ = tokio::time::timeout(DELIVERED_WITHIN, async {
+                while let Ok(Some(_)) = answers.message().await {}
+            })
+            .await;
+            return Ok(0);
         }
     }
 }

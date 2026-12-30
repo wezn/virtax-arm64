@@ -1,7 +1,7 @@
 use super::*;
 use crate::configuration::{Configuration, Unreadable};
 
-const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"worker-0\"\nat = \"10.0.0.2\"\n";
+const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\nnode_key = \"node\"\n\n[own]\nname = \"worker-0\"\nat = \"10.0.0.2\"\n";
 const GOOD: &str =
     "as = 4200001021\nendpoint = \"192.0.2.21\"\nlinks = [\"ens6f0np0\", \"ens6f1np1\"]\n";
 

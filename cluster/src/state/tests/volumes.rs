@@ -13,6 +13,7 @@ const WORKERS: [&str; 3] = ["w2", "w0", "w1"];
 
 fn volume(dice: &mut Dice) -> proto::Volume {
     proto::Volume {
+        lost: None,
         captures: Vec::new(),
         name: String::from(NAMES[dice.roll(6) as usize]),
         size: dice.roll(4) << 30,

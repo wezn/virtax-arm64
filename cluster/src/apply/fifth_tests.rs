@@ -225,6 +225,8 @@ fn a_tie_in_placement_goes_to_the_worker_that_joined_first_from_the_fifth_rules(
         cpus: 1,
         memory: 1 << 30,
         reach: place::Reach::Anywhere,
+        under: place::Under::Nothing,
+        memo: None,
     };
     let mut state = State::from(proto::State {
         rules: 5,
@@ -234,7 +236,7 @@ fn a_tie_in_placement_goes_to_the_worker_that_joined_first_from_the_fifth_rules(
         let Ok(_) = state.put::<crate::state::Members>(worker(name));
     }
     assert_eq!(
-        place::pick(&state, need, None, place::MadeFrom::NOTHING)
+        place::pick(&state, &need, None, place::MadeFrom::NOTHING)
             .ok()
             .as_deref(),
         Some("w9")

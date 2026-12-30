@@ -396,6 +396,7 @@ async fn reaches_inside_a_machine_through_its_vmm() {
                 said: Some(init::Chunk {
                     bytes: Vec::new(),
                     ended: false,
+                    cut: false,
                 }),
             },
         ),
@@ -504,6 +505,7 @@ async fn reaches_inside_a_machine_through_its_vmm() {
         &[typed(init::typed::Typed::Chunk(init::Chunk {
             bytes: b"echo answer-$((6 * 7)); tty; stty size; exit 3\n".to_vec(),
             ended: false,
+            cut: false,
         }))],
     )
     .await;
@@ -526,6 +528,7 @@ async fn reaches_inside_a_machine_through_its_vmm() {
             size: Some(contents.len() as u64),
             bytes: None,
             user: None,
+            new: None,
         },
     )
     .await

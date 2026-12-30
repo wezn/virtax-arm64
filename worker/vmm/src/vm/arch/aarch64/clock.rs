@@ -15,6 +15,21 @@ pub struct Clock {
     offset: i64,
 }
 
+/// A timer a machine counts by, as x86-64's ACPI timer is: arm64 has none
+/// of its own, its counter being the processors' (saved with them).
+#[derive(Default)]
+pub struct Timer {
+    _none: (),
+}
+
+impl Timer {
+    pub fn count(&self) -> u32 {
+        0
+    }
+
+    pub fn set_count(&mut self, _count: u32) {}
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -29,6 +44,17 @@ impl Clock {
     }
 
     pub fn set_index(&mut self, _index: u8) {}
+
+    /// What the machine set the clock to: the seconds it reads ahead of the
+    /// host's UTC.
+    pub fn setting(&self) -> i64 {
+        self.offset
+    }
+
+    /// Takes again what the machine set the clock to, from its state.
+    pub fn set_setting(&mut self, setting: i64) {
+        self.offset = setting;
+    }
 
     fn register(&self, offset: u64) -> u32 {
         match offset {
@@ -86,5 +112,21 @@ mod tests {
         assert!(read(&mut clock, DATA).abs_diff(host) <= 1);
         clock.write(LOAD, &1_000_u32.to_le_bytes());
         assert!(read(&mut clock, DATA).abs_diff(1_000) <= 1);
+    }
+
+    #[test]
+    fn what_the_machine_set_the_clock_to_is_taken_again_from_its_state() {
+        let mut clock = Clock::default();
+        clock.write(LOAD, &(u32::try_from(now()).unwrap() + 3_600).to_le_bytes());
+        let setting = clock.setting();
+        assert!((3_599..=3_600).contains(&setting), "{setting}");
+        let mut again = Clock::default();
+        assert_eq!(again.setting(), 0, "a state of a build before sets nothing");
+        again.set_setting(setting);
+        let read = i64::from(read(&mut again, DATA));
+        assert!(
+            (now() + 3_599..=now() + 3_601).contains(&read),
+            "it reads the host's UTC moved by the setting"
+        );
     }
 }

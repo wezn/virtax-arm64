@@ -12,7 +12,7 @@ use virtax_control_api::access::{IssuerNotHttps, NoSuchAttempt, NotAdmitted, Ref
 use crate::api::{Kind, new_id};
 use crate::failure;
 
-pub const ATTEMPT_LASTS: Duration = Duration::from_secs(600);
+pub use virtax_cluster::apply::ATTEMPT_LASTS;
 
 #[derive(Debug, Deserialize)]
 struct Discovered {
@@ -84,6 +84,13 @@ fn not_admitted(email: &str) -> Status {
 
 #[derive(Clone)]
 pub struct Signing {
+    /// The clients providers are asked with, or why they could not be made:
+    /// then every sign-in is refused, never asked with lesser ones.
+    clients: Result<Clients, String>,
+}
+
+#[derive(Clone)]
+struct Clients {
     /// For a provider over https: through the proxies the environment names.
     http: reqwest::Client,
     /// For one on this host's loopback: never through a proxy, and
@@ -104,7 +111,7 @@ fn client() -> reqwest::ClientBuilder {
         .timeout(PROVIDER_ANSWERS)
 }
 
-fn direct(builder: reqwest::ClientBuilder) -> reqwest::Client {
+fn direct(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     let here = [
         std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
         std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
@@ -113,40 +120,75 @@ fn direct(builder: reqwest::ClientBuilder) -> reqwest::Client {
         .no_proxy()
         .resolve_to_addrs("localhost", &here)
         .resolve_to_addrs("localhost.", &here)
-        .build()
-        .unwrap_or_default()
 }
 
 impl Default for Signing {
     fn default() -> Self {
-        Self {
-            http: client().build().unwrap_or_default(),
-            direct: direct(client()),
-        }
+        Self::of(client(), direct(client()))
     }
 }
 
 impl Signing {
+    /// Signing with the clients these build, or, when either cannot be
+    /// built, none: said once, here, and every sign-in refused.
+    fn of(http: reqwest::ClientBuilder, direct: reqwest::ClientBuilder) -> Self {
+        let clients = http.build().and_then(|http| {
+            Ok(Clients {
+                http,
+                direct: direct.build()?,
+            })
+        });
+        if let Err(error) = &clients {
+            tracing::error!(%error, "control cannot make the client it asks sign-in providers with: every sign-in is refused");
+        }
+        Self {
+            clients: clients.map_err(|error| error.to_string()),
+        }
+    }
+
     /// Signing whose client for https goes through `proxy`, as one the
     /// environment names would.
     #[cfg(test)]
     fn through(proxy: &str) -> Self {
-        Self {
-            http: client()
-                .proxy(reqwest::Proxy::all(proxy).expect("a proxy"))
-                .build()
-                .expect("a client"),
-            direct: direct(client().proxy(reqwest::Proxy::all(proxy).expect("a proxy"))),
-        }
+        let proxy = || reqwest::Proxy::all(proxy).expect("a proxy");
+        Self::of(client().proxy(proxy()), direct(client().proxy(proxy())))
     }
 
     /// The client that asks `at`.
-    fn to(&self, at: &str) -> &reqwest::Client {
-        match url::Url::parse(at).is_ok_and(|at| on_loopback(&at)) {
-            true => &self.direct,
-            false => &self.http,
-        }
+    fn to(&self, at: &str) -> Result<&reqwest::Client, Status> {
+        let clients = self.clients.as_ref().map_err(|why| {
+            Status::unavailable(format!("control cannot ask the sign-in provider: {why}"))
+        })?;
+        Ok(match url::Url::parse(at).is_ok_and(|at| on_loopback(&at)) {
+            true => &clients.direct,
+            false => &clients.http,
+        })
     }
+}
+
+/// The most of a provider's answer that is read: a configuration or a
+/// token is a few kilobytes; one larger is a provider that answers badly.
+const ANSWER_MOST: usize = 1 << 20;
+
+/// A provider's answer read whole, ANSWER_MOST at most, as JSON: None for
+/// one larger, the reading's own failure for one cut short.
+async fn bounded<T: serde::de::DeserializeOwned>(
+    mut answered: reqwest::Response,
+) -> Result<Option<Result<T, serde_json::Error>>, reqwest::Error> {
+    if answered
+        .content_length()
+        .is_some_and(|length| length > ANSWER_MOST as u64)
+    {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = answered.chunk().await? {
+        if body.len() + chunk.len() > ANSWER_MOST {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(serde_json::from_slice(&body)))
 }
 
 fn refused(why: impl std::fmt::Display) -> Status {
@@ -221,6 +263,20 @@ fn on_loopback(at: &url::Url) -> bool {
     }
 }
 
+/// Whether a discovered endpoint is reached as safely as the issuer: over
+/// https, or over plain http on this host's loopback only when the issuer
+/// is itself there, as a provider run on this host for a test is.
+fn endpoint_reached_safely(issuer: &str, endpoint: &str) -> bool {
+    let (Ok(issuer), Ok(at)) = (url::Url::parse(issuer), url::Url::parse(endpoint)) else {
+        return false;
+    };
+    match at.scheme() {
+        "https" => at.host().is_some(),
+        "http" => issuer.scheme() == "http" && on_loopback(&issuer) && on_loopback(&at),
+        _ => false,
+    }
+}
+
 /// Whether sign-in can go through `provider`'s issuer: said at the start,
 /// where a configuration that names another is still started.
 pub fn issuer_reached_safely(provider: &Provider) -> bool {
@@ -256,25 +312,27 @@ impl Signing {
             "{}/.well-known/openid-configuration",
             provider.issuer.trim_end_matches('/')
         );
-        let answered = self.to(&at).get(&at).send().await.map_err(unreachable)?;
+        let answered = self.to(&at)?.get(&at).send().await.map_err(unreachable)?;
         if answered.status().is_redirection() {
             return Err(misanswered(
                 "the provider redirects its configuration elsewhere",
             ));
         }
-        let discovered: Discovered = answered
-            .error_for_status()
-            .map_err(unreachable)?
-            .json()
+        let answered = answered.error_for_status().map_err(unreachable)?;
+        let discovered: Discovered = bounded(answered)
             .await
+            .map_err(unreachable)?
+            .ok_or_else(|| {
+                misanswered("the provider's configuration is larger than any configuration")
+            })?
             .map_err(unreachable)?;
         if !same_issuer(&discovered.issuer, &provider.issuer) {
             return Err(misanswered(
                 "the provider's configuration names another issuer than the one configured",
             ));
         }
-        if !safely_reached(&discovered.authorization_endpoint)
-            || !safely_reached(&discovered.token_endpoint)
+        if !endpoint_reached_safely(&provider.issuer, &discovered.authorization_endpoint)
+            || !endpoint_reached_safely(&provider.issuer, &discovered.token_endpoint)
         {
             return Err(misanswered(
                 "the provider's configuration names an endpoint not reached over https",
@@ -324,7 +382,7 @@ impl Signing {
             form.push(("client_secret", secret.expose()));
         }
         let answered = self
-            .to(&discovered.token_endpoint)
+            .to(&discovered.token_endpoint)?
             .post(&discovered.token_endpoint)
             .form(&form)
             .send()
@@ -335,15 +393,15 @@ impl Signing {
                 "the provider redirects its token endpoint elsewhere",
             ));
         }
-        let tokens: Tokens = answered
-            .error_for_status()
-            .map_err(refused)?
-            .json()
+        let answered = answered.error_for_status().map_err(refused)?;
+        let tokens: Tokens = bounded(answered)
             .await
             .map_err(|error| match error.is_timeout() {
                 true => unreachable(error),
                 false => refused(error),
-            })?;
+            })?
+            .ok_or_else(|| misanswered("the provider's tokens are larger than any tokens"))?
+            .map_err(refused)?;
         let payload = tokens
             .id_token
             .split('.')

@@ -1,0 +1,146 @@
+#!/bin/bash
+# A connection from outside through a public port, held across a hibernation and a wake on the worker the
+# machine slept on: the machine answers on it after the wake as before it, the connection never made anew.
+#
+# A machine runs an echo server on its port 7001, given a public port of JUDGE_RANGE. This host opens one
+# connection to it and has a line echoed; the machine is hibernated and woken; the same connection then has
+# another line echoed.
+#
+#   PASS    the line after the wake is echoed on the same connection
+#   FAIL    the connection is reset or closed, or the line is not echoed in time: the connection did not live
+#   BROKEN  this script could not judge: a machine, a port or a first echo it could not make, a wake on
+#           another worker than the one the machine slept on (which carries no connections), or a vx answer it
+#           could not read
+# Everything it made is removed at the end; the last line is the verdict.
+#
+# usage: sleep-flows
+# needs: vx (or VX=...), jq and python3 here. JUDGE_RANGE (public), JUDGE_IMAGE, SLEEP_FLOWS_ANSWER (10 s).
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+vx=${VX:-vx}
+range=${JUDGE_RANGE:-public}
+image=${JUDGE_IMAGE:-docker.io/library/python:3.12-alpine}
+answer_within=${SLEEP_FLOWS_ANSWER:-10}
+tag=sleep-flows-$(date +%s)-$$
+state=$(mktemp -d)
+verdict=""
+why=""
+machine="" disk="" port="" network="" client=""
+
+say() { echo "$(date -u +%T) $*"; }
+judged() {
+    [ -n "$verdict" ] && return
+    verdict=$1
+    why=$2
+    say "$1: $2"
+}
+# vx's answer, on stdout alone: its progress goes to stderr.
+json() { timeout 300 "$vx" --json "$@" 2>/dev/null; }
+id_of() { json "$@" | jq -r '.id // empty' 2>/dev/null; }
+on() { json machine get "$1" | jq -r '.on // empty' 2>/dev/null; }
+
+cleanup() {
+    [ -n "$client" ] && kill "$client" 2>/dev/null
+    [ -n "$machine" ] && { timeout 120 "$vx" machine stop "$machine" --force >/dev/null 2>&1; timeout 120 "$vx" machine remove "$machine" >/dev/null 2>&1; }
+    [ -n "$port" ] && timeout 60 "$vx" port release "$port" >/dev/null 2>&1
+    [ -n "$disk" ] && timeout 60 "$vx" disk remove "$disk" >/dev/null 2>&1
+    [ -n "$network" ] && timeout 60 "$vx" network remove "$network" >/dev/null 2>&1
+    rm -rf "$state"
+    echo "${verdict:-BROKEN}: ${why:-the script ended before it judged}"
+    case "$verdict" in PASS) exit 0 ;; FAIL) exit 1 ;; *) exit 2 ;; esac
+}
+trap cleanup EXIT
+
+server='
+import socket, threading
+listener = socket.socket()
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("0.0.0.0", 7001))
+listener.listen(8)
+def echo(connection):
+    with connection:
+        for line in connection.makefile("rb"):
+            connection.sendall(line)
+while True:
+    threading.Thread(target=echo, args=(listener.accept()[0],), daemon=True).start()
+'
+
+network=$(id_of network create --name "$tag")
+[ -n "$network" ] || { judged BROKEN "no network made"; exit; }
+disk=$(id_of disk from-image "$image" --name "$tag")
+[ -n "$disk" ] || { judged BROKEN "no disk made from $image"; exit; }
+timeout 300 "$vx" disk wait "$disk" >/dev/null 2>&1 || { judged BROKEN "the disk $disk is not ready"; exit; }
+machine=$(json machine create "$disk" --name "$tag" --memory 1G --net "eth0=$network" --wait \
+    --command python3 --command=-c --command "$server" | jq -r '.id // empty' 2>/dev/null)
+# A create whose answer is not read may still have made it: found by its name.
+[ -n "$machine" ] || machine=$(json machine list | jq -r --arg name "$tag" '.machines[]? | select(.name == $name) | .id' 2>/dev/null | head -n 1)
+[ -n "$machine" ] || { judged BROKEN "no machine made"; exit; }
+allocated=$(json port allocate "$range" tcp --name "$tag" --to "$machine:eth0:7001")
+port=$(jq -r '.id // empty' <<<"$allocated" 2>/dev/null)
+address=$(jq -r '.address // empty' <<<"$allocated" 2>/dev/null)
+public_port=$(jq -r '.port // empty' <<<"$allocated" 2>/dev/null)
+[ -n "$port" ] && [ -n "$address" ] && [ -n "$public_port" ] || { judged BROKEN "no public port given to $machine"; exit; }
+slept_on=$(on "$machine")
+say "$machine on $slept_on, at $address:$public_port"
+
+# The client: one connection, a line echoed, then held until $state/go, then another line on it.
+python3 -I - "$address" "$public_port" "$state/go" "$answer_within" >"$state/client" 2>&1 <<'PY' &
+import os, socket, sys, time
+address, port, go, within = sys.argv[1], int(sys.argv[2]), sys.argv[3], float(sys.argv[4])
+def line(text):
+    print(text, flush=True)
+began = time.time()
+while True:
+    try:
+        connection = socket.create_connection((address, port), timeout=5)
+        break
+    except OSError as error:
+        if time.time() - began > 60:
+            line(f"unmade {error}")
+            sys.exit(0)
+        time.sleep(1)
+reader = connection.makefile("rb")
+def echoed(text):
+    connection.settimeout(within)
+    connection.sendall(text.encode() + b"\n")
+    return reader.readline().decode().strip()
+try:
+    if echoed("before") != "before":
+        line("unechoed before")
+        sys.exit(0)
+except OSError as error:
+    line(f"unechoed before {error}")
+    sys.exit(0)
+line("ready")
+while not os.path.exists(go):
+    time.sleep(0.1)
+try:
+    got = echoed("after")
+except OSError as error:
+    line(f"broke {error}")
+    sys.exit(0)
+line("lived" if got == "after" else f"broke the line after came back as {got!r}")
+PY
+client=$!
+for _ in $(seq 600); do grep -q . "$state/client" 2>/dev/null && break; sleep 0.1; done
+first=$(head -n 1 "$state/client" 2>/dev/null)
+[ "$first" = ready ] || { judged BROKEN "the first echo through $address:$public_port: ${first:-none in 60 s}"; exit; }
+say "a connection is open, its first line echoed"
+
+timeout 300 "$vx" machine hibernate "$machine" --wait >/dev/null 2>&1 || { judged BROKEN "$machine is not hibernated"; exit; }
+say "$machine hibernated"
+timeout 300 "$vx" machine wake "$machine" --wait >/dev/null 2>&1 || { judged BROKEN "$machine does not wake"; exit; }
+woke_on=$(on "$machine")
+[ -n "$woke_on" ] || { judged BROKEN "where $machine woke cannot be read"; exit; }
+[ "$woke_on" = "$slept_on" ] || { judged BROKEN "$machine woke on $woke_on, not $slept_on, where it slept: a wake elsewhere carries no connections"; exit; }
+say "$machine woke on $woke_on, where it slept"
+
+touch "$state/go"
+wait "$client"
+client=""
+last=$(tail -n 1 "$state/client" 2>/dev/null)
+case "$last" in
+lived) judged PASS "the connection through $address:$public_port lived through the hibernation and the wake on $woke_on" ;;
+broke*) judged FAIL "the connection did not live through the hibernation: ${last#broke }" ;;
+*) judged BROKEN "the client said ${last:-nothing}" ;;
+esac

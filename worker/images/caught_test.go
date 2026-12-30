@@ -15,7 +15,19 @@ func TestWhatStopsTheCallIsItsAnswer(t *testing.T) {
 		var table []int
 		_ = table[3]
 	}()
-	if !strings.HasPrefix(said, "what it holds could not be read: runtime error: index out of range") {
+	if said != "the image library stopped unexpectedly (runtime.boundsError)" {
+		t.Fatalf("said %q", said)
+	}
+}
+
+// What a library panics with is never said: only its kind.
+func TestAPanicsValueIsNotSaid(t *testing.T) {
+	var said string
+	func() {
+		defer caught(func(reason string) { said = reason })
+		panic("Authorization: Bearer SECRET")
+	}()
+	if said != "the image library stopped unexpectedly (string)" {
 		t.Fatalf("said %q", said)
 	}
 }
@@ -47,7 +59,7 @@ func TestALayerThatStopsTheGoSideEndsItsStream(t *testing.T) {
 	found := &checks{}
 	reader := &checkedReader{from: stopping{}, hash: sha256.New(), layer: &checkedLayer{at: 2, checks: found}}
 	n, err := reader.Read(make([]byte, 8))
-	if n != 0 || err == nil || !strings.Contains(err.Error(), "index out of range") {
+	if n != 0 || err == nil || err.Error() != "the image library stopped unexpectedly (runtime.boundsError)" {
 		t.Fatalf("read %d, %v", n, err)
 	}
 	if wrong := found.wrong(); wrong == nil || !strings.HasPrefix(wrong.Error(), "layer 2 is not the tar it claims to be: ") {

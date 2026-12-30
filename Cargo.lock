@@ -4354,9 +4354,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -5453,6 +5453,7 @@ dependencies = [
  "virtax-cluster-proto",
  "virtax-control-api",
  "virtax-machine",
+ "virtax-program",
 ]
 
 [[package]]
@@ -5548,6 +5549,7 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "clap_complete",
+ "getrandom 0.4.3",
  "jiff 1.0.2",
  "nix 0.32.0",
  "prost",
@@ -5604,6 +5606,7 @@ dependencies = [
  "anyhow",
  "fjall",
  "hkdf",
+ "hmac 0.13.0",
  "libc",
  "openraft",
  "opentelemetry",
@@ -5617,6 +5620,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "smallvec",
+ "subtle",
  "tempfile",
  "thiserror",
  "tokio",
@@ -5662,6 +5666,7 @@ dependencies = [
  "mime_guess",
  "prost",
  "prost-reflect",
+ "prost-types",
  "serde",
  "serde_json",
  "tempfile",
@@ -5688,12 +5693,15 @@ dependencies = [
  "bytes",
  "clap",
  "ed25519-dalek 3.0.0",
+ "fjall",
  "flate2",
  "getrandom 0.4.3",
  "hickory-proto",
  "http",
  "http-body-util",
+ "hyper-util",
  "instant-acme",
+ "jiff 1.0.2",
  "libc",
  "prost",
  "prost-types",
@@ -5818,6 +5826,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-forward-path"
+version = "0.0.0"
+
+[[package]]
 name = "virtax-guest-module"
 version = "0.0.0"
 
@@ -5859,8 +5871,10 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+ "url",
  "virtax-bucket",
  "virtax-pool",
+ "virtax-program",
  "virtax-storage",
 ]
 
@@ -5869,6 +5883,7 @@ name = "virtax-ingress"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "getrandom 0.4.3",
@@ -5916,6 +5931,8 @@ name = "virtax-init"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "h2",
+ "http",
  "http-body",
  "hyper-util",
  "libc",
@@ -5964,6 +5981,7 @@ dependencies = [
  "clap",
  "ed25519-dalek 3.0.0",
  "getrandom 0.4.3",
+ "libc",
  "prost",
  "rcgen",
  "reqwest",
@@ -5973,12 +5991,15 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "tokio",
+ "tokio-stream",
  "toml",
  "tonic",
  "tracing",
+ "url",
  "virtax-cluster",
  "virtax-control-api",
  "virtax-fabric-endpoint",
+ "virtax-forward-path",
  "virtax-license",
  "virtax-program",
  "windows-sys 0.61.2",
@@ -6012,6 +6033,7 @@ name = "virtax-network"
 version = "0.0.0"
 dependencies = [
  "aya",
+ "flate2",
  "libc",
  "netlink-packet-core",
  "netlink-packet-route",
@@ -6020,6 +6042,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "virtax-fabric-maps",
+ "virtax-forward-path",
  "virtax-network-maps",
 ]
 
@@ -6247,6 +6270,15 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "virtax-init-proto",
+]
+
+[[package]]
+name = "virtax-vmm-try-prefault"
+version = "0.0.0"
+dependencies = [
+ "kvm-bindings",
+ "kvm-ioctls",
+ "libc",
 ]
 
 [[package]]

@@ -161,7 +161,8 @@ async fn sent(d: u8, rows: bool, state: State) -> Result<Vec<String>, String> {
     ));
     tokio::time::sleep(Duration::from_millis(100)).await;
     let rules = crate::rules_of(&state);
-    let mut network = Network::new(NodeProof::new(None)).following(Arc::new(AtomicU32::new(rules)));
+    let mut network = Network::new(NodeProof::new(None).expect("a key a call can carry"))
+        .following(Arc::new(AtomicU32::new(rules)));
     let mut peer = network.new_client(1, &BasicNode::new(at.to_string())).await;
     let snapshot = Snapshot::Version(Arc::new(state));
     let snapshot = SnapshotOf::<Types, Snapshot> {

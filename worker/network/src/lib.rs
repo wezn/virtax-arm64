@@ -1,7 +1,9 @@
 mod boundary;
+mod conntrack;
 mod edge;
 mod entries;
 mod error;
+mod forward;
 mod here;
 mod model;
 mod naming;
@@ -18,6 +20,7 @@ mod tests;
 pub use edge::edge_programs;
 pub use entries::{egress_entries, lets_reach};
 pub use error::Error;
+pub use forward::{Dropping, look_at_the_forward_path};
 pub use model::{
     Action, Block, CardName, ConnectedRoute, Connections, Edge, Egress, Endpoint, Flow, HostKind,
     HostRoute, NetRoute, NetworkId, Outside, OutsideFlow, Place, Ports, Position, Protocol,
@@ -29,7 +32,8 @@ pub use naming::{
 };
 pub use network::{
     Carried, Counted, DEVICE, FABRIC_TUNNEL, FoundTap, HardwareLooked, HardwareWanted, Marks,
-    Network, TUNNEL, connections_of, keep_the_hardware,
+    Network, OwnBounds, TUNNEL, connections_of, keep_the_hardware, seed_own_openings,
+    sweep_own_openings,
 };
 pub use programs::programs;
 pub use single_node::{

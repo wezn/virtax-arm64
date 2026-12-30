@@ -19,11 +19,12 @@ use tokio::sync::mpsc::UnboundedSender;
 use vm_memory::GuestMemoryMmap;
 
 pub use layout::{COMEBACK, GENERATION, Stretch, ram};
-pub use legacy::Clock;
+pub use legacy::{AcpiTimer as Timer, Clock};
 pub use shown::{NotShown, Shown};
 pub use state::{
-    Host, msrs_carried, msrs_here, processor_as, restore_chips, restore_processor, save_chips,
-    save_processor, shown_here, shown_saved,
+    Host, Still, chips_early, clock_again, clock_set_again, follow, follow_clock, msrs_carried,
+    msrs_here, processor_as, restore_chips, restore_processor, run_on, save_chips, save_processor,
+    shown_here, shown_saved, still,
 };
 
 pub const ARCHITECTURE: crate::proto::saved::Architecture =
@@ -83,8 +84,12 @@ pub fn watch(
     _presence: &crate::vm::processors::Presence,
     _memory: &GuestMemoryMmap,
     _vm: &Arc<VmFd>,
+    _now: bool,
 ) {
 }
+
+/// As arm64's: nothing is written into the machine's memory here.
+pub fn given(_presence: &crate::vm::processors::Presence, _memory: &GuestMemoryMmap) {}
 pub const PROCESSORS_FIRST: bool = false;
 /// A running machine is told of a device plugged in or taken away (ACPI).
 pub const PLUGS: bool = true;
@@ -175,16 +180,46 @@ const NMI: u32 = 0b100 << 8;
 
 /// Tells a machine carried on: its generation changed, and, when it was
 /// started by kernel and its guest module is there to take it (`module`), the
-/// module, by an NMI. A machine with no module is sent none: nothing in it
-/// would take it.
-pub fn tell(vm: &VmFd, hotplug: &Hotplug, how: &Boot, module: bool) -> anyhow::Result<()> {
+/// module, by an NMI unless its first processor holds one already
+/// ([`tell_module_once`]). A machine with no module is sent none: nothing in
+/// it would take it.
+pub fn tell(
+    vm: &VmFd,
+    hotplug: &Hotplug,
+    how: &Boot,
+    module: bool,
+    first: Option<&VcpuFd>,
+) -> anyhow::Result<()> {
     hotplug.raise(Event::Generation)?;
     if let Boot::Kernel { .. } = how
         && module
     {
-        tell_module(vm)?;
+        tell_module_once(vm, first)?;
     }
     Ok(())
+}
+
+/// Whether `first`, the machine's first processor, holds an NMI injected or
+/// pending: one its state carried, whose delivery a save's exit cut short.
+pub fn nmi_in_flight(first: &VcpuFd) -> anyhow::Result<bool> {
+    let events = first.get_vcpu_events()?;
+    Ok(events.nmi.injected != 0 || events.nmi.pending != 0)
+}
+
+/// Tells the guest module, once: by an NMI to the first processor, unless
+/// that processor holds one already. That one is delivered after the page
+/// shows what changed, so the module's handler claims it; a second would
+/// find nothing new and be told by the guest as an NMI of unknown reason.
+pub fn tell_module_once(vm: &VmFd, first: Option<&VcpuFd>) -> anyhow::Result<()> {
+    if let Some(first) = first
+        && nmi_in_flight(first)?
+    {
+        tracing::info!(
+            "the machine's first processor holds an NMI already: it tells the guest module, and none more is sent"
+        );
+        return Ok(());
+    }
+    tell_module(vm)
 }
 
 pub fn tell_module(vm: &VmFd) -> anyhow::Result<()> {
@@ -297,13 +332,9 @@ pub enum Entry {
     Later,
 }
 
-pub fn firmware_devices(ports: &mut Bus, how: &Boot) {
+pub fn firmware_devices(ports: &mut Bus, how: &Boot, timer: &Arc<Mutex<Timer>>) {
     if let Boot::Firmware { .. } = how {
-        ports.insert(
-            u64::from(layout::ACPI_TIMER),
-            4,
-            shared(legacy::AcpiTimer::default()),
-        );
+        ports.insert(u64::from(layout::ACPI_TIMER), 4, timer.clone());
     }
 }
 
@@ -363,6 +394,48 @@ pub fn processor(kvm: &Kvm, vcpu: &VcpuFd, id: u8, count: u8, entry: Entry) -> a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On KVM: a first processor that holds an NMI injected (one a state
+    /// carried, whose delivery a save's exit cut short) is told by it alone:
+    /// `tell_module_once` queues no second NMI behind it, where the plain
+    /// tell would. One that holds none is sent one.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_a_first_processor_holding_an_nmi_is_sent_no_second() {
+        let kvm = kvm_ioctls::Kvm::new().expect("KVM");
+        let made = || {
+            let vm = kvm.create_vm().expect("a VM");
+            create(&vm, crate::fitting::InterruptController::GicV3, 1)
+                .expect("its interrupt chips");
+            let vcpu = vm.create_vcpu(0).expect("processor 0");
+            // Its local APIC enabled, as a guest enables it (the spurious
+            // vector register's bit 8): KVM routes no message to one that
+            // is not.
+            let mut lapic = vcpu.get_lapic().expect("its local APIC");
+            let svr = &mut lapic.regs[0xf0..0xf4];
+            svr[1] = (svr[1] as u8 | 1) as _;
+            vcpu.set_lapic(&lapic).expect("KVM takes it");
+            (vm, vcpu)
+        };
+        let queued = |vcpu: &VcpuFd| vcpu.get_vcpu_events().expect("its events").nmi.pending;
+        let holding = |vcpu: &VcpuFd| {
+            let mut events = vcpu.get_vcpu_events().expect("its events");
+            events.nmi.injected = 1;
+            events.nmi.masked = 0;
+            vcpu.set_vcpu_events(&events).expect("KVM takes them");
+        };
+        let (vm, vcpu) = made();
+        holding(&vcpu);
+        tell_module_once(&vm, Some(&vcpu)).expect("told");
+        assert_eq!(queued(&vcpu), 0, "no second NMI behind the one it holds");
+        let (vm, vcpu) = made();
+        holding(&vcpu);
+        tell_module(&vm).expect("told");
+        assert_eq!(queued(&vcpu), 1, "the plain tell queues a second");
+        let (vm, vcpu) = made();
+        tell_module_once(&vm, Some(&vcpu)).expect("told");
+        assert_eq!(queued(&vcpu), 1, "one holding none is sent one");
+    }
 
     #[test]
     fn memory_that_ends_between_two_gib_is_followed_by_a_window() {

@@ -263,7 +263,7 @@ impl Host {
 }
 
 fn tap() -> String {
-    crate::vmm::tap_name("vx", "m", "eth0")
+    crate::taps::first("vx", "m", "eth0")
 }
 
 /// After the host started again, the worker's record still lists the tap of
@@ -429,6 +429,8 @@ fn open_network(pins: &std::path::Path) -> Arc<Mutex<virtax_network::Network>> {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: None,
+        owners: None,
+        single_node_ingress: false,
     })
     .expect("the network opens");
     Arc::new(Mutex::new(network))

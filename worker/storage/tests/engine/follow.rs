@@ -2273,7 +2273,7 @@ impl tracing::Subscriber for Shorts {
 /// subscriber of its own thread needs it: a callsite's interest is the
 /// process's, so another test's threads can have an event it counts
 /// dropped.
-fn in_a_process_of_its_own(name: &str) -> bool {
+pub(super) fn in_a_process_of_its_own(name: &str) -> bool {
     if std::env::var_os("VIRTAX_TEST_ALONE").is_some() {
         return true;
     }

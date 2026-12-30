@@ -29,6 +29,9 @@ use virtax_program::testing::{Running, loopback};
 #[path = "hosts/waking.rs"]
 mod waking;
 
+#[path = "hosts/bounded.rs"]
+mod bounded;
+
 #[path = "hosts/changed.rs"]
 mod changed;
 
@@ -403,6 +406,8 @@ async fn get(send: &mut SendRequest<Empty<Bytes>>, host: &str, path: &str) -> (S
     let request = Request::get(path)
         .header("host", host)
         .header("x-forwarded-for", "192.0.2.7")
+        .header("virtax-browser", "198.51.100.66")
+        .header("virtax-browser-vouch", "a caller's own")
         .body(Empty::new())
         .unwrap();
     send.ready().await.unwrap();
@@ -500,7 +505,11 @@ async fn an_http_host_speaks_http2_to_a_caller_that_asks() {
     .await
     .unwrap();
     tokio::spawn(connection);
+    // A caller of HTTP/2 may send each cookie in a field of its own: the
+    // machine, asked over HTTP/1.1, gets them in one, in the order they came.
     let request = Request::get("https://a.example.test/two")
+        .header("cookie", "csrftoken=abc")
+        .header("cookie", "sessionid=xyz")
         .body(Empty::<Bytes>::new())
         .unwrap();
     let response = send.send_request(request).await.unwrap();
@@ -512,6 +521,27 @@ async fn an_http_host_speaks_http2_to_a_caller_that_asks() {
         body.contains("x-forwarded-host: a.example.test\n"),
         "{body}"
     );
+    let cookies: Vec<&str> = body
+        .lines()
+        .filter(|line| line.starts_with("cookie:"))
+        .collect();
+    assert_eq!(cookies, ["cookie: csrftoken=abc; sessionid=xyz"], "{body}");
+
+    // Over HTTP/1.1 a request's cookie field goes on as it came.
+    let mut send = http(tls(at, "a.example.test", &[]).await.unwrap()).await;
+    let request = Request::get("/one")
+        .header("host", "a.example.test")
+        .header("cookie", "a=1; b=2")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = send.send_request(request).await.unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    let cookies: Vec<&str> = body
+        .lines()
+        .filter(|line| line.starts_with("cookie:"))
+        .collect();
+    assert_eq!(cookies, ["cookie: a=1; b=2"], "{body}");
     ingress.stop().await;
 }
 
@@ -908,6 +938,32 @@ async fn the_clusters_own_names_reach_a_control_nodes_api_and_its_console() {
     assert!(lines.contains(&"x-forwarded-proto: https"), "{body}");
     let forwarded = format!("x-forwarded-for: 192.0.2.7, {caller}");
     assert!(lines.contains(&forwarded.as_str()), "{body}");
+    // The console is told the browser by this node alone, with what it says
+    // of it; what the caller sent of its own is not passed on.
+    let named = format!("virtax-browser: {caller}");
+    assert!(lines.contains(&named.as_str()), "{body}");
+    assert!(
+        !body.contains("198.51.100.66") && !body.contains("a caller's own"),
+        "{body}"
+    );
+    let said = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("virtax-browser-vouch: "))
+        .expect("the browser vouched for");
+    let said = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(said)
+            .unwrap()
+    };
+    let key: virtax_cluster::configuration::NodeKey = toml::Value::String("node key".to_owned())
+        .try_into()
+        .unwrap();
+    assert!(virtax_cluster::proof::Vouch::new(&key).holds(
+        &virtax_cluster::proof::Vouched::Browser(caller),
+        &said,
+        std::time::SystemTime::now()
+    ));
 
     let stream = tls(at, "console.example.test", &[]).await.unwrap();
     let (mut send, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))

@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 clap_complete.workspace = true
+getrandom.workspace = true
 jiff.workspace = true
 prost.workspace = true
 prost-types.workspace = true
@@ -42,6 +43,9 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Console",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["fs"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = [

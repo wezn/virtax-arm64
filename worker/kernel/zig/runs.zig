@@ -101,7 +101,11 @@ fn inFile(writer: *Writer, layer: *Layer) c_int {
     var from: u64 = 0;
     var data: u64 = 0;
     var hole: u64 = 0;
-    while (failed == 0 and from < layer.pages and kernel.file.data(layer.file.?, from, &data, &hole)) {
+    while (failed == 0 and from < layer.pages) {
+        // A look that fails fails the runs: it is never taken for the end.
+        const found = kernel.file.data(layer.file.?, from, &data, &hole);
+        if (found < 0) return found;
+        if (found == 0) break;
         if (data >= layer.pages) break;
         const end = @min(hole, layer.pages);
         writer.add(data, end - data);

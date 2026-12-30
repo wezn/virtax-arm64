@@ -12,8 +12,8 @@ use std::os::unix::fs::FileExt;
 use serde::Deserialize;
 
 pub use disk::{
-    ClusterHooks, Granted, Made, MakeError, Making, NotGranted, Pools, PoolsError, SCRATCH_PREFIX,
-    Source, make, open_pools,
+    ClusterHooks, Granted, LEAST_IMAGE_DISK, Made, MakeError, Making, NotGranted, Pools,
+    PoolsError, SCRATCH_PREFIX, Source, make, open_pools,
 };
 pub use e2fsprogs::{FinishError, Tool, finish};
 pub use files::{UnpackError, Unpacked, unpack, unpack_for, unpack_tar};
@@ -215,6 +215,10 @@ pub enum Reach {
 pub struct Public {
     registries: BTreeSet<String>,
     cluster: BTreeSet<String>,
+    /// A registry's token endpoint may be on any host, not only in the
+    /// registry's own registrable domain (the cluster's
+    /// registry_token_hosts = "any").
+    any_token_host: bool,
     #[cfg(any(test, feature = "testing"))]
     treated_as_public: BTreeSet<std::net::IpAddr>,
 }
@@ -229,9 +233,19 @@ impl Public {
         Self {
             registries: registries.into_iter().collect(),
             cluster: cluster.into_iter().collect(),
+            any_token_host: false,
             #[cfg(any(test, feature = "testing"))]
             treated_as_public: BTreeSet::new(),
         }
+    }
+
+    /// A registry's token endpoint taken on any host when `any`, as the
+    /// cluster's registry_token_hosts = "any" says; in the registry's own
+    /// registrable domain alone otherwise.
+    #[must_use]
+    pub fn with_any_token_host(mut self, any: bool) -> Self {
+        self.any_token_host = any;
+        self
     }
 
     /// `address` taken for a public one: for tests that serve on loopback,
@@ -264,6 +278,7 @@ impl Public {
             "registries": registries,
             "denied": self.cluster,
             "public": public,
+            "token_hosts": if self.any_token_host { "any" } else { "own-domain" },
         })
         .to_string()
     }
@@ -349,6 +364,7 @@ pub fn convert(
     digest: &ImageDigest,
     credentials: Option<&Credentials>,
     reach: &Reach,
+    scratch: &std::path::Path,
     sink: &mut dyn Sink,
 ) -> Result<Converted, ImageError> {
     convert_for(
@@ -357,18 +373,71 @@ pub fn convert(
         credentials,
         reach,
         Architecture::of_this_host(),
+        scratch,
         sink,
     )
 }
 
 /// As [`convert`], for `architecture`: unpacking runs nothing of the image,
-/// so a worker of one architecture makes a disk of the other.
+/// so a worker of one architecture makes a disk of the other. `scratch`, on
+/// the worker's disk, holds for the time of a layer a big file a layer above
+/// hides, and nothing after.
 pub fn convert_for(
     image: &ImageName,
     digest: &ImageDigest,
     credentials: Option<&Credentials>,
     reach: &Reach,
     architecture: Architecture,
+    scratch: &std::path::Path,
+    sink: &mut dyn Sink,
+) -> Result<Converted, ImageError> {
+    converted(
+        image,
+        digest,
+        credentials,
+        reach,
+        architecture,
+        scratch,
+        go::Unpacked::Whole,
+        sink,
+    )
+}
+
+/// As [`convert_for`], for a disk: its layers unpack, read, decompressed
+/// and held to their diff ids whether written or not, to at most `most`
+/// bytes in all, past which it fails, saying so.
+#[expect(clippy::too_many_arguments, reason = "the parts of one conversion")]
+pub(crate) fn convert_at_most(
+    image: &ImageName,
+    digest: &ImageDigest,
+    credentials: Option<&Credentials>,
+    reach: &Reach,
+    architecture: Architecture,
+    scratch: &std::path::Path,
+    most: u64,
+    sink: &mut dyn Sink,
+) -> Result<Converted, ImageError> {
+    converted(
+        image,
+        digest,
+        credentials,
+        reach,
+        architecture,
+        scratch,
+        go::Unpacked::AtMost(most),
+        sink,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "the parts of one conversion")]
+fn converted(
+    image: &ImageName,
+    digest: &ImageDigest,
+    credentials: Option<&Credentials>,
+    reach: &Reach,
+    architecture: Architecture,
+    scratch: &std::path::Path,
+    unpacked: go::Unpacked,
     sink: &mut dyn Sink,
 ) -> Result<Converted, ImageError> {
     let no_such = |reason: String| ImageError::NoSuchImage {
@@ -381,6 +450,11 @@ pub fn convert_for(
         credentials,
         &reach.told(),
         architecture,
+        scratch,
+        go::Bounds {
+            stall: go::STALL,
+            unpacked,
+        },
         sink,
     ) {
         go::Outcome::Done { bytes, text } => {
@@ -436,17 +510,33 @@ pub fn asked_again(times: u32, since: std::time::SystemTime, pause: std::time::D
 
 /// `url` as reasons and logs say it: its scheme, host and path, without its
 /// user, query or fragment, which may carry a secret (a presigned URL's
-/// signature).
+/// signature). All up to the last '@' is left out before it is read, as a
+/// password may hold a '/', '?' or '#'; when that changes the host the
+/// whole URL reads to (an '@' in its path or query), or what is left does
+/// not read as a URL with a host, it is "the URL".
 pub fn shown_url(url: &str) -> String {
-    let url = url.split(['?', '#']).next().unwrap_or_default();
-    let Some((scheme, rest)) = url.split_once("://") else {
+    let unnamed = match url.split_once("://") {
+        Some((scheme, rest)) => match rest.rsplit_once('@') {
+            Some((_, host)) => format!("{scheme}://{host}"),
+            None => url.to_owned(),
+        },
+        None => return String::from("the URL"),
+    };
+    let Ok(parsed) = url::Url::parse(&unnamed) else {
         return String::from("the URL");
     };
-    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    format!("{scheme}://{host}{path}")
+    let Some(host) = parsed.host_str() else {
+        return String::from("the URL");
+    };
+    if let Ok(whole) = url::Url::parse(url)
+        && (whole.host_str(), whole.port()) != (Some(host), parsed.port())
+    {
+        return String::from("the URL");
+    }
+    match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}{}", parsed.scheme(), parsed.path()),
+        None => format!("{}://{host}{}", parsed.scheme(), parsed.path()),
+    }
 }
 
 /// Writes, byte for byte, what `url` serves with status 200, and returns how

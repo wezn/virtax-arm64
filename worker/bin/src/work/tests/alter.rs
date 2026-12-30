@@ -101,6 +101,14 @@ async fn running(most: Option<crate::state::Most>) -> Trial {
 /// its own for each test, since what holds a machine back is one map for
 /// the whole process, by machine.
 async fn running_named(name: &str, most: Option<crate::state::Most>) -> Trial {
+    let trial = started_named(name, most).await;
+    want(&trial.local, phase_of(name, Phase::Running)).await;
+    trial
+}
+
+/// [`running_named`], not waited for to run: its worker is started over
+/// it, and nothing more.
+async fn started_named(name: &str, most: Option<crate::state::Most>) -> Trial {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -192,7 +200,6 @@ async fn running_named(name: &str, most: Option<crate::state::Most>) -> Trial {
     })
     .unwrap();
     let working = tokio::spawn(worker.work(stop.clone()));
-    want(&local, phase_of(name, Phase::Running)).await;
     Trial {
         directory,
         local,
@@ -588,6 +595,51 @@ async fn from_the_eleventh_rules_a_shrink_given_up_only_partly_tells_the_record_
         })
         .count();
     assert_eq!(shrunk, 1, "the shrink is asked once");
+    trial.end().await;
+}
+
+/// A shrink asked again to the size the guest could not reach before, and
+/// again not given up whole, is told again: the record has what the machine
+/// keeps each time a size is asked, the same size again among them.
+#[tokio::test]
+async fn a_shrink_asked_again_and_again_not_given_up_whole_tells_the_record_again() {
+    let most = crate::state::Most {
+        cpus: 1,
+        memory: 256 * MIB,
+    };
+    let trial = running_named("m-again", Some(most)).await;
+    trial.local.at_the_eleventh_rules();
+    let id = MachineId::from("m-again");
+    change_named(&trial.local, "m-again", &|m| m.shape.memory = 256 * MIB);
+    until_did(&trial.processes, "m-again", |did| {
+        did.contains(&Did::Resized {
+            cpus: 1,
+            memory: 256 * MIB,
+        })
+    })
+    .await;
+    trial
+        .processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .for_each(|(_, vmm)| vmm.0.lock().unwrap().keeps_memory = Some(192 * MIB));
+    for round in ["first", "again"] {
+        change_named(&trial.local, "m-again", &|m| m.shape.memory = 128 * MIB);
+        let recorded = tokio::time::timeout(Duration::from_secs(10), async {
+            while trial.local.state().machines[&id].shape.memory != 192 * MIB {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(
+            recorded,
+            "{round}: the record has what the machine keeps, not {} MiB",
+            trial.local.state().machines[&id].shape.memory / MIB
+        );
+    }
     trial.end().await;
 }
 
@@ -1142,6 +1194,231 @@ async fn a_capture_while_a_disk_in_use_leaves_is_not_taken_and_says_why() {
             .is_none()
     );
     assert_eq!(state.machines[&id].phase, Phase::Running);
+    trial.end().await;
+}
+
+/// A point removed while its machine is held still for it, before the
+/// cluster agreed it taken, holds up nothing: the machine's next capture is
+/// taken at once, not after the wait for an agreement that never comes.
+#[tokio::test]
+async fn a_point_removed_while_it_is_taken_holds_up_nothing_after_it() {
+    let name = "removed-while-taken";
+    let trial = running_named(name, None).await;
+    let removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let (local, removed) = (Arc::clone(&trial.local), Arc::clone(&removed));
+        super::ON_SAVE.lock().unwrap().insert(
+            name.to_owned(),
+            Box::new(move || {
+                local
+                    .change(|state| state.points.remove(&PointId::from("p-gone")))
+                    .unwrap();
+                removed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+    }
+    captured(&trial, name, "p-gone").await;
+    tokio::time::timeout(Duration::from_secs(9), async {
+        while !removed.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the point is removed while it is taken");
+    assert!(
+        !trial
+            .local
+            .state()
+            .points
+            .contains_key(&PointId::from("p-gone"))
+    );
+    captured(&trial, name, "p-next").await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while trial.local.state().points[&PointId::from("p-next")]
+            .taken
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the next capture is taken at once, not after the 30 s wait");
+    trial.end().await;
+}
+
+/// How many times the vmm holding machine `id` was ordered to pause it.
+fn pauses_of(processes: &FakeProcesses, id: &str) -> usize {
+    processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .filter_map(|(_, vmm)| {
+            let held = vmm.0.lock().unwrap();
+            held.holding
+                .as_ref()
+                .filter(|(machine, _)| machine.id == id)
+                .map(|_| held.pauses)
+        })
+        .sum()
+}
+
+/// What a disk waiting for room in the pool says, when the cluster cannot
+/// say how much room there is.
+const WAITS_FOR_ROOM: &str = "its disk waits for room in the pool to be freed";
+
+/// A capture asked while a disk of the machine waits for room in the pool
+/// never holds the machine still: the stop of the disk's rings would wait on
+/// that write. It waits, the machine running on and saying why, and is taken
+/// once there is room.
+#[tokio::test]
+async fn a_capture_while_a_disk_waits_for_room_never_pauses_the_machine_and_is_taken_once_there_is_room()
+ {
+    let name = "captured-waits-for-room";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    let id = MachineId::from(name);
+    waiting::says(&id, waiting::Source::PoolRoom, WAITS_FOR_ROOM);
+    captured(&trial, name, "p-waits-for-room").await;
+    let said = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(words) = waiting::reason(&id, waiting::Source::Capture) {
+                return words;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the capture says why it waits");
+    assert_eq!(
+        said,
+        format!(
+            "its capture as point p-waits-for-room has not gone through yet, and is tried again: it is not held still while a disk of it waits for room in the pool, and goes through once there is room: {WAITS_FOR_ROOM}"
+        )
+    );
+    // Passes go by while the disk waits: none holds the machine still.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        pauses_of(&trial.processes, name),
+        0,
+        "the machine is never paused while its disk waits for room"
+    );
+    let state = trial.local.state();
+    assert!(
+        state.points[&PointId::from("p-waits-for-room")]
+            .taken
+            .is_none()
+    );
+    assert_eq!(state.machines[&id].phase, Phase::Running);
+    drop(state);
+    waiting::over(&id, waiting::Source::PoolRoom);
+    tokio::time::timeout(Duration::from_secs(9), async {
+        while trial.local.state().points[&PointId::from("p-waits-for-room")]
+            .taken
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the capture is taken once there is room");
+    assert_eq!(waiting::reason(&id, waiting::Source::Capture), None);
+    trial.end().await;
+}
+
+/// A capture asked while a disk of the machine waits for room on this
+/// worker's own disk is taken at once: the storage server writes what the
+/// machine handed over when it was held still, room or not, so the hold is
+/// not kept waiting.
+#[tokio::test]
+async fn a_capture_while_a_disk_waits_for_room_on_the_workers_own_disk_is_taken_at_once() {
+    let name = "captured-waits-for-disk-room";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    let id = MachineId::from(name);
+    waiting::says(
+        &id,
+        waiting::Source::DiskRoom,
+        "its disk waits for room on the worker worker-0's own disk, which has 1 GiB free, under the 20 GiB it keeps for itself",
+    );
+    captured(&trial, name, "p-waits-for-disk-room").await;
+    tokio::time::timeout(Duration::from_secs(9), async {
+        while trial.local.state().points[&PointId::from("p-waits-for-disk-room")]
+            .taken
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the capture is taken while the disk waits for room on the worker's disk");
+    assert_eq!(pauses_of(&trial.processes, name), 1, "held still once");
+    assert_eq!(waiting::reason(&id, waiting::Source::Capture), None);
+    waiting::over(&id, waiting::Source::DiskRoom);
+    trial.end().await;
+}
+
+/// A hibernation asked while a disk of the machine waits for room in the
+/// pool does not hold the machine still: it waits, saying so, the machine
+/// running on, and the machine is hibernated once there is room.
+#[tokio::test]
+async fn a_hibernation_while_a_disk_waits_for_room_waits_with_the_machine_running_and_then_goes_on()
+{
+    let name = "hibernated-waits-for-room";
+    let trial = running_named(name, None).await;
+    let id = MachineId::from(name);
+    waiting::says(&id, waiting::Source::PoolRoom, WAITS_FOR_ROOM);
+    wanted_in(&trial, name, Phase::Hibernated).await;
+    assert_eq!(
+        hibernation_waits(name).await,
+        format!(
+            "its hibernation waits: it is not held still while a disk of it waits for room in the pool, and goes through once there is room: {WAITS_FOR_ROOM}"
+        )
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(pauses_of(&trial.processes, name), 0, "never held still");
+    assert_eq!(trial.local.state().machines[&id].phase, Phase::Running);
+    waiting::over(&id, waiting::Source::PoolRoom);
+    settled_in(&trial, name, Phase::Hibernated, Phase::Hibernated).await;
+    assert!(!waiting::holds(&id, waiting::Source::Hibernation));
+    trial.end().await;
+}
+
+/// A move of a machine a disk of which waits for room in the pool is called
+/// off before anything is held, saying so: the switch would hold the machine
+/// still for as long as the stop of the disk's rings waits on that write.
+#[tokio::test]
+async fn a_move_while_a_disk_waits_for_room_is_called_off_before_it_begins() {
+    let name = "moved-waits-for-room";
+    let trial = running_named(name, None).await;
+    let id = MachineId::from(name);
+    waiting::says(&id, waiting::Source::PoolRoom, WAITS_FOR_ROOM);
+    change_named(&trial.local, name, &|m| m.moving = Some("worker-1".into()));
+    let stayed = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            let stayed: Vec<String> = trial
+                .local
+                .stayed()
+                .into_iter()
+                .filter(|(of, _)| *of == id)
+                .map(|(_, why)| why)
+                .collect();
+            if !stayed.is_empty() {
+                return stayed;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the move is called off");
+    assert_eq!(
+        stayed,
+        [format!(
+            "the move is called off before the machine is held still, as a disk of it waits for room in the pool: {WAITS_FOR_ROOM}"
+        )]
+    );
+    assert_eq!(pauses_of(&trial.processes, name), 0, "nothing was held");
+    waiting::over(&id, waiting::Source::PoolRoom);
     trial.end().await;
 }
 
@@ -2068,5 +2345,57 @@ async fn a_paused_machine_whose_net_is_taken_is_hibernated_as_held_and_loses_it_
         did.contains(&Did::Unplugged("eth2".into()))
     })
     .await;
+    trial.end().await;
+}
+
+/// A capture asked of a machine that is only starting, its init not yet
+/// begun on what it runs, is taken only once it has begun: a point taken
+/// before would carry on a machine that never begins.
+#[tokio::test]
+async fn a_capture_asked_as_a_machine_starts_is_taken_only_once_it_has_begun() {
+    let name = "captured-as-it-starts";
+    super::ended::begin_later(name, true);
+    let trial = started_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !trial
+            .processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .any(|(_, vmm)| {
+                vmm.0
+                    .lock()
+                    .unwrap()
+                    .holding
+                    .as_ref()
+                    .is_some_and(|(held, _)| held.id == name)
+            })
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a vmm holds the machine");
+    captured(&trial, name, "p-as-it-starts").await;
+    names_its_disks(&trial, "p-as-it-starts");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let before = did_of(&trial.processes, name);
+    assert!(
+        !before.iter().any(|did| matches!(did, Did::Saved(_))),
+        "the point was taken before its machine began: {before:?}"
+    );
+    super::ended::begin_later(name, false);
+    let did = until_did(&trial.processes, name, |did| {
+        did.iter().any(|did| matches!(did, Did::Saved(_)))
+    })
+    .await;
+    let began = did.iter().position(|did| matches!(did, Did::Began { .. }));
+    let saved = did.iter().position(|did| matches!(did, Did::Saved(_)));
+    assert!(
+        began.is_some_and(|began| saved.is_some_and(|saved| began < saved)),
+        "taken only once begun: {did:?}"
+    );
     trial.end().await;
 }

@@ -28,7 +28,9 @@ pub fn own_directory() -> Option<PathBuf> {
 /// Ends standard output, so that what reads it sees its end (a ProxyCommand's ssh, a pipe): what vx writes there
 /// after goes nowhere. Best-effort.
 pub fn end_stdout() {
-    let _ = io::Write::flush(&mut io::stdout());
+    if let Err(error) = io::Write::flush(&mut io::stdout()) {
+        crate::out::unwritten(&error);
+    }
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -222,6 +224,18 @@ impl Interrupt {
 
     pub async fn recv(&mut self) -> Option<()> {
         self.signal.recv().await
+    }
+
+    /// What WORK gives, or None when Ctrl-C comes first: a call the machine
+    /// never begins to answer still ends on an interrupt.
+    pub async fn before<T>(
+        &mut self,
+        work: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<Option<T>, Failure> {
+        tokio::select! {
+            done = work => done.map(Some),
+            _ = self.recv() => Ok(None),
+        }
     }
 }
 

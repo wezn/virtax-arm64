@@ -17,6 +17,7 @@ fn ways(last: u8) -> BTreeSet<Reaching> {
     BTreeSet::from([Reaching {
         endpoint: Ipv4Addr::new(10, 255, 0, last),
         router: RouterAddress::new([2, 0, 0, 0, 0, last]),
+        vni: vni(),
     }])
 }
 

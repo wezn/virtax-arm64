@@ -23,6 +23,7 @@ pub use virtax_guest_program::{failure, failure_detail, logs, unix_channel};
 #[cfg(windows)]
 pub use windows::logs;
 
+pub mod carried;
 #[cfg(any(windows, test))]
 mod status;
 #[cfg(windows)]
@@ -568,7 +569,9 @@ pub struct Unconnected(pub Duration);
 /// A channel like [`tcp_channel`] whose connection is seen to stop within
 /// seconds: HTTP/2 pings whether or not a handle of the channel is left, so
 /// that a stream still read after every handle is dropped is watched too,
-/// and a TCP user timeout.
+/// and a TCP user timeout. Its connection is given up after
+/// [`NODE_CONNECT`], failing the call with [`Unconnected`], as a node's call
+/// gives it up: a node gone without a word fails it within seconds.
 pub fn watched_tcp_channel(host: &str, port: u16) -> Result<Channel, Error> {
     let uri = format!("http://{}:{port}", bracketed(host));
     let endpoint = Endpoint::from_shared(uri.clone()).map_err(|_| Error::Address(uri))?;
@@ -580,9 +583,13 @@ pub fn watched_tcp_channel(host: &str, port: u16) -> Result<Channel, Error> {
         .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
             let host = host.clone();
             async move {
-                let stream = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+                let connecting = tokio::net::TcpStream::connect((host.as_str(), port));
+                let stream = match tokio::time::timeout(NODE_CONNECT, connecting).await {
+                    Ok(stream) => stream?,
+                    Err(_) => return Err(Unconnected(NODE_CONNECT).into()),
+                };
                 watch_socket(&stream, End::Calling);
-                Ok::<_, io::Error>(TokioIo::new(stream))
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(TokioIo::new(stream))
             }
         })))
 }
@@ -597,6 +604,8 @@ fn bracketed(host: &str) -> String {
 pub mod allocated;
 pub mod checked;
 pub mod kept_free;
+#[cfg(unix)]
+pub mod oom;
 #[cfg(feature = "pair")]
 pub mod pair;
 pub mod passed;

@@ -682,3 +682,156 @@ fn an_ingress_address_outside_the_ranges_is_refused_before_any_host_is_changed()
     let cluster = ClusterSpec::parse(&cluster).expect("a cluster's file");
     assert_eq!(crate::up::ingress_outside_ranges(&cluster), [words]);
 }
+
+/// What FIREWALL_LOOK says of the host of #2690: FORWARD's policy DROP, as Docker sets it, and DOCKER-USER with the
+/// two rules the warning gives.
+const DOCKER_LET_THROUGH: &str = "ufw Status: inactive\nforward -P FORWARD DROP\nforward -A FORWARD -j DOCKER-USER\nforward -A FORWARD -j DOCKER-FORWARD\ndocker-user -N DOCKER-USER\ndocker-user -A DOCKER-USER -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\ndocker-user -A DOCKER-USER -s 10.64.0.0/10 -j ACCEPT\nfirewalld \n";
+
+#[test]
+fn a_forward_path_the_warning_s_two_lines_let_the_machines_through_is_said_nothing_of() {
+    use crate::one_host::{firewall_warnings, forward_dropping};
+    let spans = [(30000, 32767)];
+    assert_eq!(forward_dropping(DOCKER_LET_THROUGH, "10.64.0.0/10"), None);
+    assert!(firewall_warnings(DOCKER_LET_THROUGH, &spans, "10.64.0.0/10").is_empty());
+    let in_forward = "forward -P FORWARD DROP\nforward -A FORWARD -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\nforward -A FORWARD -s 10.64.0.0/10 -j ACCEPT\n";
+    assert_eq!(
+        forward_dropping(in_forward, "10.64.0.0/10"),
+        None,
+        "the two lines in FORWARD itself, on a host without Docker"
+    );
+}
+
+#[test]
+fn a_forward_path_no_rule_of_the_warning_s_shapes_lets_through_is_still_warned_of() {
+    use crate::one_host::{firewall_warnings, forward_dropping};
+    let docker = |rules: &str| {
+        format!(
+            "forward -P FORWARD DROP\nforward -A FORWARD -j DOCKER-USER\ndocker-user -N DOCKER-USER\n{rules}docker-user -A DOCKER-USER -j RETURN\n"
+        )
+    };
+    let back = "docker-user -A DOCKER-USER -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n";
+    for (said, chain, why) in [
+        (docker(""), "DOCKER-USER", "Docker's chain with no rule of the host's"),
+        (
+            docker(back),
+            "DOCKER-USER",
+            "the answers' line without the line out",
+        ),
+        (
+            docker(&format!(
+                "docker-user -A DOCKER-USER -s 10.64.0.0/10 -i eth9 -j ACCEPT\n{back}"
+            )),
+            "DOCKER-USER",
+            "a line out on another interface",
+        ),
+        (
+            docker(&format!(
+                "docker-user -A DOCKER-USER -s 10.64.0.0/10 -p tcp -m tcp --dport 443 -j ACCEPT\n{back}"
+            )),
+            "DOCKER-USER",
+            "a line out for one port",
+        ),
+        (
+            docker(&format!(
+                "docker-user -A DOCKER-USER -j RETURN\ndocker-user -A DOCKER-USER -s 10.64.0.0/10 -j ACCEPT\n{back}"
+            )),
+            "DOCKER-USER",
+            "the lines after Docker's chain returned",
+        ),
+        (
+            "forward -P FORWARD DROP\nforward -A FORWARD -s 10.64.0.0/10 -j DROP\nforward -A FORWARD -s 10.64.0.0/10 -j ACCEPT\nforward -A FORWARD -d 10.64.0.0/10 -j ACCEPT\n".to_owned(),
+            "FORWARD",
+            "a drop before them",
+        ),
+        (
+            "forward -P FORWARD DROP\nforward -A FORWARD -s 10.64.0.0/10 -j ACCEPT-LATER\nforward -A FORWARD -d 10.64.0.0/10 -j ACCEPT\n".to_owned(),
+            "FORWARD",
+            "a chain named after ACCEPT",
+        ),
+    ] {
+        assert_eq!(
+            forward_dropping(&said, "10.64.0.0/10").map(|(chain, _)| chain),
+            Some(chain),
+            "{why}"
+        );
+        let warned = firewall_warnings(&said, &[(30000, 32767)], "10.64.0.0/10");
+        assert!(
+            warned.len() == 1
+                && warned[0].contains(&format!("iptables -I {chain} -s 10.64.0.0/10 -j ACCEPT")),
+            "{why}: {warned:?}"
+        );
+    }
+    assert_eq!(
+        forward_dropping(
+            "forward -P FORWARD ACCEPT\nforward -A FORWARD -j DOCKER-USER\n",
+            "10.64.0.0/10"
+        ),
+        None,
+        "a policy that accepts drops nothing"
+    );
+    assert_eq!(
+        forward_dropping("ufw \nfirewalld \n", "10.64.0.0/10"),
+        None,
+        "nor does a host without iptables"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn the_firewall_look_says_both_chains_whole() {
+    let dir = TempDir::new().expect("a directory");
+    let stub = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("written");
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("executable");
+    };
+    stub("sudo", "[ \"$1\" = -n ] && shift; exec \"$@\"");
+    stub(
+        "iptables",
+        "case \"$2\" in\nFORWARD) printf '%s\\n' '-P FORWARD DROP' '-A FORWARD -j DOCKER-USER' '-A FORWARD -j DOCKER-FORWARD' ;;\nDOCKER-USER) printf '%s\\n' '-N DOCKER-USER' '-A DOCKER-USER -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT' '-A DOCKER-USER -s 10.64.0.0/10 -j ACCEPT' ;;\n*) exit 1 ;;\nesac",
+    );
+    stub("ufw", "echo 'Status: inactive'");
+    stub("firewall-cmd", "exit 252");
+    let said = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(crate::one_host::FIREWALL_LOOK)
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .output()
+        .expect("the look runs");
+    let said = String::from_utf8(said.stdout).expect("text");
+    assert_eq!(said, DOCKER_LET_THROUGH);
+    stub("iptables", "exit 1");
+    let without = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(crate::one_host::FIREWALL_LOOK)
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .output()
+        .expect("the look runs");
+    assert_eq!(
+        String::from_utf8(without.stdout).expect("text"),
+        "ufw Status: inactive\nfirewalld \n",
+        "a host whose iptables says nothing gives no line of either chain"
+    );
+}
+
+/// A single node's host is asked for the drivers a single node's worker
+/// needs, veth among them, once the run knows every node is on one host and
+/// before anything is marked or written: preflight asks before it knows.
+#[test]
+fn a_single_node_s_host_is_asked_for_veth_before_anything_is_marked_or_written() {
+    let up = include_str!("up.rs");
+    let run = &up[up.find("pub async fn run(").expect("run")..];
+    let run = &run[..run.find("\n}\n").expect("run ends")];
+    let at = |step: &str| run.find(step).unwrap_or_else(|| panic!("run takes {step}"));
+    let asked = at("single_node_drivers(");
+    assert!(at("one_host::look(") < asked);
+    assert!(asked < at("mark_single_node("));
+    assert!(asked < at("single_node_files("));
+    let check = crate::up::single_node_drivers_check();
+    assert!(
+        check.ends_with("worker_drivers \"$(uname -r)\" \"\" \"1\" || exit 1\n"),
+        "{check}"
+    );
+    assert!(check.contains("\ndrivers_lacked() {") || check.starts_with("drivers_lacked() {"));
+}

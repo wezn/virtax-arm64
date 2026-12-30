@@ -246,6 +246,7 @@ async fn a_learner_whose_copy_was_lost_learns_everything_again() {
         let at = all[8];
         let worker = learner(&common, at, keep.path()).await;
         propose(&control.cluster, network("net-0")).await;
+        propose(&control.cluster, joined_at(at)).await;
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
@@ -311,6 +312,7 @@ async fn from_rules_five_a_learner_is_sent_the_state_row_by_row_into_a_store_of_
             Change {
                 change: Some(change::Change::RaiseRules(
                     virtax_cluster::proto::RaiseRules {
+                        controls: Vec::new(),
                         to: 5,
                         judged: Vec::new(),
                     },
@@ -318,6 +320,7 @@ async fn from_rules_five_a_learner_is_sent_the_state_row_by_row_into_a_store_of_
             },
         )
         .await;
+        propose(&control.cluster, joined_at(at)).await;
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
@@ -384,6 +387,7 @@ async fn a_learner_is_sent_a_state_whose_places_are_held_as_runs_and_holds_it_wh
             Change {
                 change: Some(change::Change::RaiseRules(
                     virtax_cluster::proto::RaiseRules {
+                        controls: Vec::new(),
                         to: 5,
                         judged: Vec::new(),
                     },
@@ -400,6 +404,7 @@ async fn a_learner_is_sent_a_state_whose_places_are_held_as_runs_and_holds_it_wh
             leader.runs().rows().count() > 0,
             "the leader holds the pool's places as runs"
         );
+        propose(&control.cluster, joined_at(at)).await;
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
@@ -430,7 +435,8 @@ async fn a_learner_is_sent_a_state_whose_places_are_held_as_runs_and_holds_it_wh
 }
 
 async fn compact(common: &Common, address: Ipv4Addr) {
-    let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
+    let proof = virtax_cluster::proof::NodeProof::new(Some(&common.node_key))
+        .expect("a key a call can carry");
     let channel = virtax_program::tcp_channel(&address.to_string(), ports::NODES)
         .expect("a channel to the control node");
     let mut nodes =
@@ -454,6 +460,7 @@ async fn a_learner_on_an_empty_copy_is_told_of_the_state_a_snapshot_gives_it_wit
         let at = all[11];
         let worker = learner(&common, at, keep.path()).await;
         propose(&control.cluster, network("net-0")).await;
+        propose(&control.cluster, joined_at(at)).await;
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
@@ -508,6 +515,7 @@ async fn a_learner_hears_each_change_with_the_trace_it_was_proposed_with() {
         let at = all[13];
         let worker = learner(&common, at, keep.path()).await;
         propose(&control.cluster, network("net-0")).await;
+        propose(&control.cluster, joined_at(at)).await;
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
@@ -601,6 +609,16 @@ fn joined(name: &str) -> Change {
             }),
         })),
     }
+}
+
+/// worker-0 joins at `at`, as control's join puts it in the record before
+/// it makes it a learner of the raft.
+fn joined_at(at: Ipv4Addr) -> Change {
+    let mut join = joined("worker-0");
+    if let Some(change::Change::Join(join)) = &mut join.change {
+        join.at = at.to_string();
+    }
+    join
 }
 
 fn account(issuer: &str, credential: u8) -> Change {
@@ -785,6 +803,7 @@ fn a_row_of_each_kind() -> Vec<Change> {
     use virtax_machine::proto as model;
     [
         change::Change::RaiseRules(cluster::RaiseRules {
+            controls: Vec::new(),
             to: 4,
             judged: Vec::new(),
         }),
@@ -1079,10 +1098,10 @@ const FROM_THE_FIFTH_RULES: &[&str] = &[
     "disks_taken",
 ];
 
-/// Kinds written only from the ninth rules, which neither this test's
-/// cluster nor the raise to the fifth reaches: apply's pin tests and the
-/// keeper's tests write their rows.
-const FROM_THE_NINTH_RULES: &[&str] = &["pins_held"];
+/// Kinds written only from the ninth rules, or the fourteenth, which neither
+/// this test's cluster nor the raise to the fifth reaches: apply's pin tests,
+/// its arriving waiting tests and the keeper's tests write their rows.
+const FROM_THE_NINTH_RULES: &[&str] = &["pins_held", "waiting_said"];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
@@ -1143,6 +1162,7 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
                     build: String::from("b"),
                     applies: Some(proto::Applies { from: 1, to: 4 }),
                     size: None,
+                    of_itself: false,
                 })),
             },
         )
@@ -1178,6 +1198,7 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         for change in a_machine_with_its_regions() {
             propose(&control.cluster, change).await;
         }
+        propose(&control.cluster, joined_at(at)).await;
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
@@ -1388,7 +1409,8 @@ async fn a_control_node_answers_its_volumes_in_the_order_the_state_lists_them() 
         let control = up(&common, 0, keep.path()).await;
         propose(&control.cluster, disk("dsk-b")).await;
         propose(&control.cluster, disk("dsk-a")).await;
-        let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
+        let proof = virtax_cluster::proof::NodeProof::new(Some(&common.node_key))
+            .expect("a key a call can carry");
         let channel = virtax_program::tcp_channel(&all[17].to_string(), ports::NODES)
             .expect("a channel to the control node");
         let mut nodes = virtax_cluster::proto::nodes_client::NodesClient::with_interceptor(
@@ -1423,6 +1445,164 @@ async fn a_control_node_answers_its_volumes_in_the_order_the_state_lists_them() 
             .into_inner();
         assert_eq!(names(one), ["dsk-a"]);
         control.stop.cancel();
+    })
+    .await
+    .expect("the test finishes within two minutes");
+}
+
+/// A member whose join (or leave) reached a control node that does not lead
+/// is sent the cluster's changes all the same, at the address it joined with:
+/// the leader sees to it by itself. Three control nodes; worker-0 joins, its
+/// raft step made by a follower as control makes it on whichever node the
+/// call reached; then a change is proposed, and worker-0 must reach it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_whose_join_reached_a_follower_is_sent_the_changes() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let keep = tempfile::tempdir().expect("a directory");
+        let all = addresses(34);
+        let common = common(&all[29..32]);
+        let mut nodes = Vec::new();
+        for n in 0..3 {
+            nodes.push(up(&common, n, keep.path()).await);
+        }
+        let first = propose(&nodes[0].cluster, network("net-0")).await;
+        for node in &nodes {
+            reached(&node.cluster, first).await;
+        }
+        let leader = tokio::time::timeout(PATIENCE, async {
+            loop {
+                if let Some(n) = nodes.iter().position(|node| node.cluster.is_leader()) {
+                    return n;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a leader is known");
+        let follower = &nodes[(leader + 1) % 3].cluster;
+        let at = all[33];
+        let worker = learner(&common, at, keep.path()).await;
+        let mut join = joined("worker-0");
+        if let Some(change::Change::Join(join)) = &mut join.change {
+            join.at = at.to_string();
+        }
+        propose(follower, join).await;
+        let made = follower
+            .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
+                name: virtax_cluster::NodeName::from("worker-0".to_owned()),
+                at: virtax_cluster::NodeAddress::from(at.to_string()),
+            }))
+            .await;
+        println!("the follower's raft step of the join: {made:?}");
+        let after = propose(follower, network("net-1")).await;
+        let sent = tokio::time::timeout(PATIENCE, worker.cluster.repository().reached(after)).await;
+        assert!(
+            matches!(sent, Ok(Ok(()))),
+            "worker-0, a member whose join reached a follower, was sent no change within {PATIENCE:?}"
+        );
+        worker.stop.cancel();
+        for node in nodes {
+            node.stop.cancel();
+        }
+    })
+    .await
+    .expect("the test finishes within two minutes");
+}
+
+/// A member whose leave reached a control node that does not lead is sent
+/// no more of the cluster's changes: the leader takes it out of its raft by
+/// itself, though the follower's own step of the leave was refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_whose_leave_reached_a_follower_is_sent_no_more() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let keep = tempfile::tempdir().expect("a directory");
+        let all = addresses(40);
+        let common = common(&all[35..38]);
+        let mut nodes = Vec::new();
+        for n in 0..3 {
+            nodes.push(up(&common, n, keep.path()).await);
+        }
+        let first = propose(&nodes[0].cluster, network("net-0")).await;
+        for node in &nodes {
+            reached(&node.cluster, first).await;
+        }
+        let leader = tokio::time::timeout(PATIENCE, async {
+            loop {
+                if let Some(n) = nodes.iter().position(|node| node.cluster.is_leader()) {
+                    return n;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a leader is known");
+        let follower = &nodes[(leader + 1) % 3].cluster;
+        let at = all[39];
+        let worker = learner(&common, at, keep.path()).await;
+        let mut join = joined("worker-0");
+        if let Some(change::Change::Join(join)) = &mut join.change {
+            join.at = at.to_string();
+        }
+        propose(&nodes[leader].cluster, join).await;
+        nodes[leader]
+            .cluster
+            .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
+                name: virtax_cluster::NodeName::from("worker-0".to_owned()),
+                at: virtax_cluster::NodeAddress::from(at.to_string()),
+            }))
+            .await
+            .expect("the leader takes the learner");
+        let joined_at = propose(follower, network("net-1")).await;
+        reached(&worker.cluster, joined_at).await;
+        // A worker leaves once drained; with nothing on it, it is drained at
+        // once.
+        propose(
+            follower,
+            Change {
+                change: Some(change::Change::Drain(virtax_cluster::proto::DrainNode {
+                    node: String::from("worker-0"),
+                })),
+            },
+        )
+        .await;
+        let left = propose(
+            follower,
+            Change {
+                change: Some(change::Change::Leave(virtax_cluster::proto::LeaveNode {
+                    node: String::from("worker-0"),
+                })),
+            },
+        )
+        .await;
+        reached(follower, left).await;
+        let (_, state) = follower.repository().agreed();
+        assert!(
+            state
+                .table::<virtax_cluster::state::Members>()
+                .get(&String::from("worker-0"))
+                .is_none(),
+            "worker-0 has left the record"
+        );
+        let forgot = follower
+            .forgets(&virtax_cluster::NodeName::from("worker-0".to_owned()))
+            .await;
+        println!("the follower's raft step of the leave: {forgot:?}");
+        // The leader looks every two seconds; then a change must not reach it.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let after = propose(follower, network("net-2")).await;
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            worker.cluster.repository().reached(after),
+        )
+        .await;
+        assert!(
+            sent.is_err(),
+            "worker-0, a member that left through a follower, was still sent the cluster's changes"
+        );
+        worker.stop.cancel();
+        for node in nodes {
+            node.stop.cancel();
+        }
     })
     .await
     .expect("the test finishes within two minutes");

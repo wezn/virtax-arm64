@@ -29,6 +29,8 @@ message NoSuchNode {
 
 message NotDrained {
   string node = 1;
+  // From rules 14: the disks the worker still holds and has not let go.
+  repeated string disks = 2;
 }
 
 message NotWorker {
@@ -111,6 +113,10 @@ message RaiseWaitsFor {
   string node = 1;
   // What its build applies; not there when the node has not said.
   optional virtax.cluster.Applies applies = 2;
+  // From a raise into rules 14: the addresses this node holds, which it is
+  // no member to hold; empty for a node that holds the raise back by its
+  // build.
+  repeated string holds = 3;
 }
 
 message LeadershipRequest {}

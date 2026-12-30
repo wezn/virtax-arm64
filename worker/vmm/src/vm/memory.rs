@@ -67,10 +67,19 @@ impl Giver {
         Ok(())
     }
 
+    /// Gives back the whole pages within `length` bytes at `offset`, rounded
+    /// inward: a page the range covers only in part keeps its bytes. How
+    /// many bytes were given back.
     pub fn give_back(&self, offset: u64, length: u64) -> u64 {
         match self {
             Self::Punch(file) => {
-                let (Ok(start), Ok(size)) = (i64::try_from(offset), i64::try_from(length)) else {
+                let first = offset.div_ceil(PAGE) * PAGE;
+                let end = offset.saturating_add(length) / PAGE * PAGE;
+                if end <= first {
+                    return 0;
+                }
+                let length = end - first;
+                let (Ok(start), Ok(size)) = (i64::try_from(first), i64::try_from(length)) else {
                     return 0;
                 };
                 // SAFETY: fallocate takes an open descriptor and plain numbers.
@@ -91,7 +100,7 @@ impl Giver {
             }
             Self::Release(memory) => {
                 let first = offset.div_ceil(PAGE);
-                let end = (offset + length) / PAGE;
+                let end = offset.saturating_add(length) / PAGE;
                 if end <= first {
                     return 0;
                 }

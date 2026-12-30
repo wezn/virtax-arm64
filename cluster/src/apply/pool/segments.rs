@@ -95,6 +95,12 @@ impl<'a> Segments<'a> {
         self.places.values::<ByLayer>()
     }
 
+    /// How many places are held or sealed for the layer `layer` names: a
+    /// count kept by the index, never a walk of them.
+    pub fn count_on_key(self, layer: &LayerKey) -> u64 {
+        self.places.count::<ByLayer>(layer)
+    }
+
     /// The places held or sealed for the layer `layer` names, with their
     /// positions, in position order.
     pub fn on_key(

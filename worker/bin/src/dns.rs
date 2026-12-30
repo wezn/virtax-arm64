@@ -23,6 +23,10 @@ use crate::cluster::Cluster;
 pub const PORT: u16 = 53;
 const TTL: u32 = 5;
 const UPSTREAM: Duration = Duration::from_secs(2);
+/// The longest a machine's question is searched for among the name servers,
+/// under the patience of the commonest clients (glibc asks again at 5 s;
+/// musl gives the whole lookup 5 s): what is kept by then is passed back.
+const SEARCH: Duration = Duration::from_secs(4);
 const PLAIN_UDP: u16 = 512;
 const MOST_UDP: u16 = 1232;
 const LARGEST: usize = 65_535;
@@ -391,16 +395,33 @@ async fn forward(
     transport: Transport,
 ) -> Option<Vec<u8>> {
     let id = question.get(..2)?;
+    // The first answer that says its server cannot answer the question, kept
+    // for the machine should no later server answer it.
+    let mut cannot = None;
+    let deadline = tokio::time::Instant::now() + SEARCH;
     for server in upstream {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            tracing::debug!(%server, "the search's time ran out before this name server was asked");
+            break;
+        }
+        let wait = UPSTREAM.min(left);
         let asked = match transport {
-            Transport::Udp => tokio::time::timeout(UPSTREAM, over_udp(question, id, *server)).await,
-            Transport::Tcp => tokio::time::timeout(UPSTREAM, over_tcp(question, id, *server)).await,
+            Transport::Udp => tokio::time::timeout(wait, over_udp(question, id, *server)).await,
+            Transport::Tcp => tokio::time::timeout(wait, over_tcp(question, id, *server)).await,
         };
         match asked {
             Ok(Ok(answer)) => {
+                // It answers, whatever it says: it is not one that cannot be
+                // asked.
                 let again = failing().remove(&(*server, transport));
                 if again {
                     tracing::info!(%server, ?transport, "a name server that could not be asked answers again");
+                }
+                if says_it_cannot_answer(&answer) {
+                    tracing::debug!(%server, ?transport, "a name server says it cannot answer the question: the next is asked");
+                    cannot.get_or_insert(answer);
+                    continue;
                 }
                 return Some(answer);
             }
@@ -418,7 +439,19 @@ async fn forward(
             Err(_) => tracing::debug!(%server, "a name server did not answer in time"),
         }
     }
-    unanswered(question)
+    cannot.or_else(|| unanswered(question))
+}
+
+/// Whether `answer` says its server cannot answer the question (a server
+/// failure, a refusal, not implemented), not what the answer is: the next
+/// server is asked then. That there is no such name is an answer.
+fn says_it_cannot_answer(answer: &[u8]) -> bool {
+    const SERVER_FAILURE: u8 = 2;
+    const NOT_IMPLEMENTED: u8 = 4;
+    const REFUSED: u8 = 5;
+    answer
+        .get(3)
+        .is_some_and(|flags| matches!(flags & 0x0f, SERVER_FAILURE | NOT_IMPLEMENTED | REFUSED))
 }
 
 /// The name servers that could not be asked, by how, since they last
@@ -827,6 +860,27 @@ fn to_device(kind: libc::c_int, at: SocketAddr, device: Option<&str>) -> io::Res
                 libc::SO_BINDTODEVICE,
                 name.as_ptr().cast(),
                 libc::socklen_t::try_from(name.len()).unwrap_or(libc::socklen_t::MAX),
+            )
+        };
+        if set < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // The names' TCP socket binds past a connection closed on the same
+    // address and port, by this worker or the one that ran before it: the
+    // connection's TIME_WAIT would keep it off the port for a minute. A port
+    // another socket listens on is still refused. Not for UDP, where the
+    // option would let a second socket share the port.
+    if kind == libc::SOCK_STREAM {
+        let on: libc::c_int = 1;
+        // SAFETY: the option is a c_int of the size given, living across the call.
+        let set = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&raw const on).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
             )
         };
         if set < 0 {
@@ -1413,6 +1467,174 @@ mod tests {
         answer.to_vec().unwrap()
     }
 
+    /// An answer to `asked` that says `code`.
+    fn said(asked: &[u8], code: ResponseCode) -> Vec<u8> {
+        let asked = Message::from_vec(asked).unwrap();
+        let mut answer = Message::new(
+            asked.metadata.id,
+            MessageType::Response,
+            asked.metadata.op_code,
+        );
+        answer.metadata.response_code = code;
+        answer.add_queries(asked.queries.iter().cloned());
+        answer.to_vec().unwrap()
+    }
+
+    /// A name server on loopback that says `code` to every question, over
+    /// `transport`.
+    async fn saying(
+        code: ResponseCode,
+        transport: Transport,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        match transport {
+            Transport::Udp => {
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let at = socket.local_addr().unwrap();
+                let serving = tokio::spawn(async move {
+                    let mut buffer = vec![0; LARGEST];
+                    loop {
+                        let (length, from) = socket.recv_from(&mut buffer).await.unwrap();
+                        socket
+                            .send_to(&said(&buffer[..length], code), from)
+                            .await
+                            .unwrap();
+                    }
+                });
+                (at, serving)
+            }
+            Transport::Tcp => {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let at = listener.local_addr().unwrap();
+                let serving = tokio::spawn(async move {
+                    loop {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let length = stream.read_u16().await.unwrap();
+                        let mut asked = vec![0; usize::from(length)];
+                        stream.read_exact(&mut asked).await.unwrap();
+                        let answer = said(&asked, code);
+                        stream
+                            .write_all(&u16::try_from(answer.len()).unwrap().to_be_bytes())
+                            .await
+                            .unwrap();
+                        stream.write_all(&answer).await.unwrap();
+                    }
+                });
+                (at, serving)
+            }
+        }
+    }
+
+    /// A name server on loopback that says SERVFAIL to every question over
+    /// UDP, `after` it was asked.
+    async fn failing_late(after: Duration) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let socket = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let at = socket.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let mut buffer = vec![0; LARGEST];
+            loop {
+                let (length, from) = socket.recv_from(&mut buffer).await.unwrap();
+                let answer = said(&buffer[..length], ResponseCode::ServFail);
+                let socket = std::sync::Arc::clone(&socket);
+                tokio::spawn(async move {
+                    tokio::time::sleep(after).await;
+                    let _ = socket.send_to(&answer, from).await;
+                });
+            }
+        });
+        (at, serving)
+    }
+
+    /// The whole search ends within its time, however slowly each name
+    /// server says it cannot answer: the machine hears the first's word
+    /// before its own client gives up, and its place is freed.
+    #[tokio::test]
+    async fn the_whole_search_ends_within_its_time_however_slow_each_server_is() {
+        let mut servers = Vec::new();
+        let mut serving = Vec::new();
+        for _ in 0..3 {
+            let (at, serves) = failing_late(Duration::from_millis(1500)).await;
+            servers.push(at);
+            serving.push(serves);
+        }
+        let began = std::time::Instant::now();
+        let reply = forward(
+            &question("example.com.", RecordType::A),
+            &servers,
+            Transport::Udp,
+        )
+        .await
+        .unwrap();
+        let took = began.elapsed();
+        for serves in serving {
+            serves.abort();
+        }
+        assert!(
+            took < SEARCH + Duration::from_millis(300),
+            "three answers of 1.5 s each, cut at the search's {SEARCH:?}: {took:?}"
+        );
+        assert_eq!(
+            Message::from_vec(&reply).unwrap().metadata.response_code,
+            ResponseCode::ServFail,
+            "the first's word, kept"
+        );
+    }
+
+    /// What `forward` passes back from name servers saying `codes` in turn.
+    async fn passed_back(codes: &[ResponseCode], transport: Transport) -> ResponseCode {
+        let mut servers = Vec::new();
+        let mut serving = Vec::new();
+        for code in codes {
+            let (at, serves) = saying(*code, transport).await;
+            servers.push(at);
+            serving.push(serves);
+        }
+        let reply = forward(
+            &question("example.com.", RecordType::A),
+            &servers,
+            transport,
+        )
+        .await
+        .unwrap();
+        for serves in serving {
+            serves.abort();
+        }
+        Message::from_vec(&reply).unwrap().metadata.response_code
+    }
+
+    /// A name server that says it cannot answer the question (a server
+    /// failure, a refusal, not implemented) is passed over for the next;
+    /// that there is no such name is an answer and ends the search; when
+    /// none answers it, the machine hears what the first of them said. Over
+    /// UDP and over TCP alike.
+    #[tokio::test]
+    async fn a_name_server_that_cannot_answer_is_passed_over_for_the_next() {
+        use ResponseCode::{NXDomain, NoError, NotImp, Refused, ServFail};
+        for transport in [Transport::Udp, Transport::Tcp] {
+            for cannot in [ServFail, Refused, NotImp] {
+                assert_eq!(
+                    passed_back(&[cannot, NoError], transport).await,
+                    NoError,
+                    "{cannot:?} first, over {transport:?}"
+                );
+            }
+            assert_eq!(
+                passed_back(&[ServFail, NXDomain], transport).await,
+                NXDomain,
+                "no such name is an answer, over {transport:?}"
+            );
+            assert_eq!(
+                passed_back(&[NXDomain, NoError], transport).await,
+                NXDomain,
+                "no such name first ends it, over {transport:?}"
+            );
+            assert_eq!(
+                passed_back(&[Refused, ServFail, NotImp], transport).await,
+                Refused,
+                "none answers: the first's word, as it was said, over {transport:?}"
+            );
+        }
+    }
+
     async fn fake_upstream() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         fake_upstream_at("127.0.0.1:0").await
     }
@@ -1485,6 +1707,35 @@ mod tests {
         let reply = Message::from_vec(&reply).unwrap();
         assert_eq!(reply.metadata.id, 4242);
         assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+    }
+
+    /// The names listen again at once where a worker before this one closed
+    /// a connection over TCP: the closed connection's TIME_WAIT on the port
+    /// does not keep the listener off it for its minute.
+    #[tokio::test]
+    async fn the_names_listen_again_at_once_where_a_connection_was_closed_before() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = free.local_addr().unwrap();
+        drop(free);
+        let (udp, tcp) = bound(at, None).expect("bound the first time");
+        let mut asker = tokio::net::TcpStream::connect(at).await.unwrap();
+        let (served, _) = tcp.accept().await.unwrap();
+        // The names close first, as a server does: the TIME_WAIT is theirs.
+        drop(served);
+        let mut rest = Vec::new();
+        let _ = asker.read_to_end(&mut rest).await;
+        drop(asker);
+        drop((udp, tcp));
+        bound(at, None).expect("bound again at once");
+    }
+
+    /// The names still cannot take a port another socket listens on.
+    #[tokio::test]
+    async fn the_names_do_not_take_a_port_another_listens_on() {
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = other.local_addr().unwrap();
+        let refused = bound(at, None).err().map(|error| error.kind());
+        assert_eq!(refused, Some(io::ErrorKind::AddrInUse));
     }
 
     #[tokio::test]

@@ -165,18 +165,23 @@ pub struct Asked {
     caller: Caller,
 }
 
+/// The access calls the console makes itself, by the names of the calls:
+/// the page never asks them, however it spells them.
+const KEPT: [&str; 5] = ["Begin", "Finish", "SignOut", "Pair", "Paired"];
+
 impl Asked {
     pub fn parse(call: Call) -> Result<Self, Failure> {
         let area: Area = call.area.parse()?;
-        let caller = match (area, call.operation.as_str()) {
-            (Area::Access, "begin" | "finish" | "signOut" | "pair" | "paired") => {
+        let named = pascal(&call.operation);
+        let caller = match area {
+            Area::Access if KEPT.iter().any(|kept| kept.eq_ignore_ascii_case(&named)) => {
                 return Err(
                     Failure::new(Class::Invalid, "the page cannot ask for this operation")
                         .with("area", area.name())
                         .with("operation", call.operation),
                 );
             }
-            (Area::Access, "provider") => Caller::NotNeeded,
+            Area::Access if named == "Provider" => Caller::NotNeeded,
             _ => Caller::Needed,
         };
         Ok(Self {
@@ -228,12 +233,43 @@ pub struct Api {
     route: Route,
 }
 
+/// The header that names the browser a request came from, as the ingress
+/// node that carried it says; the console hands it on to control as it came.
+pub const BROWSER: &str = "virtax-browser";
+
+/// The header with what that ingress node, a node of the cluster, says of
+/// [`BROWSER`], in base64: a control node believes the browser only by it.
+pub const BROWSER_VOUCH: &str = "virtax-browser-vouch";
+
+/// The call's header with this console's own peer, the node that carried
+/// the browser's request here: control believes the browser only when that
+/// is an ingress node, as the console cannot tell.
+pub const BROWSER_VIA: &str = "virtax-browser-via";
+
+/// A browser as the ingress node named it: the two headers, as they came,
+/// and the console's own peer, which carried them.
+pub struct Browser {
+    pub named: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+    pub said: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+    pub via: std::net::IpAddr,
+}
+
 impl Api {
     pub fn new(route: Route) -> Self {
         Self {
             pool: shape::pool().clone(),
             route,
         }
+    }
+
+    /// As [`Api::call`], for the browser an ingress node named, if any.
+    pub async fn call_for(
+        &self,
+        asked: Asked,
+        proof: Option<&Token>,
+        browser: Option<Browser>,
+    ) -> Result<DynamicMessage, Failure> {
+        self.called(asked, proof, browser).await
     }
 
     pub async fn ask(&self, asked: Asked, proof: Option<&Token>) -> Result<Value, Failure> {
@@ -245,6 +281,15 @@ impl Api {
         &self,
         asked: Asked,
         proof: Option<&Token>,
+    ) -> Result<DynamicMessage, Failure> {
+        self.called(asked, proof, None).await
+    }
+
+    async fn called(
+        &self,
+        asked: Asked,
+        proof: Option<&Token>,
+        browser: Option<Browser>,
     ) -> Result<DynamicMessage, Failure> {
         let method = self.method(&asked)?;
         if let Shape::Stream = shape(&method) {
@@ -259,6 +304,13 @@ impl Api {
         let mut grpc = self.ready().await?;
         let mut request = Request::new(request);
         prove(&mut request, proof)?;
+        if let Some(Browser { named, said, via }) = browser
+            && let Ok(via) = via.to_canonical().to_string().parse()
+        {
+            request.metadata_mut().insert(BROWSER, named);
+            request.metadata_mut().insert(BROWSER_VOUCH, said);
+            request.metadata_mut().insert(BROWSER_VIA, via);
+        }
         {
             use tracing_opentelemetry::OpenTelemetrySpanExt;
             let cx = tracing::Span::current().context();
@@ -336,7 +388,8 @@ impl Api {
     }
 
     async fn ready(&self) -> Result<tonic::client::Grpc<Route>, Failure> {
-        let mut grpc = tonic::client::Grpc::new(self.route.clone());
+        let mut grpc = tonic::client::Grpc::new(self.route.clone())
+            .max_decoding_message_size(virtax_client::MOST_ANSWER);
         grpc.ready().await.map_err(|error| {
             Failure::new(Class::Unavailable, "the control API cannot be reached")
                 .with("error", error.to_string())

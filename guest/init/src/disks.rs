@@ -111,37 +111,124 @@ fn done(result: libc::c_int) -> io::Result<()> {
 /// its own with the devices at /dev.
 fn by_path(device: &str, kind: Kind) -> io::Result<OwnedFd> {
     let source = format!("/dev/{device}");
+    apart(|| {
+        let root = mount::detached("tmpfs")?;
+        // SAFETY: fchdir to the open tmpfs, which only this thread's lookups start from.
+        done(unsafe { libc::fchdir(root.as_raw_fd()) })?;
+        // SAFETY: mkdir with a C string, in the tmpfs.
+        done(unsafe { libc::mkdir(c"dev".as_ptr(), 0o755) })?;
+        let devices = mount::detached("devtmpfs")?;
+        mount::attach(devices.as_fd(), c"dev")?;
+        // SAFETY: chroot into the working directory, the tmpfs, for this thread alone.
+        done(unsafe { libc::chroot(c".".as_ptr()) })?;
+        let context = mount::Context::open(kind.name())?;
+        context.set("source", &source)?;
+        context.mount(0)
+    })
+}
+
+/// Mounts `device` by its name in the machine's devices, from a thread whose
+/// working directory is its own, so that init's stays where it is.
+fn by_name(device: &str, dev: BorrowedFd<'_>, kind: Kind) -> io::Result<OwnedFd> {
+    apart(|| {
+        // SAFETY: fchdir to an open directory, for this thread alone, so that the device's name
+        // is found relative to it.
+        done(unsafe { libc::fchdir(dev.as_raw_fd()) })?;
+        let context = mount::Context::open(kind.name())?;
+        context.set("source", device)?;
+        context.mount(0)
+    })
+}
+
+/// Does `work` on a thread whose root and working directory are its own:
+/// whatever it changes of them, init's other threads keep theirs.
+fn apart<T: Send>(work: impl FnOnce() -> io::Result<T> + Send) -> io::Result<T> {
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
                 // SAFETY: unshare(CLONE_FS) gives this thread alone its own root and working directory.
                 done(unsafe { libc::unshare(libc::CLONE_FS) })?;
-                let root = mount::detached("tmpfs")?;
-                // SAFETY: fchdir to the open tmpfs, which only this thread's lookups start from.
-                done(unsafe { libc::fchdir(root.as_raw_fd()) })?;
-                // SAFETY: mkdir with a C string, in the tmpfs.
-                done(unsafe { libc::mkdir(c"dev".as_ptr(), 0o755) })?;
-                let devices = mount::detached("devtmpfs")?;
-                mount::attach(devices.as_fd(), c"dev")?;
-                // SAFETY: chroot into the working directory, the tmpfs, for this thread alone.
-                done(unsafe { libc::chroot(c".".as_ptr()) })?;
-                let context = mount::Context::open(kind.name())?;
-                context.set("source", &source)?;
-                context.mount(0)
+                work()
             })
             .join()
-            .unwrap_or_else(|_| Err(other("mounting the disk by its path panicked".into())))
+            .unwrap_or_else(|_| {
+                Err(other(
+                    "a disk's work on a thread of its own panicked".into(),
+                ))
+            })
     })
 }
 
-fn by_name(device: &str, dev: BorrowedFd<'_>, kind: Kind) -> io::Result<OwnedFd> {
-    // SAFETY: fchdir to an open directory, so that the device's name is found relative to it.
-    if unsafe { libc::fchdir(dev.as_raw_fd()) } < 0 {
-        return Err(io::Error::last_os_error());
+/// The machine's root, from which a disk's path is walked.
+fn machine_root() -> io::Result<OwnedFd> {
+    mount::open_at(
+        // SAFETY: AT_FDCWD names no descriptor to borrow; an absolute path ignores it.
+        unsafe { BorrowedFd::borrow_raw(libc::AT_FDCWD) },
+        c"/",
+        libc::O_PATH | libc::O_DIRECTORY,
+    )
+}
+
+/// Where a disk's path is, from `root`: the directory that holds it and its
+/// name there ([`crate::way::place`]). A path not from "/" is no disk's.
+fn spot(root: &OwnedFd, at: &Path, make: bool) -> io::Result<(OwnedFd, CString)> {
+    let bytes = at.as_os_str().as_bytes();
+    if bytes.first() != Some(&b'/') {
+        return Err(other(format!(
+            "a disk's path is named from /, and {} is not",
+            at.display()
+        )));
     }
-    let context = mount::Context::open(kind.name())?;
-    context.set("source", device)?;
-    context.mount(0)
+    let (holding, name) = crate::way::place(root, bytes, make)?;
+    let name = CString::new(name).map_err(|_| other(format!("{} is not a path", at.display())))?;
+    Ok((holding, name))
+}
+
+/// The unique id of the mount that `name` in `holding` reaches, a link at it
+/// not followed.
+fn id_at(holding: &OwnedFd, name: &CStr) -> Option<u64> {
+    // SAFETY: statx writes into a zeroed statx that lives across the call.
+    let mut seen: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: statx with an open directory, a C string and an out struct of the right type.
+    let done = unsafe {
+        libc::statx(
+            holding.as_raw_fd(),
+            name.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+            STATX_MNT_ID_UNIQUE,
+            &raw mut seen,
+        )
+    };
+    (done == 0 && seen.stx_mask & STATX_MNT_ID_UNIQUE != 0).then_some(seen.stx_mnt_id)
+}
+
+/// Does `work` with the name a disk's path has in the directory that holds
+/// it, on a thread whose working directory is that directory: what it does
+/// by that name is done there and nowhere else. With `mark`, only while the
+/// mount the name reaches is that one.
+fn at_spot<T: Send, E: From<io::Error> + Send>(
+    root: &OwnedFd,
+    at: &Path,
+    mark: Option<u64>,
+    work: impl FnOnce(&OwnedFd, &CStr) -> Result<T, E> + Send,
+) -> Result<T, E> {
+    let (holding, name) = spot(root, at, false)?;
+    if let Some(id) = mark
+        && id_at(&holding, &name) != Some(id)
+    {
+        return Err(E::from(other(format!(
+            "the mount at {} is not the one init made there",
+            at.display()
+        ))));
+    }
+    let mut worked = None;
+    apart(|| {
+        // SAFETY: fchdir to the open directory that holds the name, for this thread alone.
+        done(unsafe { libc::fchdir(holding.as_raw_fd()) })?;
+        worked = Some(work(&holding, &name));
+        Ok(())
+    })?;
+    worked.unwrap_or_else(|| Err(E::from(other("a disk's work was not done".into()))))
 }
 
 const SUPERBLOCK: usize = 1024;
@@ -417,6 +504,9 @@ pub fn drop_into_image(devices: &Devices) -> io::Result<()> {
     Ok(())
 }
 
+/// Mounts the disk named `block` at `at`, answering its mark. No
+/// descriptor of the mount is kept: any one holds it, and root inside the
+/// machine could then not unmount it.
 pub fn mount_at(devices: &Devices, block: &str, at: &Path) -> io::Result<Mark> {
     let (mounted, disk) = devices.mount(block)?;
     let number = {
@@ -426,19 +516,32 @@ pub fn mount_at(devices: &Devices, block: &str, at: &Path) -> io::Result<Mark> {
             .metadata()?
             .rdev()
     };
-    let place = place(at)?;
-    mount::attach(mounted.as_fd(), &place)?;
-    let Some(id) = top(at) else {
+    let id = mounted_in(&machine_root()?, mounted, at)?;
+    devices.grow(&disk, at);
+    Ok(Mark { id, disk: number })
+}
+
+/// Attaches the detached mount `mounted` at `at` ([`attach_in`]) and closes
+/// its descriptor, so that nothing of init holds the mount.
+fn mounted_in(root: &OwnedFd, mounted: OwnedFd, at: &Path) -> io::Result<u64> {
+    attach_in(root, mounted.as_fd(), at)
+}
+
+/// Attaches `mounted` at `at`, from `root`, by the way [`spot`] trusts, and
+/// answers the unique id of the mount it is there.
+fn attach_in(root: &OwnedFd, mounted: BorrowedFd<'_>, at: &Path) -> io::Result<u64> {
+    let (holding, name) = spot(root, at, true)?;
+    mount::attach_at(mounted, holding.as_fd(), &name)?;
+    let Some(id) = id_at(&holding, &name) else {
         // Attached but not to be found: taken off again, so that neither the
         // machine nor a next begin finds it mounted with no mark.
-        let _ = detach(at);
+        let _ = detach_in(root, at, None);
         return Err(other(format!(
             "the disk mounted at {} cannot be found there",
             at.display()
         )));
     };
-    devices.grow(&disk, at);
-    Ok(Mark { id, disk: number })
+    Ok(id)
 }
 
 #[derive(Debug)]
@@ -455,8 +558,24 @@ pub enum Unmounting {
     Io(#[from] io::Error),
 }
 
-fn sync(at: &Path) -> io::Result<()> {
-    let mounted = File::open(at)?;
+/// The mount `name` in `holding` reaches, opened with no link followed and
+/// checked to be `mark`'s: what is synced and made read-only is that one.
+fn opened(holding: &OwnedFd, name: &CStr, mark: Option<u64>) -> io::Result<OwnedFd> {
+    let mounted = mount::open_at(
+        holding.as_fd(),
+        name,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+    )?;
+    if let Some(id) = mark
+        && fd_id(&mounted) != Some(id)
+    {
+        return Err(other("the mount there is not the one init made".into()));
+    }
+    Ok(mounted)
+}
+
+/// Writes out the file system an open descriptor is on.
+fn synced(mounted: BorrowedFd<'_>) -> io::Result<()> {
     // SAFETY: syncfs takes an open descriptor on the file system.
     match unsafe { libc::syncfs(mounted.as_raw_fd()) } {
         0 => Ok(()),
@@ -464,26 +583,93 @@ fn sync(at: &Path) -> io::Result<()> {
     }
 }
 
-pub fn unmount(at: &Path) -> Result<Unmounted, Unmounting> {
-    sync(at)?;
-    match nix::mount::umount2(at, nix::mount::MntFlags::empty()) {
-        Ok(()) => Ok(Unmounted::Gone),
-        Err(nix::errno::Errno::EBUSY) => {
-            if let_go(at).is_err() {
-                return Err(Unmounting::Busy(at.display().to_string()));
-            }
-            sync(at)?;
-            nix::mount::umount2(at, nix::mount::MntFlags::MNT_DETACH).map_err(io::Error::from)?;
-            Ok(Unmounted::ReadOnly)
-        }
-        Err(error) => Err(Unmounting::Io(io::Error::from(error))),
+/// Makes the file system of the mount `mounted` is on read-only, through
+/// that descriptor: no path is looked up.
+fn read_only(mounted: BorrowedFd<'_>) -> io::Result<()> {
+    mount::Context::pick(mounted)?.flag("ro")?.reconfigure()
+}
+
+/// What became of the mount `mark` names once its path's name was let go:
+/// gone, or, still there, what went was something put over it meanwhile.
+fn went(at: &Path, mark: Option<u64>) -> io::Result<()> {
+    match mark {
+        Some(id) if there(id)? => Err(other(format!(
+            "what was let go at {} was a mount put over the disk meanwhile; the disk is still mounted",
+            at.display()
+        ))),
+        _ => Ok(()),
     }
+}
+
+/// The unique id of the mount an open descriptor is on.
+fn fd_id(opened: &OwnedFd) -> Option<u64> {
+    // SAFETY: statx writes into a zeroed statx that lives across the call.
+    let mut seen: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: statx of the descriptor itself (AT_EMPTY_PATH) into an out struct of the right type.
+    let done = unsafe {
+        libc::statx(
+            opened.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            STATX_MNT_ID_UNIQUE,
+            &raw mut seen,
+        )
+    };
+    (done == 0 && seen.stx_mask & STATX_MNT_ID_UNIQUE != 0).then_some(seen.stx_mnt_id)
+}
+
+/// Lets go of the disk at `at`: unmounted, or, while something inside the
+/// machine holds it, made read-only and taken out of the tree. With `mark`,
+/// only the mount init made there ([`at_spot`]).
+pub fn unmount(at: &Path, mark: Option<u64>) -> Result<Unmounted, Unmounting> {
+    unmount_in(&machine_root()?, at, mark)
+}
+
+fn unmount_in(root: &OwnedFd, at: &Path, mark: Option<u64>) -> Result<Unmounted, Unmounting> {
+    at_spot(root, at, mark, |holding, name| {
+        synced(opened(holding, name, mark)?.as_fd())?;
+        match nix::mount::umount2(name, nix::mount::MntFlags::UMOUNT_NOFOLLOW) {
+            Ok(()) => {
+                went(at, mark)?;
+                Ok(Unmounted::Gone)
+            }
+            Err(nix::errno::Errno::EBUSY) => {
+                {
+                    let mounted = opened(holding, name, mark)?;
+                    if read_only(mounted.as_fd()).is_err() {
+                        return Err(Unmounting::Busy(at.display().to_string()));
+                    }
+                    synced(mounted.as_fd())?;
+                }
+                nix::mount::umount2(
+                    name,
+                    nix::mount::MntFlags::MNT_DETACH | nix::mount::MntFlags::UMOUNT_NOFOLLOW,
+                )
+                .map_err(io::Error::from)?;
+                went(at, mark)?;
+                Ok(Unmounted::ReadOnly)
+            }
+            Err(error) => Err(Unmounting::Io(io::Error::from(error))),
+        }
+    })
 }
 
 /// Takes the mount at `at` out of the tree at once, with nothing synced: for
 /// a disk that has left the machine, whose file system can write nothing.
-pub fn detach(at: &Path) -> io::Result<()> {
-    nix::mount::umount2(at, nix::mount::MntFlags::MNT_DETACH).map_err(io::Error::from)
+/// With `mark`, only the mount init made there.
+pub fn detach(at: &Path, mark: Option<u64>) -> io::Result<()> {
+    detach_in(&machine_root()?, at, mark)
+}
+
+fn detach_in(root: &OwnedFd, at: &Path, mark: Option<u64>) -> io::Result<()> {
+    at_spot(root, at, mark, |_, name| {
+        nix::mount::umount2(
+            name,
+            nix::mount::MntFlags::MNT_DETACH | nix::mount::MntFlags::UMOUNT_NOFOLLOW,
+        )
+        .map_err(io::Error::from)?;
+        went(at, mark)
+    })
 }
 
 /// What init knows of a disk it mounted: the mount's unique id (64 bits,
@@ -502,23 +688,22 @@ const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
 const SYS_STATMOUNT: libc::c_long = 457;
 const STATMOUNT_SB_BASIC: u64 = 1;
 
-/// The unique id of the mount a lookup of `at` reaches (its symbolic links
-/// followed), or None when `at` cannot be looked up.
-pub fn top(at: &Path) -> Option<u64> {
-    let at = CString::new(at.as_os_str().as_bytes()).ok()?;
-    // SAFETY: statx writes into a zeroed statx that lives across the call.
-    let mut seen: libc::statx = unsafe { std::mem::zeroed() };
-    // SAFETY: statx with a C string and an out struct of the right type.
-    let done = unsafe {
-        libc::statx(
-            libc::AT_FDCWD,
-            at.as_ptr(),
-            0,
-            STATX_MNT_ID_UNIQUE,
-            &raw mut seen,
-        )
-    };
-    (done == 0 && seen.stx_mask & STATX_MNT_ID_UNIQUE != 0).then_some(seen.stx_mnt_id)
+/// The unique id of the mount a disk's path `at` reaches, by the way
+/// [`spot`] trusts: None when nothing is there, and the way's own words
+/// when it cannot be trusted.
+pub fn top(at: &Path) -> io::Result<Option<u64>> {
+    top_in(&machine_root()?, at)
+}
+
+fn top_in(root: &OwnedFd, at: &Path) -> io::Result<Option<u64>> {
+    if at == Path::new("/") {
+        return Ok(fd_id(root));
+    }
+    match spot(root, at, false) {
+        Ok((holding, name)) => Ok(id_at(&holding, &name)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// The request statmount(2) takes (struct mnt_id_req, as first published).
@@ -571,10 +756,19 @@ impl Devices {
     }
 }
 
-pub fn let_go(at: &Path) -> io::Result<()> {
-    let at = CString::new(at.as_os_str().as_bytes())
-        .map_err(|_| other(format!("{} is not a path", at.display())))?;
-    classic(c"", &at, c"", libc::MS_REMOUNT | libc::MS_RDONLY, c"")
+/// Makes the disk at `at` read-only, the boot disk at "/" among them; with
+/// `mark`, only the mount init made there.
+pub fn let_go(at: &Path, mark: Option<u64>) -> io::Result<()> {
+    let_go_in(&machine_root()?, at, mark)
+}
+
+fn let_go_in(root: &OwnedFd, at: &Path, mark: Option<u64>) -> io::Result<()> {
+    if at == Path::new("/") {
+        return read_only(root.as_fd());
+    }
+    at_spot(root, at, mark, |holding, name| {
+        read_only(opened(holding, name, mark)?.as_fd())
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -603,7 +797,10 @@ mod tests {
 
     #[test]
     fn a_mount_is_there_by_its_unique_id_and_one_never_made_is_not() {
-        let root = top(Path::new("/")).expect("the root's mount has a unique id");
+        let root = top(Path::new("/"))
+            .ok()
+            .flatten()
+            .expect("the root's mount has a unique id");
         assert!(there(root).expect("statmount answers"));
         assert!(!there(u64::MAX - 1).expect("statmount answers"));
     }
@@ -687,5 +884,186 @@ mod dev {
                 .is_file()
         );
         links(dev.path());
+    }
+}
+
+#[cfg(test)]
+mod way {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// A machine's root of its own, a tmpfs that root (inside the namespace)
+    /// mounted: only root can change it.
+    fn machine() -> (tempfile::TempDir, OwnedFd) {
+        let place = tempfile::tempdir().unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            place.path(),
+            Some("tmpfs"),
+            nix::mount::MsFlags::empty(),
+            Some("mode=0755"),
+        )
+        .expect("a tmpfs for the machine's root");
+        let root = nix::fcntl::open(
+            place.path(),
+            nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_DIRECTORY,
+            nix::sys::stat::Mode::empty(),
+        )
+        .unwrap();
+        (place, root)
+    }
+
+    /// A directory anyone can change.
+    fn open_to_all(at: &Path) {
+        std::fs::create_dir_all(at).unwrap();
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o777)).unwrap();
+    }
+
+    fn disk() -> OwnedFd {
+        mount::detached("tmpfs").expect("a file system standing for a disk")
+    }
+
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by disks_are_mounted_and_let_go_by_their_trusted_way_in_a_namespace_of_their_own"]
+    fn inside_a_disk_is_mounted_at_its_path_and_through_no_link_someone_else_can_change() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
+        let (place, root) = machine();
+        open_to_all(&place.path().join("home/ada"));
+        std::fs::create_dir(place.path().join("etc")).unwrap();
+        std::os::unix::fs::symlink("../..", place.path().join("home/ada/top")).unwrap();
+        let refused = attach_in(&root, disk().as_fd(), Path::new("/home/ada/top/etc"))
+            .expect_err("the way cannot be trusted");
+        assert!(
+            refused.to_string().contains("cannot be trusted"),
+            "{refused}"
+        );
+        assert_eq!(
+            top_in(&root, Path::new("/etc")).unwrap(),
+            fd_id(&root),
+            "nothing is mounted where the link points"
+        );
+
+        std::fs::create_dir(place.path().join("srv")).unwrap();
+        std::os::unix::fs::symlink("/mnt/data", place.path().join("srv/data")).unwrap();
+        let id = attach_in(&root, disk().as_fd(), Path::new("/srv/data"))
+            .expect("a link only root can change is followed");
+        assert_eq!(top_in(&root, Path::new("/mnt/data")).unwrap(), Some(id));
+        assert_eq!(top_in(&root, Path::new("/srv/data")).unwrap(), Some(id));
+
+        let said = top_in(&root, Path::new("/home/ada/top/etc"))
+            .expect_err("a way that cannot be trusted is said, not taken for nothing there")
+            .to_string();
+        assert!(said.contains("cannot be trusted"), "{said}");
+
+        let_go_in(&root, Path::new("/srv/data"), Some(id)).expect("let go by its own mount");
+        assert_eq!(
+            std::fs::write(place.path().join("mnt/data/after"), b"x")
+                .expect_err("read-only")
+                .raw_os_error(),
+            Some(libc::EROFS)
+        );
+
+        let relative = attach_in(&root, disk().as_fd(), Path::new("mnt/other"))
+            .expect_err("a path not from / is no disk's");
+        assert!(relative.to_string().contains("named from /"), "{relative}");
+        assert!(!place.path().join("mnt/other").exists());
+    }
+
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by disks_are_mounted_and_let_go_by_their_trusted_way_in_a_namespace_of_their_own"]
+    fn inside_only_the_mount_init_made_is_let_go_whatever_is_put_on_its_way() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
+        let (place, root) = machine();
+        let x = place.path().join("x");
+        open_to_all(&x);
+        let made = attach_in(&root, disk().as_fd(), Path::new("/x/y/disk")).unwrap();
+
+        // Someone moves the way aside, with the disk's mount on it, and
+        // puts another mount where it was.
+        std::fs::rename(x.join("y"), x.join("z")).unwrap();
+        let other = attach_in(&root, disk().as_fd(), Path::new("/x/y/disk")).unwrap();
+        for refused in [
+            unmount_in(&root, Path::new("/x/y/disk"), Some(made))
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            detach_in(&root, Path::new("/x/y/disk"), Some(made)).map_err(|error| error.to_string()),
+        ] {
+            let said = refused.expect_err("another mount is not let go");
+            assert!(said.contains("not the one init made"), "{said}");
+        }
+        assert_eq!(top_in(&root, Path::new("/x/y/disk")).unwrap(), Some(other));
+        assert!(there(made).unwrap() && there(other).unwrap());
+
+        // And then a link to that other mount, where the way was.
+        std::fs::rename(x.join("y"), place.path().join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink("/elsewhere", x.join("y")).unwrap();
+        let said = unmount_in(&root, Path::new("/x/y/disk"), Some(made))
+            .map(|_| ())
+            .expect_err("a link someone else can change is not followed")
+            .to_string();
+        assert!(said.contains("cannot be trusted"), "{said}");
+        assert!(there(other).unwrap());
+
+        assert!(matches!(
+            unmount_in(&root, Path::new("/x/z/disk"), Some(made)),
+            Ok(Unmounted::Gone)
+        ));
+        assert!(!there(made).unwrap());
+        assert!(there(other).unwrap());
+        let said = went(Path::new("/elsewhere/disk"), Some(other))
+            .expect_err("a mount still there was not let go")
+            .to_string();
+        assert!(said.contains("still mounted"), "{said}");
+        went(Path::new("/x/z/disk"), Some(made)).expect("a mount gone is gone");
+    }
+
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by disks_are_mounted_and_let_go_by_their_trusted_way_in_a_namespace_of_their_own"]
+    fn inside_a_disk_init_mounted_can_be_unmounted_by_root_inside_the_machine() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
+        let (place, root) = machine();
+        mounted_in(&root, disk(), Path::new("/data")).unwrap();
+        nix::mount::umount2(&place.path().join("data"), nix::mount::MntFlags::empty())
+            .expect("nothing of init holds the mount");
+    }
+
+    #[test]
+    fn disks_are_mounted_and_let_go_by_their_trusted_way_in_a_namespace_of_their_own() {
+        let mut child =
+            crate::off_the_host::command("unshare", &[crate::off_the_host::Namespace::Mount])
+                .args(["--map-root-user", "--mount"])
+                .arg(std::env::current_exe().expect("the test's own program"))
+                .args(["disks::way::inside_", "--ignored"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("unshare runs");
+        let mut said = String::new();
+        std::io::Read::read_to_string(
+            child.stdout.as_mut().expect("the child's output"),
+            &mut said,
+        )
+        .expect("the child's output is read");
+        let _ = child.wait();
+        assert!(
+            said.contains("test result: ok. 3 passed") && !said.contains("FAILED"),
+            "{said}"
+        );
+    }
+
+    /// A disk mounted by its name leaves init's working directory where it
+    /// was, mounted or not.
+    #[test]
+    fn a_disk_mounted_by_its_name_leaves_inits_working_directory_as_it_was() {
+        let before = std::env::current_dir().unwrap();
+        let devices = tempfile::tempdir().unwrap();
+        let dev = nix::fcntl::open(
+            devices.path(),
+            nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_DIRECTORY,
+            nix::sys::stat::Mode::empty(),
+        )
+        .unwrap();
+        let _ = by_name("vdz", dev.as_fd(), Kind::Ext4);
+        assert_eq!(std::env::current_dir().unwrap(), before);
     }
 }

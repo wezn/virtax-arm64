@@ -18,6 +18,8 @@ pub const REGION_IN_USE: u32 = 7;
 pub const LAYER_INCOMPLETE: u32 = 8;
 pub const NOT_TOGETHER: u32 = 9;
 pub const NO_ROOM: u32 = 10;
+pub const IN_MEMORY: u32 = 11;
+pub const KEEP_TOO_SMALL: u32 = 12;
 
 pub const PROVIDED: u32 = 0;
 pub const SHARED: u32 = 1;
@@ -35,7 +37,9 @@ pub struct Layer {
 #[derive(Clone, Copy)]
 pub struct Region {
     pub name: Name,
+    /// The region's size, in bytes: a whole number of pages.
     pub size: u64,
+    /// How many entries of `chain` are the region's layers, its own the last.
     pub depth: u32,
     pub reserved: u32,
     pub chain: [Layer; MOST_LAYERS],
@@ -44,7 +48,9 @@ pub struct Region {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Pages {
+    /// Where the run begins, in bytes from the start of the region or layer: a whole number of pages.
     pub from: u64,
+    /// The run's length, in bytes: a whole number of pages.
     pub size: u64,
 }
 
@@ -58,7 +64,9 @@ pub struct Import {
 
 #[repr(C)]
 pub struct Create {
+    /// The region's size, in bytes: a whole number of pages.
     pub size: u64,
+    /// How many entries of `over` are the layers it lies on, lowest first.
     pub depth: u32,
     pub failure: u32,
     pub over: [Name; MOST_LAYERS],
@@ -79,6 +87,7 @@ pub struct Export {
 pub struct Map {
     pub region: Name,
     pub into: Name,
+    /// Where the region lies in the memory, in bytes from its start: a whole number of pages.
     pub at: u64,
     pub failure: u32,
     pub reserved: u32,
@@ -95,6 +104,7 @@ pub struct Freeze {
 #[repr(C)]
 pub struct Merge {
     pub failure: u32,
+    /// How many entries of `layers` are merged.
     pub count: u32,
     pub layers: [Name; MOST_LAYERS],
     pub as_: Name,
@@ -105,10 +115,15 @@ pub struct Merge {
 #[repr(C)]
 pub struct Written {
     pub region: Name,
+    /// The address of the caller's array of `capacity` Pages the runs written are told in.
     pub runs: u64,
+    /// How many Pages `runs` has room for (a count of entries).
     pub capacity: u64,
+    /// How many Pages the module wrote to `runs` (a count of entries).
     pub count: u64,
+    /// The first page to look at, as a page's index in the region (in pages, not bytes), taken down to a multiple of 64.
     pub from: u64,
+    /// Where to ask from next, as a page's index in the region (in pages, not bytes); all ones when every page was told.
     pub next: u64,
     pub failure: u32,
     pub reserved: u32,
@@ -117,11 +132,17 @@ pub struct Written {
 #[repr(C)]
 pub struct Read {
     pub region: Name,
+    /// Where the read begins, in bytes from the start of the region: a whole number of pages.
     pub from: u64,
+    /// How much is read, in bytes: a whole number of pages.
     pub size: u64,
+    /// The address of the caller's buffer of `size` bytes the pages are copied to.
     pub buffer: u64,
+    /// The address of the caller's array of `capacity` Pages, where the runs read as zeros are named.
     pub zeros: u64,
+    /// How many Pages `zeros` has room for (a count of entries, not bytes).
     pub capacity: u64,
+    /// How many Pages the module wrote to `zeros` (a count of entries).
     pub count: u64,
     pub failure: u32,
     pub reserved: u32,
@@ -130,9 +151,13 @@ pub struct Read {
 #[repr(C)]
 pub struct Write {
     pub region: Name,
+    /// Where the write begins, in bytes from the start of the region: a whole number of pages.
     pub from: u64,
+    /// How much is laid, in bytes: a whole number of pages.
     pub size: u64,
+    /// The address of the caller's `size` bytes to lay; 0 lays the zero page.
     pub buffer: u64,
+    /// How much was laid, in bytes.
     pub written: u64,
     pub failure: u32,
     pub reserved: u32,
@@ -141,6 +166,7 @@ pub struct Write {
 #[repr(C)]
 pub struct Receive {
     pub layer: Name,
+    /// The layer's size, in bytes: a whole number of pages.
     pub size: u64,
     pub failure: u32,
     pub reserved: u32,
@@ -149,8 +175,11 @@ pub struct Receive {
 #[repr(C)]
 pub struct Holds {
     pub layer: Name,
+    /// The address of the caller's array of `capacity` Pages the layer's runs are told in.
     pub runs: u64,
+    /// How many Pages `runs` has room for (a count of entries).
     pub capacity: u64,
+    /// How many Pages the module wrote to `runs` (a count of entries).
     pub count: u64,
     pub failure: u32,
     pub reserved: u32,
@@ -173,6 +202,7 @@ pub struct Forget {
 #[repr(C)]
 pub struct Open {
     pub layer: Name,
+    /// The layer's size, in bytes: a whole number of pages.
     pub size: u64,
     pub failure: u32,
     pub reserved: u32,
@@ -180,23 +210,32 @@ pub struct Open {
 
 #[repr(C)]
 pub struct Runs {
+    /// The address of the caller's array of `capacity` Pages.
     pub runs: u64,
+    /// How many Pages `runs` has room for (a count of entries).
     pub capacity: u64,
+    /// How many Pages the module wrote to `runs` (a count of entries).
     pub count: u64,
 }
 
 #[repr(C)]
 pub struct Release {
+    /// The first page to give back, as a page's index in the memory (in pages, not bytes).
     pub first: u64,
+    /// How many pages to give back (in pages, not bytes).
     pub count: u64,
+    /// How many pages were given back (in pages, not bytes).
     pub released: u64,
 }
 
 #[repr(C)]
 pub struct PutAway {
     pub into: Path,
+    /// The most of machines' memory held in memory, in bytes; all ones for no bound. A keep under two pages is refused.
     pub keep: u64,
+    /// What is kept now, in bytes; all ones for no bound.
     pub keeping: u64,
+    /// The room left in the file, in bytes.
     pub room: u64,
     pub failure: u32,
     pub reserved: u32,
@@ -204,10 +243,15 @@ pub struct PutAway {
 
 #[repr(C)]
 pub struct Held {
+    /// Machines' memory held in memory, in bytes.
     pub in_memory: u64,
+    /// Machines' memory put away in the file, in bytes.
     pub put_away: u64,
+    /// The room left in the file, in bytes.
     pub room: u64,
+    /// How many layers the module holds (a count).
     pub layers: u64,
+    /// How many regions the module holds (a count).
     pub regions: u64,
 }
 
@@ -216,25 +260,36 @@ pub struct Listed {
     pub region: Name,
     pub own: Name,
     pub memory: Name,
+    /// The region's size, in bytes.
     pub size: u64,
+    /// Its own layer's pages in memory, in PAGES (not bytes): times the page size for bytes.
     pub held: u64,
+    /// Its own layer's pages put away, in PAGES (not bytes): times the page size for bytes.
     pub away: u64,
+    /// 1 when the region's memory is taken (by a vmm or the worker), else 0.
     pub taken: u32,
+    /// 1 when any mapping of the region's memory exists, else 0.
     pub mapped: u32,
 }
 
 #[repr(C)]
 pub struct Regions {
+    /// The address of the caller's array of `capacity` Listed.
     pub entries: u64,
+    /// How many Listed `entries` has room for (a count of entries).
     pub capacity: u64,
+    /// The index of the first region to tell, counted from 0 among all the module holds.
     pub from: u64,
+    /// How many Listed the module wrote to `entries` (a count of entries).
     pub count: u64,
+    /// How many regions the module holds in all (a count).
     pub total: u64,
 }
 
 #[repr(C)]
 pub struct Take {
     pub memory: Name,
+    /// The memory's size, in bytes, as the module answers it.
     pub size: u64,
     pub failure: u32,
     pub mode: u32,

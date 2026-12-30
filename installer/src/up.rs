@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use virtax_cluster::proto::{Member, Membership};
@@ -19,6 +19,26 @@ use crate::state::ClusterState;
 
 const INSTALL_NODE_SCRIPT: &str = include_str!("../node/install-node.sh");
 const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a joined ingress node is given for the cluster to record its
+/// holds: it reports every 10 s, and its first report after the join takes them.
+const INGRESS_HOLDS_WITHIN: Duration = Duration::from_secs(60);
+
+/// An ingress node's ready line: ready, and, when another node holds one of
+/// its addresses (an address has one holder, the first), without it.
+pub(crate) fn ingress_ready_said(name: &str, holds: &crate::control_api::Holds) -> String {
+    if holds.another.is_empty() {
+        return format!("ingress '{name}' is healthy and ready");
+    }
+    let without: Vec<String> = holds
+        .another
+        .iter()
+        .map(|(address, by)| format!("{address} (held by '{by}')"))
+        .collect();
+    format!(
+        "ingress '{name}' is healthy and ready, without {}",
+        without.join(", ")
+    )
+}
 /// How far apart two looks at a drained worker must both find it holding
 /// nothing of any machine before it is changed.
 const HOLDS_APART: Duration = Duration::from_secs(5);
@@ -120,6 +140,9 @@ pub(crate) const RAISE_AFTER: &str = "common.raise_after";
 /// The key that says whether the cluster sends its usage reports.
 pub(crate) const USAGE_REPORTS: &str = "common.usage_reports";
 
+/// The key of every node's configuration that lets a registry's token endpoint be on any host.
+pub(crate) const REGISTRY_TOKEN_HOSTS: &str = "common.registry_token_hosts";
+
 /// The key of a worker's configuration that gives its host's endpoint in a fabric.
 pub(crate) const OWN_EVPN: &str = "own.evpn";
 
@@ -173,6 +196,13 @@ pub(crate) fn strict_keys(spec: &ClusterSpec) -> Vec<Strict> {
             knows: USAGE_REPORTS,
             sets: "cluster sets usage_reports",
             key: "usage_reports",
+        });
+    }
+    if spec.cluster.registry_token_hosts == Some(crate::spec::RegistryTokenHosts::Any) {
+        keys.push(Strict {
+            knows: REGISTRY_TOKEN_HOSTS,
+            sets: "cluster sets registry_token_hosts = \"any\"",
+            key: "registry_token_hosts",
         });
     }
     if spec.worker.iter().any(|node| node.evpn.is_some()) {
@@ -293,6 +323,7 @@ exit 1
         "packaging",
         "side_upgrades",
         "version_at_least",
+        "drivers_lacked",
         "worker_drivers",
     ]
     .iter()
@@ -309,6 +340,52 @@ module_buildable "$running" || lacks=1
 [ "$lacks" -eq 0 ] || exit 1
 "#
     )
+}
+
+/// An ingress node's check that its kernel has what the cluster's own network
+/// needs on its host (install-node.sh's own `ingress_drivers`): the node joins
+/// that network at its start, with or without an edge card.
+pub(crate) fn ingress_kernel_check(edge: bool) -> String {
+    let functions = ["drivers_lacked", "ingress_drivers"]
+        .iter()
+        .map(|name| install_node_function(name).unwrap_or_default())
+        .collect::<String>();
+    let edge = if edge { "1" } else { "" };
+    format!("{functions}ingress_drivers \"$(uname -r)\" {edge:?} || exit 1\n")
+}
+
+/// A single node's worker's check that its kernel has what a single node's
+/// host adds to a worker's drivers (install-node.sh's own `worker_drivers`,
+/// with the single node's flag): preflight asks each worker before it knows
+/// that every node is on one host, so it is asked again once it does.
+pub(crate) fn single_node_drivers_check() -> String {
+    let functions = ["drivers_lacked", "worker_drivers"]
+        .iter()
+        .map(|name| install_node_function(name).unwrap_or_default())
+        .collect::<String>();
+    format!("{functions}worker_drivers \"$(uname -r)\" \"\" \"1\" || exit 1\n")
+}
+
+/// Asks a single node's host for the drivers a single node's worker needs,
+/// before anything is marked or written: one it lacks refuses the run in
+/// preflight's words.
+async fn single_node_drivers(spec: &ClusterSpec) -> Result<()> {
+    let Some(worker) = spec.worker.first() else {
+        return Ok(());
+    };
+    let script = format!("set -eu\n{}", single_node_drivers_check());
+    let asked = ssh::run_stdin(&worker.ssh, "sh -s", script.as_bytes())
+        .await
+        .with_context(|| {
+            format!(
+                "preflight failed on node '{}' ({})",
+                worker.name, worker.ssh
+            )
+        });
+    match asked {
+        Ok(_) => Ok(()),
+        Err(error) => preflight_refusal(vec![format!("{error:#}")]),
+    }
 }
 
 /// install-node.sh's own function `name`, as it stands in the script.
@@ -411,6 +488,7 @@ pub async fn run(
     dry_run: bool,
     drain_timeout: Duration,
     license: Option<&str>,
+    let_go: &[String],
 ) -> Result<()> {
     let source = crate::spec::ClusterSource::of(cluster_path);
     let mut spec = ClusterSpec::load(&source)?;
@@ -437,6 +515,11 @@ pub async fn run(
     if dry_run {
         preflight_refusal(ingress_beside_worker(&spec, &hosts_by_target(&spec)))?;
         preflight_refusal(ingress_outside_ranges(&spec))?;
+        if let crate::issuer::Judged::Refused(why) = crate::issuer::judged(&spec, &[]) {
+            println!(
+                "virtax-install: {why} (a dry run does not look at the control nodes: the run refuses it, unless a control node runs with this issuer already, where it warns)"
+            );
+        }
         for (node, name) in crate::spec::named_nodes(&spec) {
             println!(
                 "virtax-install: node '{node}' is at a name, {name}: a dry run does not resolve it, so whether the machines' block {} holds its address is the run's to find",
@@ -534,6 +617,9 @@ pub async fn run(
         .await,
     )?;
     let one = crate::one_host::look(&spec, &hosts).await?;
+    if one.is_some() {
+        single_node_drivers(&spec).await?;
+    }
     if one.is_none() {
         let mut marked = state.was_single_node();
         if stale_single_node_mark(marked, &ours, &single) {
@@ -567,7 +653,8 @@ pub async fn run(
     }
     let changes_a_running_cluster =
         first_run_or_lost_key(&spec, &mut state, changes_a_running_cluster, &ours).await?;
-    rules_followed(&spec, &manifest, &state, changes_a_running_cluster).await?;
+    let agreed = rules_followed(&spec, &manifest, &state, changes_a_running_cluster).await?;
+    only_members_hold(&spec, &manifest, &state, agreed, let_go).await?;
     somewhere_to_move(&spec, &rendered, &manifest.version, &state).await?;
 
     single_node_files(&spec).await?;
@@ -801,9 +888,13 @@ async fn preflight(
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
-            looked_at(name, &target, asked.telling_release("control"))
-                .await
-                .map(|looked| (looked, host))
+            looked_at(
+                name,
+                &target,
+                asked.telling_release("control").telling_issuer(),
+            )
+            .await
+            .map(|looked| (looked, host))
         });
     }
     let mut endpoints = BTreeMap::new();
@@ -835,7 +926,15 @@ async fn preflight(
                 _ => None,
             })
             .collect();
-        check.push_str(&crate::disk::disk_check(&node.storage.local, &file_pools));
+        let away = node
+            .put_away
+            .as_ref()
+            .and_then(|put_away| Some((put_away.file.to_str()?, put_away.size.0)));
+        check.push_str(&crate::disk::disk_check(
+            &node.storage.local,
+            &file_pools,
+            away,
+        ));
         if let Some(put_away) = &node.put_away {
             let file = put_away
                 .file
@@ -855,7 +954,9 @@ async fn preflight(
     for node in &spec.ingress {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = host_check(&manifest.version, &manifest.carried()) + &packages_check("ingress");
+        let check = host_check(&manifest.version, &manifest.carried())
+            + &packages_check("ingress")
+            + &ingress_kernel_check(!node.edge.is_empty());
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
@@ -888,9 +989,11 @@ async fn preflight(
     let mut hosts = BTreeMap::new();
     let mut memory = BTreeMap::new();
     let mut disks = BTreeMap::new();
+    let mut issuers = Vec::new();
     while let Some(joined) = checks.join_next().await {
         match joined.context("preflight task panicked")? {
             Ok(((name, said, asked), host)) => {
+                issuers.push(crate::issuer::installed(&said));
                 installed.push((
                     name.clone(),
                     targets.get(&name).cloned().unwrap_or_default(),
@@ -928,6 +1031,13 @@ async fn preflight(
     failed.extend(ingress_beside_worker(spec, &hosts));
     let (short, mut below) = memory_by_host(spec, &hosts, &memory);
     failed.extend(short);
+    failed.extend(keep_refused(spec, &memory));
+    below.extend(keep_by_host(spec, &memory));
+    match crate::issuer::judged(spec, &issuers) {
+        crate::issuer::Judged::Fine => {}
+        crate::issuer::Judged::Warned(said) => below.push(said),
+        crate::issuer::Judged::Refused(why) => failed.push(why),
+    }
     for node in &spec.worker {
         let Some(look) = disks.get(&node.name) else {
             continue;
@@ -1088,12 +1198,15 @@ pub(crate) fn changes_release(installed: &[Option<String>], version: &str) -> bo
 /// release's rules for a node only when its host runs that release. A host
 /// that cannot be read is taken not to.
 async fn runs_release(target: &str, role: &str, version: &str) -> bool {
-    ssh::run(
-        target,
-        &format!("head -n 1 /var/lib/virtax/installed-server-version-{role} 2>/dev/null || true"),
-    )
-    .await
-    .is_ok_and(|output| output.stdout.trim() == version)
+    ssh::run(target, &release_look("/var/lib/virtax", role))
+        .await
+        .is_ok_and(|output| output.stdout.trim() == version)
+}
+
+/// The look at the server release a host runs as `role`, as its install recorded it in `keep`: that record is
+/// root's alone, so it is read through sudo, as every other look at the keep is.
+pub(crate) fn release_look(keep: &str, role: &str) -> String {
+    format!("sudo -n head -n 1 {keep}/installed-server-version-{role} 2>/dev/null || true")
 }
 
 /// What a look that told the release said of it: the server release the
@@ -1118,9 +1231,9 @@ async fn rules_followed(
     manifest: &ReleaseManifest,
     state: &ClusterState,
     changes_a_running_cluster: bool,
-) -> Result<()> {
+) -> Result<Option<u32>> {
     if !changes_a_running_cluster {
-        return Ok(());
+        return Ok(None);
     }
     let mut unasked = Vec::new();
     let mut agreed = None;
@@ -1142,7 +1255,51 @@ async fn rules_followed(
             }
         }
     }
-    follows(manifest.applies, agreed, unasked)
+    follows(manifest.applies, agreed, unasked)?;
+    Ok(agreed)
+}
+
+/// Refuses, before any host is changed, a run that raises the cluster into
+/// the rules from which only members and control nodes hold addresses while a
+/// node that is neither holds one, unless the operator lets that node go
+/// (see [`crate::holders`]). Asked of the leader, as the rest of the run asks
+/// it; a word given to a run that raises nothing is refused.
+async fn only_members_hold(
+    spec: &ClusterSpec,
+    manifest: &ReleaseManifest,
+    state: &ClusterState,
+    agreed: Option<u32>,
+    let_go: &[String],
+) -> Result<()> {
+    use crate::holders::{LET_GO, ONLY_MEMBERS_HOLD, holders_no_member, judged, raises_into};
+    if !raises_into(manifest.applies, agreed) {
+        if !let_go.is_empty() {
+            bail!(
+                "preflight refused the rollout before any node was changed:\n  --{LET_GO} is for a run that raises the cluster into rules {ONLY_MEMBERS_HOLD}, and this one does not: nothing is let go"
+            );
+        }
+        return Ok(());
+    }
+    let key = state
+        .api_key
+        .as_deref()
+        .context("the cluster's rules were asked, so the state holds its API key")?;
+    let asked = async {
+        let session = ControlSession::connect_leader(&spec.control, key).await?;
+        let nodes = session.nodes().await?;
+        let ranges = session.ranges().await?;
+        session.close().await;
+        Ok::<_, anyhow::Error>(holders_no_member(&ranges, &nodes.members, &nodes.controls))
+    };
+    let holders = asked.await.with_context(|| {
+        format!(
+            "preflight refused the rollout before any node was changed: which nodes hold addresses and are not members cannot be asked of the cluster, and from rules {ONLY_MEMBERS_HOLD} they hold none; bring control up on its current release and run up again"
+        )
+    })?;
+    for said in judged(&holders, let_go, &manifest.version)? {
+        println!("  warning: {said}");
+    }
+    Ok(())
 }
 
 /// Refuses, before any host is changed, a run that would drain the cluster's only worker while it runs
@@ -1280,6 +1437,13 @@ pub(crate) struct Asked {
 }
 
 impl Asked {
+    /// The same look, which also says the sign-in issuer the control node's
+    /// installed configuration names ([`crate::issuer::INSTALLED_LOOK`]).
+    fn telling_issuer(mut self) -> Self {
+        self.script.push_str(crate::issuer::INSTALLED_LOOK);
+        self
+    }
+
     /// The same look, which also says the server release the host runs as
     /// `role`, in one line `installed-release VERSION` (empty when none).
     fn telling_release(mut self, role: &str) -> Self {
@@ -2239,7 +2403,7 @@ pub(crate) fn shown(bytes: u64) -> String {
     match bytes < GIB {
         true => format!("{} MiB", bytes / MIB),
         false => {
-            let tenths = (bytes * 10 + GIB / 2) / GIB;
+            let tenths = (u128::from(bytes) * 10 + u128::from(GIB / 2)) / u128::from(GIB);
             match tenths % 10 {
                 0 => format!("{} GiB", tenths / 10),
                 tenth => format!("{}.{tenth} GiB", tenths / 10),
@@ -2331,6 +2495,91 @@ pub(crate) fn memory_by_host(
         }
     }
     (refused, below)
+}
+
+/// What a host needs for itself beside its worker's keep (worker:keep): 2 GiB, or a sixteenth of its memory where
+/// that is more.
+pub(crate) fn host_s_own(memory: u64) -> u64 {
+    (2 * GIB).max(memory / 16)
+}
+
+/// What each worker's `put_away.keep` leaves its host, as the host's memory said (worker:keep): a keep above the host's
+/// memory less what the host needs for itself is said, with the host, the keep and the most it may be, and the run
+/// goes on. A worker without a keep, or whose host did not say its memory, is not judged.
+pub(crate) fn keep_by_host(spec: &ClusterSpec, memory: &BTreeMap<String, u64>) -> Vec<String> {
+    spec.worker
+        .iter()
+        .filter_map(|node| {
+            let keep = node.put_away.as_ref()?.keep?.0;
+            let have = *memory.get(&node.name)?;
+            let own = host_s_own(have);
+            let most = have.saturating_sub(own);
+            (keep > most).then(|| {
+                format!(
+                    "worker '{}' ({}) has put_away.keep {} on a host with {} of memory, which leaves the host less than the {} it needs for itself (2 GiB, or a sixteenth of its memory where that is more): give it a keep of at most {}, or leave keep unset",
+                    node.name,
+                    node.ssh,
+                    shown(keep),
+                    shown(have),
+                    shown(own),
+                    shown_at_most(most)
+                )
+            })
+        })
+        .collect()
+}
+
+/// The least keep the host module takes (worker:keep): two of its pages of 4 KiB, which it alone works in, as one
+/// touch of a machine's memory may take two.
+pub(crate) const LEAST_KEEP: u64 = 2 * 4096;
+
+/// Each worker whose machines' keep is under [`LEAST_KEEP`] (worker:keep): with less every touch of a machine waits
+/// for room for ever. Refused before any host is changed, in the worker's own words: a keep set so, and a put_away
+/// without a keep on a host whose memory leaves its machines under that, each naming the host, the keep and the
+/// host's memory. A worker without put_away is not judged, nor one without a keep whose host did not say its memory.
+pub(crate) fn keep_refused(spec: &ClusterSpec, memory: &BTreeMap<String, u64>) -> Vec<String> {
+    spec.worker
+        .iter()
+        .filter_map(|node| {
+            let put_away = node.put_away.as_ref()?;
+            let have = memory.get(&node.name).copied();
+            match put_away.keep {
+                Some(keep) => (keep.0 < LEAST_KEEP).then(|| {
+                    format!(
+                        "worker '{}' ({}): put_away.keep is {} bytes on {}, under the {LEAST_KEEP} bytes the host module takes at the least (two pages: one touch of a machine's memory may take two, and with less every touch would wait for room for ever): give it a larger keep; the installer changes nothing",
+                        node.name,
+                        node.ssh,
+                        keep.0,
+                        match have {
+                            Some(have) => format!("a host with {} of memory", shown(have)),
+                            None => "a host that did not say its memory".to_owned(),
+                        }
+                    )
+                }),
+                None => {
+                    let have = have?;
+                    let own = host_s_own(have);
+                    (have.saturating_sub(own) < LEAST_KEEP).then(|| {
+                        format!(
+                            "worker '{}' ({}): put_away is set with no keep on a host with {} of memory, which the host needs for itself ({}: 2 GiB, or a sixteenth of its memory where that is more), so this host is too small for put_away: give it more memory, or set put_away.keep; the installer changes nothing",
+                            node.name,
+                            node.ssh,
+                            shown(have),
+                            shown(own)
+                        )
+                    })
+                }
+            }
+        })
+        .collect()
+}
+
+/// A size as [`shown`] says it, its tenths of a GiB rounded down, for a most that must not be said larger than it is.
+fn shown_at_most(bytes: u64) -> String {
+    match bytes < GIB {
+        true => shown(bytes),
+        false => shown(bytes / (GIB / 10) * (GIB / 10)),
+    }
 }
 
 /// What a worker host's preflight says of the host's check of a packet's
@@ -2490,9 +2739,7 @@ async fn reconcile_workers(
         } else {
             println!("  worker '{}' is already a cluster member", node.name);
         }
-        session
-            .wait_for_worker_ready(&node.name, WORKER_READY_TIMEOUT)
-            .await?;
+        wait_for_worker_ready(session, node).await?;
         println!("  worker '{}' is healthy and ready", node.name);
     }
 
@@ -2559,9 +2806,7 @@ async fn reconcile_workers(
                 &node.name,
             )
             .await?;
-            session
-                .wait_for_worker_ready(&node.name, WORKER_READY_TIMEOUT)
-                .await?;
+            wait_for_worker_ready(session, node).await?;
 
             if was_serving {
                 session.undrain_worker(&node.name).await?;
@@ -2587,19 +2832,41 @@ async fn reconcile_workers(
                 &node.name,
             )
             .await?;
-            session
-                .wait_for_worker_ready(&node.name, WORKER_READY_TIMEOUT)
-                .await?;
+            wait_for_worker_ready(session, node).await?;
         }
     }
 
     // 3. Drain and leave workers removed from cluster.toml.
     for name in &plan.workers_to_remove {
         println!("virtax-install: removing worker '{name}' (no longer in cluster.toml)...");
+        let drain_began = Instant::now();
         session
             .drain_and_wait(name, DrainFor::Removal, drain_timeout)
             .await?;
-        if session.leave(name).await? {
+        let control = spec
+            .control
+            .iter()
+            .find(|control| control.name == session.leader_name())
+            .or_else(|| spec.control.first())
+            .context("the cluster file names no control node to ask what a worker holds")?;
+        let left = leave_once_it_holds_nothing(
+            name,
+            drain_began + drain_timeout,
+            drain_timeout,
+            Holding {
+                apart: HOLDS_APART,
+                poll: HOLDS_POLL,
+            },
+            || async {
+                Ok(StillHeld {
+                    disks: disks_held_on(control, name).await?,
+                    arriving: session.arriving_from(name).await?,
+                })
+            },
+            || session.leave(name),
+        )
+        .await?;
+        if left {
             println!("  worker '{name}' left cluster");
         } else {
             println!("  worker '{name}' was already removed from cluster");
@@ -2737,6 +3004,215 @@ async fn wait_until_worker_holds_nothing(
     }
 }
 
+/// How far apart two looks must both find a worker holding nothing, and how
+/// often to look.
+pub(crate) struct Holding {
+    pub(crate) apart: Duration,
+    pub(crate) poll: Duration,
+}
+
+/// The disks the cluster records worker `name` as having open or still
+/// holding, as `virtax-control layers` on control node `control` says them:
+/// what `leave` would clear without asking. Asking a control node that does
+/// not lead is safe: its state may be a few entries behind the leader's, and
+/// the two looks [`HOLDS_APART`] apart that the wait needs cover that.
+async fn disks_held_on(control: &crate::spec::ControlNode, name: &str) -> Result<Vec<String>> {
+    let output = ssh::run(
+        &control.ssh,
+        "sudo /usr/local/bin/virtax-control --config /etc/virtax/control.toml layers",
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "asking control node '{}' which disks worker '{name}' holds",
+            control.name
+        )
+    })?;
+    disks_held_by(&output.stdout, name)
+}
+
+/// The disks of `virtax-control layers`'s words that worker `name` has open
+/// or still holds, each once, in the order said. The words are read as
+/// operator.rs's `shown` prints them, and nothing else: for each disk a
+/// `DISK`, an `OPEN` and a `HELD` line, the `LAYER\tIS\tWHOLE\tSEGMENTS`
+/// header and its layers' lines, a blank line between two disks; no words
+/// at all is no disk. Anything else is refused, so that an answer that
+/// cannot be read is never read as holding nothing.
+pub(crate) fn disks_held_by(said: &str, name: &str) -> Result<Vec<String>> {
+    enum Next {
+        Disk,
+        Open,
+        Held,
+        Header,
+        Layers,
+    }
+    let unread = |number: usize, line: &str, why: &str| {
+        anyhow!(
+            "cannot read what virtax-control layers said: line {number}, {line:?}, {why}; the answer was:\n{said}"
+        )
+    };
+    let worker_of = |number: usize, line: &str, field: &str| -> Result<Option<String>> {
+        match line
+            .strip_prefix(field)
+            .and_then(|rest| rest.strip_prefix('\t'))
+        {
+            Some("") => Err(unread(number, line, "it names no worker")),
+            Some(worker) if worker.contains('\t') => {
+                Err(unread(number, line, "it has more than two fields"))
+            }
+            Some("-") => Ok(None),
+            Some(worker) => Ok(Some(worker.to_owned())),
+            None => Err(unread(number, line, &format!("it is not the {field} line"))),
+        }
+    };
+    let mut next = Next::Disk;
+    let mut disk = String::new();
+    let mut held: Vec<String> = Vec::new();
+    for (at, line) in said.lines().enumerate() {
+        let number = at + 1;
+        next = match next {
+            Next::Disk => match line.strip_prefix("DISK\t") {
+                Some(named) if !named.is_empty() && !named.contains('\t') => {
+                    disk = named.to_owned();
+                    Next::Open
+                }
+                _ => {
+                    return Err(unread(
+                        number,
+                        line,
+                        "a disk's words begin with its DISK line",
+                    ));
+                }
+            },
+            Next::Open | Next::Held => {
+                let field = match next {
+                    Next::Open => "OPEN",
+                    _ => "HELD",
+                };
+                if worker_of(number, line, field)?.as_deref() == Some(name) && !held.contains(&disk)
+                {
+                    held.push(disk.clone());
+                }
+                match next {
+                    Next::Open => Next::Held,
+                    _ => Next::Header,
+                }
+            }
+            Next::Header => match line {
+                "LAYER\tIS\tWHOLE\tSEGMENTS" => Next::Layers,
+                _ => return Err(unread(number, line, "it is not the layers' header")),
+            },
+            Next::Layers if line.is_empty() => Next::Disk,
+            Next::Layers => match line.split('\t').collect::<Vec<_>>().as_slice() {
+                [layer, "live", "-", segments] | [layer, "frozen", "yes" | "no", segments]
+                    if !layer.is_empty() && segments.parse::<u64>().is_ok() =>
+                {
+                    Next::Layers
+                }
+                _ => return Err(unread(number, line, "it is not a layer's line")),
+            },
+        };
+    }
+    match next {
+        Next::Disk if said.is_empty() => Ok(held),
+        Next::Layers => Ok(held),
+        _ => Err(anyhow!(
+            "cannot read what virtax-control layers said: it ends in the middle of a disk's words; the answer was:\n{said}"
+        )),
+    }
+}
+
+/// What the cluster records a worker taken out of the cluster file as still
+/// holding: the disks it has open or holds, and the machines arriving from
+/// it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StillHeld {
+    pub(crate) disks: Vec<String>,
+    pub(crate) arriving: Vec<String>,
+}
+
+impl StillHeld {
+    fn is_nothing(&self) -> bool {
+        self.disks.is_empty() && self.arriving.is_empty()
+    }
+
+    fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.disks.is_empty() {
+            parts.push(format!("the disks {}", self.disks.join(", ")));
+        }
+        if !self.arriving.is_empty() {
+            parts.push(format!(
+                "the machines {}, still arriving where they moved from it",
+                self.arriving.join(", ")
+            ));
+        }
+        parts.join(", and ")
+    }
+}
+
+/// Makes worker `name`, drained and taken out of the cluster file, leave only
+/// once the cluster records it holding nothing, seen twice `holding.apart`
+/// apart, and `leave` would clear what it holds without asking. A machine
+/// that stopped leaves its disks held until the worker says it let them go.
+/// A machine that moved is the worker it went to's from the switch on, its
+/// disks open and held there, while the worker it came from still holds it
+/// still and whole until it runs where it went: so it is waited for as
+/// arriving, not as a disk. Not reached by `deadline`, as when the worker is
+/// dead, the run stops there, says what it still holds, and the worker is
+/// not made to leave; nor is it when `look` cannot say. Whether it left, as
+/// `leave` says.
+pub(crate) async fn leave_once_it_holds_nothing<Look, Looked, Leave, Left>(
+    name: &str,
+    deadline: Instant,
+    timeout: Duration,
+    holding: Holding,
+    mut look: Look,
+    leave: Leave,
+) -> Result<bool>
+where
+    Look: FnMut() -> Looked,
+    Looked: Future<Output = Result<StillHeld>>,
+    Leave: FnOnce() -> Left,
+    Left: Future<Output = Result<bool>>,
+{
+    let mut nothing_since: Option<Instant> = None;
+    let mut said: Option<StillHeld> = None;
+    loop {
+        let held = look().await?;
+        if held.is_nothing() {
+            match nothing_since {
+                Some(since) if since.elapsed() >= holding.apart => {
+                    println!("  worker '{name}' holds no disk, and no machine arrives from it");
+                    return leave().await;
+                }
+                Some(_) => {}
+                None => nothing_since = Some(Instant::now()),
+            }
+        } else {
+            nothing_since = None;
+            if said.as_ref() != Some(&held) {
+                println!(
+                    "  worker '{name}' is drained and still holds {}; waiting for it to let go",
+                    held.summary()
+                );
+                said = Some(held.clone());
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out after {}s waiting for worker '{name}' to let go of what it holds before it leaves: the cluster calls it drained, and it still holds {}; it was not made to leave and remains drained (a worker that is dead never lets go: bring it back, or run 'vx node undrain {name}' to keep it)",
+                timeout.as_secs(),
+                match held.is_nothing() {
+                    true => String::from("nothing only since a moment ago, not yet seen twice"),
+                    false => held.summary(),
+                }
+            );
+        }
+        tokio::time::sleep(holding.poll).await;
+    }
+}
+
 /// Where a worker's host keeps what its endpoint in a fabric is; there only on a host that has one.
 pub(crate) const ENDPOINT_ENV: &str = "/etc/virtax/endpoint.env";
 
@@ -2824,6 +3300,10 @@ async fn reconcile_ingress(
         } else {
             println!("  ingress '{}' is already a cluster member", node.name);
         }
+        let holds = session
+            .wait_for_ingress_holds(&node.name, &node.addresses, INGRESS_HOLDS_WITHIN)
+            .await?;
+        println!("  {}", ingress_ready_said(&node.name, &holds));
     }
 
     for name in &plan.ingress_existing {
@@ -3215,6 +3695,247 @@ async fn probe_ingress(
     Ok(parse_probe_output(&output.stdout))
 }
 
+/// How long a worker whose put-away file is being written may go on without its written figure moving before `up`
+/// gives up on it (worker:keep's `into`): its writer says how far it is every 10 seconds, so a figure that stands
+/// still this long is no writer's, whatever else holds the file's lock.
+pub(crate) const WRITING_STILL: Duration = Duration::from_secs(60);
+
+/// How often a worker's host is asked whether its put-away file is being written, and how often a write that goes
+/// on is said.
+const WRITING_LOOK: Duration = Duration::from_secs(10);
+const WRITING_SAID: Duration = Duration::from_secs(30);
+
+/// What a worker's host says of its put-away file at a look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Writing {
+    /// No program holds the file's lock: nothing writes it now.
+    No,
+    /// The worker holds the file's lock and writes it, with the figures of its last line of the kind, where it has
+    /// said one.
+    Yes {
+        written: Option<u64>,
+        size: Option<u64>,
+    },
+}
+
+/// The host's look at the put-away file `file` of a worker (worker:keep's `into`): the worker holds an exclusive
+/// lock on it (flock) for as long as it makes and writes it, which the kernel drops when the worker ends, so a
+/// shared lock that cannot be had now means it writes. The figures are those of the last line the worker's program
+/// running now said of it. `test -f` first, as flock(1) would make a file that is not there.
+pub(crate) fn writing_look(file: &str) -> String {
+    format!(
+        r#"file={file}
+if ! command -v flock >/dev/null 2>&1; then
+    echo "unlooked: the host has no flock(1)"
+elif ! sudo -n true 2>/dev/null; then
+    echo "unlooked: sudo -n is refused there"
+elif sudo -n test -f "$file" && ! sudo -n flock --nonblock --shared "$file" true 2>/dev/null; then
+    pid=$(systemctl show -p MainPID --value virtax-worker.service 2>/dev/null)
+    line=$(sudo -n journalctl _SYSTEMD_UNIT=virtax-worker.service "_PID=${{pid:-0}}" -o cat --no-pager 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep 'is being written once' | tail -n 1)
+    written=$(printf '%s\n' "$line" | sed -n 's/.*[[:space:]]written=\([0-9][0-9]*\).*/\1/p')
+    size=$(printf '%s\n' "$line" | sed -n 's/.*[[:space:]]size=\([0-9][0-9]*\).*/\1/p')
+    echo "writing ${{written:--}} ${{size:--}}"
+else
+    echo "not writing"
+fi
+"#,
+        file = shell_quote(file)
+    )
+}
+
+/// Why [`writing_look`] could not look at the file, where it says so: the wait is then the one of a worker that says
+/// nothing.
+pub(crate) fn unlooked(stdout: &str) -> Option<&str> {
+    stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("unlooked: "))
+}
+
+/// What [`writing_look`] printed.
+pub(crate) fn writing_said(stdout: &str) -> Writing {
+    let Some(rest) = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("writing "))
+    else {
+        return Writing::No;
+    };
+    let mut figures = rest
+        .split_whitespace()
+        .map(|figure| figure.parse::<u64>().ok());
+    Writing::Yes {
+        written: figures.next().flatten(),
+        size: figures.next().flatten(),
+    }
+}
+
+/// The wait for a worker to be ready, as the looks at its put-away file go (worker:keep's `into`): a worker that says
+/// nothing is given up on `quiet` after the wait began, or after it was last seen writing; one that writes is waited
+/// for while its written figure moves, and given up on once it has stood still for `still`. While no figure has been
+/// read at all (journald keeps none, or sudo is refused journalctl), a held lock is given up on no sooner than `quiet`
+/// after the wait began, as before the wait looked at the file.
+pub(crate) struct ReadyWait {
+    name: String,
+    file: Option<String>,
+    quiet: Duration,
+    still: Duration,
+    began: Instant,
+    since: Instant,
+    written: Option<u64>,
+    size: Option<u64>,
+    moved: Option<Instant>,
+    said: Option<Instant>,
+}
+
+/// What the wait does after a look.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// Waits on, saying the line where there is one.
+    Wait(Option<String>),
+    /// Gives up, in these words.
+    GiveUp(String),
+}
+
+impl ReadyWait {
+    pub(crate) fn new(
+        name: &str,
+        file: Option<&str>,
+        quiet: Duration,
+        still: Duration,
+        now: Instant,
+    ) -> Self {
+        Self {
+            name: name.to_owned(),
+            file: file.map(str::to_owned),
+            quiet,
+            still,
+            began: now,
+            since: now,
+            written: None,
+            size: None,
+            moved: None,
+            said: None,
+        }
+    }
+
+    pub(crate) fn next(&mut self, now: Instant, writing: Writing) -> Next {
+        let name = &self.name;
+        match writing {
+            Writing::No => {
+                self.moved = None;
+                match now.saturating_duration_since(self.since) >= self.quiet {
+                    true => Next::GiveUp(format!(
+                        "timed out waiting for worker '{name}' to report healthy capacity to cluster"
+                    )),
+                    false => Next::Wait(None),
+                }
+            }
+            Writing::Yes { written, size } => {
+                self.since = now;
+                let moved = *self.moved.get_or_insert(now);
+                self.size = size.or(self.size);
+                let file = self.file.as_deref().unwrap_or("its put-away file");
+                if written.is_some() && self.written != written {
+                    self.written = written;
+                    self.moved = Some(now);
+                } else if self.written.is_none() {
+                    if now.saturating_duration_since(self.began) >= self.quiet {
+                        return Next::GiveUp(format!(
+                            "worker '{name}' holds the lock on its put-away file {file}, and no figure of its writing could be read on its host for {} s: it is not waited for any longer (journalctl -u virtax-worker on its host says why)",
+                            self.quiet.as_secs()
+                        ));
+                    }
+                } else if now.saturating_duration_since(moved) >= self.still {
+                    return Next::GiveUp(format!(
+                        "worker '{name}' holds the lock on its put-away file {file} and has written no more of it for {} s{}: it is not waited for any longer (journalctl -u virtax-worker on its host says why)",
+                        self.still.as_secs(),
+                        figures(self.written, self.size)
+                            .map_or_else(String::new, |at| format!(", at {at}"))
+                    ));
+                }
+                let due = self
+                    .said
+                    .is_none_or(|said| now.saturating_duration_since(said) >= WRITING_SAID);
+                match due {
+                    true => {
+                        self.said = Some(now);
+                        Next::Wait(Some(format!(
+                            "  worker '{name}' writes its put-away file once before it is ready{}",
+                            figures(written, size).map_or_else(String::new, |at| format!(": {at}"))
+                        )))
+                    }
+                    false => Next::Wait(None),
+                }
+            }
+        }
+    }
+}
+
+/// "12 of 25 GiB", where both figures are said.
+fn figures(written: Option<u64>, size: Option<u64>) -> Option<String> {
+    let (written, size) = (shown(written?), shown(size?));
+    Some(
+        match (written.strip_suffix(" GiB"), size.ends_with(" GiB")) {
+            (Some(written), true) => format!("{written} of {size}"),
+            _ => format!("{written} of {size}"),
+        },
+    )
+}
+
+/// Waits for the worker `node` to be ready (alive, with its capacity said), and, where it puts memory away, for as
+/// long as its put-away file is being written ([`ReadyWait`]).
+async fn wait_for_worker_ready(
+    session: &ControlSession,
+    node: &crate::spec::WorkerNode,
+) -> Result<()> {
+    let file = node
+        .put_away
+        .as_ref()
+        .and_then(|put_away| put_away.file.to_str())
+        .map(str::to_owned);
+    let mut wait = ReadyWait::new(
+        &node.name,
+        file.as_deref(),
+        WORKER_READY_TIMEOUT,
+        WRITING_STILL,
+        Instant::now(),
+    );
+    let mut looked: Option<Instant> = None;
+    let mut writing = Writing::No;
+    let mut unlooked_said = false;
+    loop {
+        if session.worker_ready_now(&node.name).await? {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if let Some(file) = &file
+            && looked.is_none_or(|looked| now.saturating_duration_since(looked) >= WRITING_LOOK)
+        {
+            looked = Some(now);
+            writing = match ssh::run(&node.ssh, &writing_look(file)).await {
+                Ok(output) => {
+                    if let Some(why) = unlooked(&output.stdout)
+                        && !std::mem::replace(&mut unlooked_said, true)
+                    {
+                        println!(
+                            "  worker '{}': whether it writes its put-away file cannot be looked at ({why}): it is waited for as one that says nothing",
+                            node.name
+                        );
+                    }
+                    writing_said(&output.stdout)
+                }
+                Err(_) => Writing::No,
+            };
+        }
+        match wait.next(now, writing) {
+            Next::Wait(Some(line)) => println!("{line}"),
+            Next::Wait(None) => {}
+            Next::GiveUp(why) => bail!(why),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 async fn wait_for_tcp(target: &str, host: &str, port: u16, node_name: &str) -> Result<()> {
     let cmd = listens_command(host, port, 120, Look::Any);
     ssh::run(target, &cmd)
@@ -3303,6 +4024,9 @@ fn print_dry_run(spec: &ClusterSpec, state: &ClusterState, rendered: &RenderedCl
         println!("{line}");
     }
     for line in crate::firewall::dry_run(spec) {
+        println!("{line}");
+    }
+    if let Some(line) = crate::firewall::dry_run_forward_path(spec) {
         println!("{line}");
     }
     if !(rendered.workers.is_empty() && rendered.ingress.is_empty()) {

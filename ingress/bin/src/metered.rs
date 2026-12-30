@@ -91,6 +91,18 @@ pub fn connected(kind: Kind, ok: bool) {
     );
 }
 
+/// A connection to a host's ports closed at once, beyond what the node
+/// holds or what its caller's address may have.
+pub fn connection_refused_at_bounds() {
+    INSTRUMENTS.connections_total.add(
+        1,
+        &[
+            Kind::Host.attribute()[0].clone(),
+            KeyValue::new("virtax.outcome", "at_bounds"),
+        ],
+    );
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamKind {
     Machine,

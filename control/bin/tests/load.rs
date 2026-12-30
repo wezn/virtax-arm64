@@ -320,7 +320,12 @@ async fn probe_control_under_load() {
         .try_into()
         .unwrap();
     let nodes_at = tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await;
-    let up: Up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+    let up: Up = NodesClient::with_interceptor(
+        nodes_at,
+        NodeProof::new(Some(&key))
+            .expect("a key a call can carry")
+            .carry(),
+    );
     {
         let mut up = up.clone();
         tokio::spawn(async move {

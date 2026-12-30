@@ -143,11 +143,40 @@ impl Reach for FarEnd {
                 written(init::written::Written::Output(b"joined\n".to_vec())),
                 written(init::written::Written::Taken(init::Taken {})),
             ])),
+            // To port 7 a tunnel answers what came in its next piece: whether
+            // control passed on the caller's cut.
+            "/virtax.init.Init/Tunnel"
+                if init::TunnelRequest::decode(first.bytes.as_slice()).is_ok_and(|opened| {
+                    matches!(
+                        opened.to.and_then(|to| to.at),
+                        Some(init::place::At::Port(init::Port { port: 7, .. }))
+                    )
+                }) =>
+            {
+                let Some(call_request::Request::Chunk(next)) =
+                    asked.message().await?.and_then(|next| next.request)
+                else {
+                    return Err(Status::invalid_argument("no piece after the opening"));
+                };
+                let sent = init::TunnelRequest::decode(next.bytes.as_slice())
+                    .map_err(|error| Status::internal(error.to_string()))?
+                    .sent
+                    .unwrap_or_default();
+                Box::pin(tokio_stream::iter([said(
+                    &init::Chunk {
+                        bytes: format!("cut {}", sent.cut).into_bytes(),
+                        ended: false,
+                        cut: false,
+                    }
+                    .encode_to_vec(),
+                )]))
+            }
             "/virtax.init.Init/Tunnel" | "/virtax.init.Init/Call" => {
                 Box::pin(tokio_stream::iter([said(
                     &init::Chunk {
                         bytes: b"SSH-2.0-far\r\n".to_vec(),
                         ended: false,
+                        cut: false,
                     }
                     .encode_to_vec(),
                 )]))
@@ -206,7 +235,12 @@ async fn reached(last: u8) -> Reached {
         .try_into()
         .expect("a node key");
     let nodes_at = tcp(&mut running, SocketAddr::new(control.into(), ports::NODES)).await;
-    let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+    let mut up = NodesClient::with_interceptor(
+        nodes_at,
+        NodeProof::new(Some(&key))
+            .expect("a key a call can carry")
+            .carry(),
+    );
     up.usage(worker_says::first_report("worker-0"))
         .await
         .expect("the worker's first report is taken");
@@ -448,6 +482,42 @@ async fn a_tunnel_a_call_and_the_console_end_when_the_far_end_closes_first() {
         .collect();
     assert_eq!(bytes, [b"login: ".to_vec()]);
     drop((inside, machines));
+    assert!(reached.running.stop().await.success());
+}
+
+/// A caller's cut reaches init as a cut, never as an empty piece.
+#[tokio::test]
+async fn a_tunnel_s_cut_is_passed_on_to_init() {
+    let reached = reached(35).await;
+    let mut inside = InsideClient::with_interceptor(reached.api.clone(), reached.proof.clone());
+    let (_tunnel_open, said) = held_open(vec![
+        inside::TunnelRequest {
+            request: Some(inside::tunnel_request::Request::Start(
+                inside::TunnelStart {
+                    machine: reached.machine.clone(),
+                    to: Some(inside::tunnel_start::To::Port(inside::Port {
+                        port: 7,
+                        address: None,
+                    })),
+                    halves: Some(true),
+                },
+            )),
+        },
+        inside::TunnelRequest {
+            request: Some(inside::tunnel_request::Request::Chunk(inside::Chunk {
+                bytes: Vec::new(),
+                ended: false,
+                cut: true,
+            })),
+        },
+    ]);
+    let answers = to_the_end(inside.tunnel(said).await.unwrap().into_inner()).await;
+    let bytes: Vec<Vec<u8>> = answers
+        .into_iter()
+        .map(|answer| answer.expect("a chunk").bytes)
+        .collect();
+    assert_eq!(bytes, [b"cut true".to_vec()]);
+    drop(inside);
     assert!(reached.running.stop().await.success());
 }
 

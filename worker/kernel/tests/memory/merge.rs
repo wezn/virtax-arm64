@@ -1,3 +1,6 @@
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
 use virtax_host_module::{Control, MemoryLayerName, MergeFailure, Region, Under};
 
 use crate::common::{forgotten, freeze, mapped, removed};
@@ -218,4 +221,145 @@ fn a_merged_layer_holds_only_the_pages_of_the_region_it_was_merged_in() {
     let mut layers = merging;
     layers.push(merged);
     forgotten(&control, layers.iter());
+}
+
+fn hold_state(name: &str) -> u32 {
+    std::fs::read_to_string(crate::away::hook(name))
+        .expect("the module says how its hook holds")
+        .trim()
+        .parse()
+        .expect("a number")
+}
+
+fn held_within(name: &str, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    while hold_state(name) != 2 {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+fn hold(name: &str, state: u32) {
+    std::fs::write(crate::away::hook(name), format!("{state}\n"))
+        .expect("the module takes its hook");
+}
+
+/// A merge held once it has gathered its layers' pages, the module's lock not
+/// held: a freeze of another region is answered meanwhile, and the merge then
+/// puts its layer in place, the machine reading what it read.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_merge_holds_up_no_other_call_while_it_gathers() {
+    crate::away::test_hooks();
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let (region, mapping) = layered(&control, &format!("merge-apart-{run}"));
+    let before = shared(&region);
+    let (other, other_mapping) = mapped(&control, 64, &[], &format!("merge-apart-other-{run}"));
+    other_mapping.write(0, 1);
+    let merged = MemoryLayerName::try_from(format!("merged-apart-{run}").as_str()).unwrap();
+    hold("hold_merge_gathered", 1);
+    let (after, held, frozen) = std::thread::scope(|scope| {
+        let merging = scope.spawn(|| control.merge(&region.name, &before[1..4], &merged));
+        let held = held_within("hold_merge_gathered", Duration::from_secs(10));
+        let (sent, answered) = mpsc::channel();
+        let (control, other) = (&control, &other);
+        let freezing = scope.spawn(move || {
+            let frozen = freeze(control, other);
+            let _ = sent.send(());
+            frozen
+        });
+        let frozen_meanwhile = answered.recv_timeout(Duration::from_secs(10)).is_ok();
+        hold("hold_merge_gathered", 0);
+        let frozen = freezing.join().expect("the freeze ends");
+        let after = merging.join().expect("the merge ends");
+        (after, held, (frozen, frozen_meanwhile))
+    });
+    let (other, frozen_meanwhile) = frozen;
+    assert!(
+        held,
+        "the merge was held once it had gathered its layers' pages"
+    );
+    assert!(
+        frozen_meanwhile,
+        "a freeze of another region was answered while the merge was held gathering"
+    );
+    let after = after
+        .expect("the test machine can do this")
+        .expect("the layers lie one on the other");
+    assert_eq!(shared(&after), vec![before[0].clone(), merged.clone()]);
+    assert_eq!(
+        reads_as_written(&mapping),
+        0,
+        "the machine reads what it read before the merge"
+    );
+    let other_layers = shared(&other);
+    removed(&control, vec![(other, other_mapping), (after, mapping)]);
+    forgotten(&control, &before[1..4]);
+    forgotten(&control, [&before[0], &merged]);
+    forgotten(&control, &other_layers);
+    println!(
+        "virtax-try: another region's freeze was answered while a merge of 3 layers of {PAGES} pages gathered, and the merge then gave every byte it gave"
+    );
+}
+
+/// A merge held once it has gathered its layers' pages, and its region
+/// removed meanwhile: the merge is refused, its name taken by nothing, and
+/// the layers give what they gave to a region made over them.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_merge_whose_region_is_removed_while_it_gathers_is_refused() {
+    crate::away::test_hooks();
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let (region, mapping) = layered(&control, &format!("merge-gone-{run}"));
+    let layers = shared(&region);
+    let merged = MemoryLayerName::try_from(format!("merged-gone-{run}").as_str()).unwrap();
+    hold("hold_merge_gathered", 1);
+    let (answer, held) = std::thread::scope(|scope| {
+        let merging = scope.spawn(|| control.merge(&region.name, &layers[1..4], &merged));
+        let held = held_within("hold_merge_gathered", Duration::from_secs(10));
+        drop(mapping);
+        let removed = control
+            .remove(&region.name)
+            .expect("the test machine can do this");
+        hold("hold_merge_gathered", 0);
+        assert!(
+            removed.is_ok(),
+            "the region is removed while the merge is held: {removed:?}"
+        );
+        (merging.join().expect("the merge ends"), held)
+    });
+    assert!(
+        held,
+        "the merge was held once it had gathered its layers' pages"
+    );
+    assert!(
+        matches!(
+            answer.expect("the test machine can do this"),
+            Err(MergeFailure::NoSuchRegion(_))
+        ),
+        "a merge whose region went away while it gathered is refused"
+    );
+    let (again, from_layers) = mapped(&control, PAGES, &layers, &format!("merge-gone-again-{run}"));
+    assert_eq!(
+        reads_as_written(&from_layers),
+        0,
+        "the layers give what they gave"
+    );
+    removed(&control, vec![(again, from_layers)]);
+    forgotten(&control, &layers);
+    assert!(
+        control
+            .forget(&merged)
+            .expect("the test machine can do this")
+            .is_err(),
+        "the refused merge left no layer of its name"
+    );
+    println!(
+        "virtax-try: a merge whose region was removed while it gathered was refused, and its layers gave what they gave"
+    );
 }

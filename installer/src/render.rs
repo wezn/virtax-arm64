@@ -195,6 +195,14 @@ fn build_common_table(
             toml::Value::Boolean(usage_reports),
         );
     }
+    // Only "any" is written: "own-domain" is every node's own when the key is left out, so a cluster
+    // that says it hands no node a key a node of an older release would refuse.
+    if spec.cluster.registry_token_hosts == Some(crate::spec::RegistryTokenHosts::Any) {
+        common.insert(
+            "registry_token_hosts".to_owned(),
+            toml::Value::String("any".to_owned()),
+        );
+    }
     if let Some(raise_after) = spec.cluster.raise_after {
         common.insert(
             "raise_after".to_owned(),
@@ -542,13 +550,13 @@ fn validate_ingress_addresses(node: &str, text: &str) -> Result<()> {
 /// An address block as an ingress node reads one: an address alone, or an
 /// address with its prefix, the address the block's first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Block {
+pub(crate) struct Block {
     network: std::net::IpAddr,
     prefix: u8,
 }
 
 impl Block {
-    fn parse(text: &str) -> Result<Self> {
+    pub(crate) fn parse(text: &str) -> Result<Self> {
         let wrong = || anyhow::anyhow!("{text:?} is not an address block");
         let (address, prefix) = match text.split_once('/') {
             Some((address, prefix)) => (address, Some(prefix)),
@@ -582,6 +590,11 @@ impl Block {
                 std::net::IpAddr::V6((u128::from(address) & mask).into())
             }
         }
+    }
+
+    /// Whether the block holds `address`.
+    pub(crate) fn contains(&self, address: std::net::IpAddr) -> bool {
+        self.network.is_ipv4() == address.is_ipv4() && self.masked(address) == self.network
     }
 
     fn within(&self, other: &Block) -> bool {

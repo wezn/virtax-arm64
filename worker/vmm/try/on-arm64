@@ -123,6 +123,8 @@ if [ -n "$tree" ]; then
     awk '/^cat >"\$root\/init" <</{f=1;next} /^INIT$/{f=0} f' "$here/comeback-on-worker" >"$made/comeback-init"
     rm -rf "$made/root" && mkdir "$made/root" && tar -xzf "$work/alpine.tar.gz" -C "$made/root"
     cp "$module" "$made/root/virtax_guest.ko" && install -m 755 "$made/comeback-init" "$made/root/init"
+    # The drawer of tests/comeback.rs's two-copies test, built here for arm64.
+    gcc -O2 -static -o "$made/root/draw" "$here/draw.c"
     mkfs.ext4 -q -F -L virtax-root -d "$made/root" "$work/root.ext4" 256M
     comeback=$(executable comeback)
     for test in $("$comeback" --ignored --list --format terse | sed -n 's/: test$//p'); do

@@ -208,6 +208,7 @@ async fn a_whole_or_a_kept_that_may_not_be_applied_yet_is_still_reported() {
                     live: Some(LayerName::from("lyr_chained_live")),
                     open: None,
                     held: None,
+                    lost: None,
                     left: None,
                 },
             );

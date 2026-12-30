@@ -99,6 +99,7 @@ fn change(change: Kind) -> Change {
 fn before() -> Vec<Kind> {
     vec![
         Kind::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 4,
             judged: Vec::new(),
         }),

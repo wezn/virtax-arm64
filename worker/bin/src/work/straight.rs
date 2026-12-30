@@ -992,6 +992,11 @@ pub async fn send_round(
 /// state on the first, each call naming its part; otherwise over one call.
 /// Answers what it sent and how long the other worker says it took to have
 /// the machine ready, every part laid.
+/// A last not sent by the deadline it was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the last was not sent by its deadline")]
+pub struct Late;
+
 #[expect(clippy::too_many_arguments, reason = "the parts of the last")]
 pub async fn send_last(
     peers: &[crate::peers::Client],
@@ -1002,6 +1007,7 @@ pub async fn send_last(
     takes: Takes,
     attempt: &str,
     again: u32,
+    until: Option<tokio::time::Instant>,
 ) -> anyhow::Result<(Sent, u64)> {
     let started = Instant::now();
     let parts = match takes.parts {
@@ -1015,6 +1021,10 @@ pub async fn send_last(
     let mut state = Some(state);
     let mut calls = tokio::task::JoinSet::new();
     let mut sending = tokio::task::JoinSet::new();
+    // Set on an early end: each part reads it before its next unit, and the
+    // last waits for every part before it answers, so that what read the
+    // machine's memory is let go of by whoever let go of it next.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let first_peer = peers
         .first()
         .ok_or_else(|| anyhow!("no client reaches the other worker"))?;
@@ -1041,6 +1051,7 @@ pub async fn send_last(
             },
             ..Default::default()
         };
+        let stop = Arc::clone(&stop);
         let (units, next, data, zeros, memory) = (
             Arc::clone(&units),
             Arc::clone(&next),
@@ -1048,12 +1059,18 @@ pub async fn send_last(
             Arc::clone(&zeros),
             Arc::clone(&memory),
         );
-        sending.spawn(async move {
+        // Each part's reads and packing on a thread of its own, off the
+        // runtime's: a read may wait on the disk (a page put away), and the
+        // worker's other work goes on meanwhile.
+        sending.spawn_blocking(move || {
             let ended = || anyhow!("a call that carries the last of the machine ended early");
-            chunks_out.send(first).await.map_err(|_| ended())?;
+            chunks_out.blocking_send(first).map_err(|_| ended())?;
             let mut packer = Packer::new(takes.runs);
             let mut carried = Vec::new();
             loop {
+                if stop.load(Ordering::Acquire) {
+                    return Err(ended());
+                }
                 let unit = units.get(next.fetch_add(1, Ordering::Relaxed)).copied();
                 match unit {
                     Some(unit) => {
@@ -1080,14 +1097,13 @@ pub async fn send_last(
                 } in carried.drain(..)
                 {
                     chunks_out
-                        .send(crate::proto::LastChunk {
+                        .blocking_send(crate::proto::LastChunk {
                             at,
                             data: pages,
                             zeros: named,
                             runs,
                             ..Default::default()
                         })
-                        .await
                         .map_err(|_| ended())?;
                 }
                 if unit.is_none() {
@@ -1096,29 +1112,43 @@ pub async fn send_last(
             }
         });
     }
-    while let Some(sent) = sending.join_next().await {
-        if let Err(error) = sent.map_err(anyhow::Error::from).and_then(|sent| sent) {
-            calls.abort_all();
-            return Err(error);
+    let sending_all = async {
+        while let Some(sent) = sending.join_next().await {
+            if let Err(error) = sent.map_err(anyhow::Error::from).and_then(|sent| sent) {
+                calls.abort_all();
+                return Err(error);
+            }
         }
+        let mut ready_us = 0;
+        while let Some(answered) = calls.join_next().await {
+            let ready = answered?.map_err(|status| {
+                anyhow!(
+                    "the other worker did not take the last of the machine: {}",
+                    status.message()
+                )
+            })?;
+            ready_us = ready_us.max(ready.ready_us);
+        }
+        Ok((
+            Sent {
+                data: data.load(Ordering::Relaxed),
+                zeros: zeros.load(Ordering::Relaxed),
+                took: started.elapsed(),
+                ..Sent::default()
+            },
+            ready_us,
+        ))
+    };
+    let sent = match until {
+        Some(until) => tokio::time::timeout_at(until, sending_all)
+            .await
+            .unwrap_or_else(|_| Err(anyhow::Error::new(Late))),
+        None => sending_all.await,
+    };
+    if sent.is_err() {
+        stop.store(true, Ordering::Release);
+        calls.abort_all();
+        while sending.join_next().await.is_some() {}
     }
-    let mut ready_us = 0;
-    while let Some(answered) = calls.join_next().await {
-        let ready = answered?.map_err(|status| {
-            anyhow!(
-                "the other worker did not take the last of the machine: {}",
-                status.message()
-            )
-        })?;
-        ready_us = ready_us.max(ready.ready_us);
-    }
-    Ok((
-        Sent {
-            data: data.load(Ordering::Relaxed),
-            zeros: zeros.load(Ordering::Relaxed),
-            took: started.elapsed(),
-            ..Sent::default()
-        },
-        ready_us,
-    ))
+    sent
 }

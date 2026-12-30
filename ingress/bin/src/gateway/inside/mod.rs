@@ -133,6 +133,18 @@ pub enum JoinFailed {
     Unreachable(#[from] Unreachable),
 }
 
+/// What came of telling init a kept command's end was had.
+#[derive(Debug, Clone)]
+pub enum Forgot {
+    Forgotten,
+    /// The command still runs: it is left as it is.
+    Runs,
+    NoSuchExec,
+    /// The machine's init is of a build before forget.
+    Unknown,
+    Unreachable(Unreachable),
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum TunnelFailed {
     #[error("nothing listens there inside the machine")]
@@ -215,6 +227,11 @@ impl Listed {
     }
 }
 
+/// What init says of a file asked for as new on a file system that cannot put
+/// a file only where nothing is.
+pub const NO_NEW_FILE: &str =
+    "this file system cannot put a file only where nothing is: the new file is not written";
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FileFailed {
     #[error("nothing is at this path")]
@@ -237,6 +254,10 @@ pub enum FileFailed {
     CrossDevice(FilePath),
     #[error("the file system cannot be written")]
     ReadOnly(FilePath),
+    /// A file asked for as new cannot be put only where nothing is on the
+    /// file system it would be on, so it is not written.
+    #[error("{NO_NEW_FILE}")]
+    NoNewFile(FilePath),
     #[error("symlinks on the path lead in a circle")]
     Loop(FilePath),
     #[error("a name on the path is too long")]
@@ -408,6 +429,15 @@ impl Init {
         }
     }
 
+    /// Tells init the caller has had the end of the kept command `name`, so
+    /// that init forgets it at once.
+    pub async fn forget(&self, name: &str) -> Forgot {
+        match self {
+            Self::Fake(fake, machine) => fake.forget(machine, name),
+            Self::Reach(reach) => reach.forget(name).await,
+        }
+    }
+
     /// A connection made inside the machine to `to`, as `user` when given.
     pub async fn tunnel(
         &self,
@@ -517,13 +547,14 @@ impl Files {
         path: FilePath,
         mode: Option<u32>,
         size: Option<u64>,
+        new: bool,
         bytes: mpsc::Receiver<Bytes>,
     ) -> Result<Entry, FileFailed> {
         match &self.init {
-            Init::Fake(fake, _) => fake.write(path, mode, size, bytes).await,
+            Init::Fake(fake, _) => fake.write(path, mode, size, new, bytes).await,
             Init::Reach(reach) => {
                 reach
-                    .write(self.user.as_deref(), path, mode, size, bytes)
+                    .write(self.user.as_deref(), path, mode, size, new, bytes)
                     .await
             }
         }

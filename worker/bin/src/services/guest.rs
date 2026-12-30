@@ -288,12 +288,18 @@ pub fn services_of(begin: Option<&[u8]>) -> Vec<String> {
 const LATEST: &str = "latest";
 
 /// A service's files, once made safe: unpacked aside, synced, and renamed to
-/// this name, which is on disk only once they are. A build before kept them
-/// at the digest alone, not made safe: those are used only until they can be
+/// this name, which is on disk only once they are. The name holds the
+/// image's digest and a hash of the manifest as written (what init runs and
+/// the moments it tells of), so that a change of either is kept anew and the
+/// files a machine was given are never changed. Builds before kept them at
+/// the digest alone, made safe or not: those are used only until they can be
 /// fetched again, and never removed here, as a machine may have them in its
 /// assets.
-fn made_safe(hex: &str) -> String {
-    format!("{hex}.safe")
+fn made_safe(hex: &str, manifest: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let said = Sha256::digest(manifest);
+    let short: String = said[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{hex}-{short}.safe")
 }
 
 /// The files kept from before, if `latest` names some: as kept by a build
@@ -331,22 +337,22 @@ fn keep_once_with(
         !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_alphanumeric()),
         "{digest:?} is not a digest"
     );
-    let safe = made_safe(&hex);
+    let manifest = serde_json::to_vec(&Manifest {
+        command: command(&service.command),
+        hooks: service.hooks.iter().copied().map(moment).collect(),
+    })?;
+    let safe = made_safe(&hex, &manifest);
     let directory = place.join(&safe);
     if !directory.is_dir() {
-        let making = place.join(format!(".{hex}.making"));
+        let making = place.join(format!(".{}.making", safe.trim_end_matches(".safe")));
         if making.exists() {
             fs::remove_dir_all(&making).context("an unfinished copy is removed")?;
         }
         let files = making.join(SERVICES).join(name);
         fetch.unpack(service.image.as_str(), &digest, &files)?;
-        let manifest = Manifest {
-            command: command(&service.command),
-            hooks: service.hooks.iter().copied().map(moment).collect(),
-        };
         fs::write(
             making.join(SERVICES).join(format!("{name}.json")),
-            serde_json::to_vec(&manifest)?,
+            &manifest,
         )?;
         durable::sync_tree(steps, &making)?;
         durable::rename_kept(steps, &making, &directory)?;
@@ -407,6 +413,96 @@ mod tests {
         .unwrap()
     }
 
+    /// The name `service`'s files of the image `hex` are kept under.
+    fn kept_as(service: &GuestService, hex: &str) -> String {
+        made_safe(
+            hex,
+            &serde_json::to_vec(&Manifest {
+                command: command(&service.command),
+                hooks: service.hooks.iter().copied().map(moment).collect(),
+            })
+            .unwrap(),
+        )
+    }
+
+    /// The same image with another command, or other hooks, is kept anew at
+    /// the worker's next start: the files kept before, which a machine may
+    /// have been given, are left as they were.
+    #[tokio::test]
+    async fn the_same_image_with_another_command_is_taken_at_the_next_start() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        *fake.digest.lock().unwrap() = "sha256:abc1".to_owned();
+        let stop = CancellationToken::new();
+        let first = Guests::default();
+        first.keep(root.path(), &[configured("echo")], fake.clone(), &stop);
+        let first_kept = until_kept(&first, "echo").await;
+        let mut earlier = vec![(
+            first_kept.clone(),
+            fs::read(first_kept.join("services/echo.json")).unwrap(),
+        )];
+        for (changed, said) in [
+            (
+                r#"command = ["/bin/service", "--loud"]
+                hooks = ["before-capture", "after-wake"]"#,
+                serde_json::json!({
+                    "command": ["bin/service", "--loud"],
+                    "hooks": ["before-capture", "after-wake"],
+                }),
+            ),
+            (
+                r#"command = ["/bin/service", "--loud"]
+                hooks = ["after-wake"]"#,
+                serde_json::json!({
+                    "command": ["bin/service", "--loud"],
+                    "hooks": ["after-wake"],
+                }),
+            ),
+        ] {
+            let service: GuestService = toml::from_str(&format!(
+                "name = \"echo\"\nimage = \"registry.test/echo:1\"\n{changed}"
+            ))
+            .unwrap();
+            let next = Guests::default();
+            next.keep(
+                root.path(),
+                std::slice::from_ref(&service),
+                fake.clone(),
+                &stop,
+            );
+            // A next start offers the files the round before kept at once,
+            // then the ones it keeps anew: wait for files other than those.
+            let (last, _) = earlier.last().unwrap();
+            let kept = until_kept_anew(&next, "echo", last).await;
+            let written = fs::read(kept.join("services/echo.json")).unwrap();
+            let manifest: serde_json::Value = serde_json::from_slice(&written).unwrap();
+            assert_eq!(manifest, said, "{changed}");
+            for (directory, manifest_then) in &earlier {
+                assert_eq!(
+                    &fs::read(directory.join("services/echo.json")).unwrap(),
+                    manifest_then,
+                    "the files a machine may have been given are as they were: {}",
+                    directory.display()
+                );
+            }
+            earlier.push((kept, written));
+        }
+        stop.cancel();
+    }
+
+    /// The files `service` is kept with once they are other than `before`,
+    /// the ones the start before kept: a worker's next start offers those at
+    /// once, then the ones it keeps anew.
+    async fn until_kept_anew(guests: &Guests, service: &str, before: &Path) -> PathBuf {
+        for _ in 0..200 {
+            if let Some(kept) = guests.kept(service).filter(|kept| kept != before) {
+                return kept;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{service} was never kept anew");
+    }
+
     async fn until_kept(guests: &Guests, service: &str) -> PathBuf {
         for _ in 0..200 {
             if let Some(kept) = guests.kept(service) {
@@ -426,7 +522,12 @@ mod tests {
         let stop = CancellationToken::new();
         guests.keep(root.path(), &[configured("echo")], fake.clone(), &stop);
         let kept = until_kept(&guests, "echo").await;
-        assert_eq!(kept, root.path().join("echo/abc1.safe"));
+        assert_eq!(
+            kept,
+            root.path()
+                .join("echo")
+                .join(kept_as(&configured("echo"), "abc1"))
+        );
         assert_eq!(
             fs::read_to_string(kept.join("services/echo/bin/service")).unwrap(),
             "registry.test/echo:1@sha256:abc1"
@@ -474,7 +575,9 @@ mod tests {
         again.keep(root.path(), &[configured("echo")], fake.clone(), &stop);
         assert_eq!(
             until_kept(&again, "echo").await,
-            root.path().join("echo/abc1.safe")
+            root.path()
+                .join("echo")
+                .join(kept_as(&configured("echo"), "abc1"))
         );
         assert_eq!(fake.unpacked.lock().unwrap().len(), 1);
         stop.cancel();
@@ -538,7 +641,10 @@ mod tests {
             1,
             "fetched again once it answers"
         );
-        assert_eq!(kept, place.path().join("abc1.safe"));
+        assert_eq!(
+            kept,
+            place.path().join(kept_as(&configured("echo"), "abc1"))
+        );
         assert_eq!(
             kept_before(place.path()),
             Some(kept.clone()),

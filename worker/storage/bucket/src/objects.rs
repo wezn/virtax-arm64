@@ -173,6 +173,14 @@ pub trait Objects: Send + Sync + 'static {
         false
     }
 
+    /// Whether the writing `etag` names may be appended to: not one the
+    /// store holds finished (a zonal writing finalized), whose piece is put
+    /// whole on that tag instead.
+    fn appends_to(&self, etag: &ETag) -> bool {
+        let _ = etag;
+        true
+    }
+
     /// The least time apart two whole writings of one name should be for the
     /// store to take them all, where it holds each name to a count of
     /// writings in a window (a zonal bucket of Google Cloud Storage: ten in

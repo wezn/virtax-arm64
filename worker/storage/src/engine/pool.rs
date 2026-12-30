@@ -136,6 +136,26 @@ pub trait PoolIo: Send + Sync {
     /// Nothing, for a pool that refuses no write.
     fn held_by(&self, _holds: virtax_bucket::Holds) {}
 
+    /// Lets go of the writes into `[at, at + len)` this pool holds and has
+    /// not made safe, where a save failed: none of them is written there by
+    /// a later flush. Nothing, for a pool that writes in place.
+    fn let_go_unwritten(&self, _at: u64, _len: u64) {}
+
+    /// Notes `[at, at + len)` as written in the pool by this worker's
+    /// pushes that were answered: a pool that keeps what it knows of its
+    /// objects apart from their bytes (a bucket) takes the pieces holding
+    /// it as written, though it keeps nothing of them now. Nothing, for the
+    /// others.
+    fn written(&self, _at: u64, _len: u64) {}
+
+    /// How long bytes this pool reads as never written are read again
+    /// where they must be there: a pool whose store may answer that an
+    /// object is not there a while (a bucket) waits its patience. None for
+    /// the others, which read their bytes in place.
+    fn patience(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Lets go of the bytes of `[at, at + len)`, a segment this worker gave
     /// back that no worker reads any more: not at all (false) when it has
     /// been written to here since. Nothing, for a pool that keeps its bytes
@@ -563,6 +583,18 @@ impl PoolIo for virtax_bucket::BucketPool {
 
     fn held_by(&self, holds: virtax_bucket::Holds) {
         virtax_bucket::BucketPool::held_by(self, holds);
+    }
+
+    fn let_go_unwritten(&self, at: u64, len: u64) {
+        virtax_bucket::BucketPool::let_go_unwritten(self, at, len);
+    }
+
+    fn written(&self, at: u64, len: u64) {
+        virtax_bucket::BucketPool::written(self, at, len);
+    }
+
+    fn patience(&self) -> Option<std::time::Duration> {
+        Some(virtax_bucket::BucketPool::patience(self))
     }
 
     fn forget(&self, at: u64, len: u64) {

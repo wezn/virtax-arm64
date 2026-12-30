@@ -40,6 +40,8 @@ virtax-guest-program.workspace = true
 virtax-init-proto.workspace = true
 
 [dev-dependencies]
+h2 = "0.4.20"
+http.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true

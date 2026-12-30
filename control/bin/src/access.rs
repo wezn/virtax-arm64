@@ -24,7 +24,7 @@ use crate::failure;
 use crate::gate::{self, Caller, With};
 use crate::things::matches;
 
-const PAIRING_LASTS: Duration = Duration::from_secs(600);
+use virtax_control_api::PAIRING_LASTS;
 
 pub fn needs_person() -> Status {
     failure::failure(
@@ -135,8 +135,110 @@ fn too_many_waiting_now() -> Status {
     )
 }
 
+/// The sign-ins this node began, by caller.
+static SIGN_INS: crate::by_address::Begun = crate::by_address::Begun::new();
+
+/// The pairings this node made, by caller.
+static PAIRINGS: crate::by_address::Begun = crate::by_address::Begun::new();
+
+impl Api {
+    /// A turn for the caller of `request` to begin one more of `T`, refused
+    /// when [`crate::by_address::AT_ONCE`] of its address are in progress
+    /// that this node began. None when the caller's address is not known.
+    fn hold<T>(
+        &self,
+        request: &Request<impl Sized>,
+        begun: &'static crate::by_address::Begun,
+        until: impl Fn(&T::Row) -> Option<&prost_types::Timestamp>,
+    ) -> Result<Option<crate::by_address::Hold>, Status>
+    where
+        T: virtax_cluster::state::Held,
+        T: virtax_cluster::state::Field<Key = String>,
+    {
+        let state = self.state();
+        let common = self.cluster.common();
+        let vouch = virtax_cluster::proof::Vouch::new(&common.node_key);
+        let nodes = crate::by_address::Nodes {
+            controls: &common.controls,
+            state: &state,
+        };
+        let carried = virtax_cluster::rules::fourteenth(&state);
+        let Some(caller) = crate::by_address::caller(request, &vouch, carried, &nodes) else {
+            return Ok(None);
+        };
+        let now = SystemTime::now();
+        let held = |id: &str| {
+            state
+                .table::<T>()
+                .get(&id.to_owned())
+                .and_then(&until)
+                .and_then(|until| SystemTime::try_from(*until).ok())
+                .is_some_and(|until| until > now)
+        };
+        begun.hold(caller, held, too_many_waiting_now).map(Some)
+    }
+}
+
 /// The waits for unseen pairings in flight on this node.
 static UNSEEN_WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// The pairings waited on by Paired on this node, one call each, and no
+/// more of them than may wait at once: Paired needs no proof, so this is
+/// what bounds what its callers hold open.
+static PAIRED: PairedWaits = PairedWaits::new(WAITING_AT_MOST);
+
+/// The pairings being waited on, by id, at most `most` of them.
+struct PairedWaits {
+    most: usize,
+    waited: std::sync::Mutex<Option<std::collections::HashSet<String>>>,
+}
+
+impl PairedWaits {
+    const fn new(most: usize) -> Self {
+        Self {
+            most,
+            waited: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The one wait on pairing `id`, or TooManyWaiting when it is waited on
+    /// already, or as many pairings are as may be.
+    fn hold(&self, id: &str) -> Result<PairedWait<'_>, Status> {
+        let mut waited = self
+            .waited
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waited = waited.get_or_insert_with(Default::default);
+        if waited.len() >= self.most || waited.contains(id) {
+            return Err(too_many_waiting_now());
+        }
+        waited.insert(id.to_owned());
+        Ok(PairedWait {
+            waits: self,
+            id: id.to_owned(),
+        })
+    }
+}
+
+/// A wait on one pairing, let go however the call ends, a dropped one
+/// included.
+struct PairedWait<'a> {
+    waits: &'a PairedWaits,
+    id: String,
+}
+
+impl Drop for PairedWait<'_> {
+    fn drop(&mut self) {
+        let mut waited = self
+            .waits
+            .waited
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(waited) = waited.as_mut() {
+            waited.remove(&self.id);
+        }
+    }
+}
 
 /// The waits for unseen sign-ins in flight on this node, bounded by
 /// [`UNSEEN_AT_ONCE`] apart from the pairings' so that neither crowds out
@@ -316,10 +418,7 @@ impl Service for Api {
             .ok_or_else(no_provider)
     }
 
-    async fn begin(
-        &self,
-        _request: Request<BeginRequest>,
-    ) -> Result<Response<BeginAnswer>, Status> {
+    async fn begin(&self, request: Request<BeginRequest>) -> Result<Response<BeginAnswer>, Status> {
         let provider = self
             .cluster
             .common()
@@ -334,6 +433,10 @@ impl Service for Api {
             )
         };
         waiting(&self.state())?;
+        let mut held =
+            self.hold::<virtax_cluster::state::Attempts>(&request, &SIGN_INS, |attempt| {
+                attempt.until.as_ref()
+            })?;
         let asking = DISCOVERING
             .try_acquire()
             .map_err(|_| too_many_waiting_now())?;
@@ -341,8 +444,11 @@ impl Service for Api {
         drop(asking);
         let _turn = unproven_turn().await;
         waiting(&self.state())?;
-        let _: SignInAttempt = self
-            .propose(Change::BeginSignIn(BeginSignIn {
+        if let Some(held) = held.as_mut() {
+            held.proposing(&attempt);
+        }
+        let begun: Result<SignInAttempt, crate::api::Unproposed> = self
+            .propose_known(Change::BeginSignIn(BeginSignIn {
                 attempt: Some(SignInAttempt {
                     id: attempt.clone(),
                     nonce,
@@ -352,7 +458,20 @@ impl Service for Api {
                 }),
                 made: Some(now()),
             }))
-            .await?;
+            .await;
+        match begun {
+            Ok(_) => {}
+            Err(crate::api::Unproposed::Not(status)) => {
+                if let Some(held) = held.as_mut() {
+                    held.not_proposed();
+                }
+                return Err(status);
+            }
+            Err(crate::api::Unproposed::Unknown(status)) => return Err(status),
+        }
+        if let Some(held) = held {
+            held.begun(attempt.clone());
+        }
         Ok(Response::new(BeginAnswer { attempt, at }))
     }
 
@@ -390,6 +509,8 @@ impl Service for Api {
     async fn pair(&self, request: Request<PairRequest>) -> Result<Response<PairAnswer>, Status> {
         let provider = self.cluster.common().sign_in.clone();
         let console = provider.ok_or_else(no_provider)?.console;
+        let mut held =
+            self.hold::<Pairings>(&request, &PAIRINGS, |pairing| pairing.until.as_ref())?;
         let what = request.into_inner().what;
         if what.as_ref().is_some_and(|what| what.len() > WHAT_LONGEST) {
             return Err(failure::refused(&virtax_machine::proto::OverLimit {
@@ -408,8 +529,11 @@ impl Service for Api {
             tries += 1;
             let pairing = new_id(Kind::Pairing)?;
             let code = random_hex(4)?.to_uppercase();
-            let paired: Result<WaitingPairing, Status> = self
-                .propose(Change::Pair(Pair {
+            if let Some(held) = held.as_mut() {
+                held.proposing(&pairing);
+            }
+            let paired: Result<WaitingPairing, crate::api::Unproposed> = self
+                .propose_known(Change::Pair(Pair {
                     pairing: Some(WaitingPairing {
                         id: pairing.clone(),
                         code: code.clone(),
@@ -423,11 +547,22 @@ impl Service for Api {
                 .await;
             match paired {
                 Ok(_) => {
+                    if let Some(held) = held {
+                        held.begun(pairing.clone());
+                    }
                     let at = format!("{}/approve?code={code}", console.trim_end_matches('/'));
                     return Ok(Response::new(PairAnswer { pairing, code, at }));
                 }
-                Err(status) if status.code() == Code::InvalidArgument && tries < 3 => {}
-                Err(status) => return Err(status),
+                Err(crate::api::Unproposed::Not(status)) => {
+                    if let Some(held) = held.as_mut() {
+                        held.not_proposed();
+                    }
+                    if status.code() == Code::InvalidArgument && tries < 3 {
+                        continue;
+                    }
+                    return Err(status);
+                }
+                Err(crate::api::Unproposed::Unknown(status)) => return Err(status),
             }
         }
     }
@@ -491,6 +626,7 @@ impl Service for Api {
     async fn paired(&self, request: Request<PairedRequest>) -> Result<Response<Session>, Status> {
         crate::given::Given::given(request.get_ref())?;
         let id = request.into_inner().pairing;
+        let _waiting = PAIRED.hold(&id)?;
         let repository = Arc::clone(self.cluster.repository());
         let deadline = tokio::time::Instant::now() + PAIRING_LASTS;
         let taken = taken_once_approved(

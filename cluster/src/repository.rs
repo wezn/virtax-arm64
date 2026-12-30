@@ -445,11 +445,12 @@ impl Repository {
     }
 
     pub fn changes(&self) -> Changes {
-        Changes(
-            self.shared
-                .as_ref()
-                .map(|shared| ReusableBoxFuture::new(heard(shared.agreed()))),
-        )
+        Changes(self.shared.as_ref().map(|shared| {
+            (
+                ReusableBoxFuture::new(heard(shared.agreed())),
+                shared.through(),
+            )
+        }))
     }
 
     /// How many snapshots this node has installed since it started: a change
@@ -489,7 +490,33 @@ async fn heard(mut receiver: crate::agreed::Receiver) -> Heard {
     (receiver.recv().await, receiver)
 }
 
-pub struct Changes(Option<ReusableBoxFuture<'static, Heard>>);
+pub struct Changes(
+    Option<(
+        ReusableBoxFuture<'static, Heard>,
+        tokio::sync::watch::Receiver<Position>,
+    )>,
+);
+
+impl Changes {
+    /// Waits until every change applied up to `upto` is told, whatever kind
+    /// of entry `upto` is: from then each of them is heard without waiting.
+    /// `None` once the node is gone, and never on a repository without a
+    /// state machine. A snapshot installed meanwhile tells none it covers.
+    pub async fn reached(&mut self, upto: Position) -> Option<()> {
+        let (_, through) = self.0.as_mut()?;
+        through.wait_for(|through| *through >= upto).await.ok()?;
+        Some(())
+    }
+
+    /// The next change told, if it is told already: `None` while none is.
+    pub fn told_now(&mut self) -> Option<Option<Result<Agreed, Behind>>> {
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        match Pin::new(self).poll_next(&mut context) {
+            Poll::Ready(next) => Some(next),
+            Poll::Pending => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("this node fell behind by {0} changes; read the state again")]
@@ -499,7 +526,7 @@ impl Stream for Changes {
     type Item = Result<Agreed, Behind>;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let Some(waiting) = &mut self.0 else {
+        let Some((waiting, _)) = &mut self.0 else {
             return Poll::Pending;
         };
         let (next, receiver) = std::task::ready!(waiting.poll(context));

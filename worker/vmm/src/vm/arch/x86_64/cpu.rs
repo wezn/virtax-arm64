@@ -84,14 +84,55 @@ pub const FEATURES: &[Feature] = &[
     },
 ];
 
-fn width(count: u32) -> u32 {
+/// How many bits of an APIC id `count` processors take.
+pub(super) fn width(count: u32) -> u32 {
     32 - count.saturating_sub(1).leading_zeros()
 }
 
+/// What processor `id` of `count` of a machine started here is shown: the
+/// host's features, with every level of its topology (one package of `count`
+/// cores, a thread each).
 pub fn cpuid(kvm: &Kvm, id: u32, count: u32) -> anyhow::Result<CpuId> {
-    let mut cpuid = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
-    place(cpuid.as_mut_slice(), id, count);
-    Ok(cpuid)
+    let supported = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
+    CpuId::from_entries(&shown(supported.as_slice(), id, count))
+        .map_err(|error| anyhow::anyhow!("{error:?}"))
+}
+
+/// What processor `id` of `count` is shown of a host whose KVM supports
+/// `supported`, as [`cpuid`] gives it.
+pub(super) fn shown(supported: &[kvm_cpuid_entry2], id: u32, count: u32) -> Vec<kvm_cpuid_entry2> {
+    let mut entries = with_every_level(supported);
+    place(&mut entries, id, count);
+    entries
+}
+
+/// `supported` with the levels of leaves 0xb and 0x1f that a machine's
+/// topology is said in: its threads (index 0), its cores (1) and the end of
+/// the list (2). KVM lists the first level alone; without the second a
+/// machine has no cores, and its kernel takes each processor for a package
+/// or a thread of its own. A machine restored or given a processor after a
+/// restore keeps the levels it was started with: its saved entries are
+/// placed, not these.
+fn with_every_level(supported: &[kvm_cpuid_entry2]) -> Vec<kvm_cpuid_entry2> {
+    let mut entries = supported.to_vec();
+    for function in [0xb, 0x1f] {
+        let Some(first) = entries
+            .iter()
+            .find(|entry| entry.function == function && entry.index == 0)
+            .copied()
+        else {
+            continue;
+        };
+        for index in 1..=2 {
+            if !entries
+                .iter()
+                .any(|entry| entry.function == function && entry.index == index)
+            {
+                entries.push(kvm_cpuid_entry2 { index, ..first });
+            }
+        }
+    }
+    entries
 }
 
 /// Makes `entries` those of processor `id` of `count`: only where it sits
@@ -110,8 +151,11 @@ pub fn place(entries: &mut [kvm_cpuid_entry2], id: u32, count: u32) {
             4 => {
                 let level = (entry.eax >> 5) & 0x7;
                 let sharing = if level >= 3 { count - 1 } else { 0 };
-                entry.eax =
-                    (entry.eax & 0x3fff) | ((sharing & 0xfff) << 14) | (((count - 1) & 0x3f) << 26);
+                // Bits 31:26 say the cores of the package less one, in six
+                // bits: past 64 processors they say 63, the most they can.
+                entry.eax = (entry.eax & 0x3fff)
+                    | ((sharing & 0xfff) << 14)
+                    | ((count - 1).min(0x3f) << 26);
             }
             0xb | 0x1f => {
                 entry.edx = id;
@@ -350,6 +394,115 @@ mod tests {
         assert_eq!(width(3), 2);
         assert_eq!(width(4), 2);
         assert_eq!(width(5), 3);
+    }
+
+    #[test]
+    fn leaf_four_says_the_cores_of_the_package_up_to_the_most_its_six_bits_hold() {
+        let cores = |count: u32| {
+            let mut entries = vec![kvm_cpuid_entry2 {
+                eax: 3 << 5,
+                ..leaf(4, 0, 1)
+            }];
+            place(&mut entries, 0, count);
+            (entries[0].eax >> 26, (entries[0].eax >> 14) & 0xfff)
+        };
+        assert_eq!(cores(1), (0, 0));
+        assert_eq!(cores(8), (7, 7));
+        assert_eq!(cores(64), (63, 63));
+        for count in [65, 66, 128, 255] {
+            assert_eq!(cores(count), (63, count - 1), "{count} processors");
+        }
+    }
+
+    fn leaf(function: u32, index: u32, flags: u32) -> kvm_cpuid_entry2 {
+        kvm_cpuid_entry2 {
+            function,
+            index,
+            flags,
+            ..Default::default()
+        }
+    }
+
+    /// What KVM lists of the leaves a topology is said in, on an Intel host
+    /// and on an AMD one: leaf 0xb with its first level alone, as both hosts
+    /// the rigs run on list it.
+    fn supported(amd: bool) -> Vec<kvm_cpuid_entry2> {
+        let mut entries = vec![leaf(1, 0, 0), leaf(0xb, 0, 1), leaf(0x8000_0008, 0, 0)];
+        if amd {
+            entries.push(leaf(0x8000_001e, 0, 0));
+        } else {
+            entries.push(kvm_cpuid_entry2 {
+                eax: 3 << 5,
+                ..leaf(4, 0, 1)
+            });
+        }
+        entries
+    }
+
+    /// Where a processor sits, as Linux reads leaf 0xb: the levels in order
+    /// until one of type 0, the threads' shift and the cores' (the package's
+    /// is the last level's), and its APIC id.
+    fn sits(entries: &[kvm_cpuid_entry2]) -> (u32, u32, u32) {
+        let (mut threads, mut cores) = (0, None);
+        let mut apic = 0;
+        for index in 0.. {
+            let Some(level) = entries
+                .iter()
+                .find(|entry| entry.function == 0xb && entry.index == index)
+            else {
+                break;
+            };
+            apic = level.edx;
+            match (level.ecx >> 8) & 0xff {
+                1 => threads = level.eax & 0x1f,
+                2 => cores = Some(level.eax & 0x1f),
+                _ => break,
+            }
+        }
+        let cores = cores.unwrap_or(threads);
+        (
+            apic >> cores,
+            (apic & ((1 << cores) - 1)) >> threads,
+            apic & ((1 << threads) - 1),
+        )
+    }
+
+    #[test]
+    fn a_machine_started_is_one_package_of_as_many_cores_as_processors_a_thread_each() {
+        for amd in [false, true] {
+            for count in [1, 2, 3, 4, 8, 64] {
+                for id in 0..count {
+                    let entries = shown(&supported(amd), id, count);
+                    assert_eq!(
+                        sits(&entries),
+                        (0, id, 0),
+                        "processor {id} of {count} on {}: package, core and thread",
+                        if amd { "AMD" } else { "Intel" }
+                    );
+                    let cores = entries
+                        .iter()
+                        .find(|entry| entry.function == 0xb && entry.index == 1)
+                        .expect("a level of cores");
+                    assert_eq!((cores.ebx, cores.ecx), (count, (2 << 8) | 1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_processor_placed_from_entries_saved_with_one_level_keeps_one_level() {
+        let mut saved = vec![leaf(1, 0, 0), leaf(0xb, 0, 1)];
+        place(&mut saved, 2, 4);
+        assert_eq!(
+            saved.len(),
+            2,
+            "no level is added to what a machine was started with"
+        );
+        assert_eq!(
+            sits(&saved),
+            (2, 0, 0),
+            "as its processors started before were placed"
+        );
     }
 
     #[test]

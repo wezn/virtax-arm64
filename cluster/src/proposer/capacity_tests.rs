@@ -76,8 +76,8 @@ fn memory_in_use_is_recorded_only_when_it_moves_by_more_than_a_little() {
         ..usage(None)
     };
     assert!(
-        capacity_told(&small, None, &Default::default(), "w", &small_usage).is_none(),
-        "1 GiB at the least"
+        capacity_told(&small, None, &Default::default(), "w", &small_usage).is_some(),
+        "a fiftieth of 16 GiB, past which 1 GiB is"
     );
 }
 
@@ -415,4 +415,62 @@ fn a_small_figure_of_a_large_disk_is_recorded_on_its_own_scale_and_cleared_when_
         (None, None, None, None),
         "a worker that no longer tells its disk has it cleared"
     );
+}
+
+/// What a worker that puts memory away lets its machines hold is told from
+/// the fourteenth rules, when it moved, and never below them, where the
+/// record could not keep it and would be told it at every report.
+#[test]
+fn what_a_worker_lets_its_machines_hold_is_told_from_the_fourteenth_rules_when_it_moves() {
+    let said = crate::proto::Usage {
+        memory_kept: Some(100 * GIB),
+        ..usage(None)
+    };
+    let told = |member: &crate::proto::Member, fourteenth| {
+        capacity_told_at(member, None, &Default::default(), "w", &said, fourteenth)
+            .and_then(|capacity| capacity.memory_kept)
+    };
+    assert_eq!(told(&member(None), false), None, "below the fourteenth");
+    assert_eq!(told(&member(None), true), Some(100 * GIB), "from it");
+    let kept = crate::proto::Member {
+        memory_kept: Some(100 * GIB),
+        ..member(None)
+    };
+    assert_eq!(told(&kept, true), None, "once recorded, not again");
+}
+
+/// Whether a worker of `total` bytes whose memory in use moved by `by`
+/// from 1 GiB has it recorded again.
+fn recorded_after(total: u64, by: u64) -> bool {
+    let member = crate::proto::Member {
+        memory_total: Some(total),
+        memory_in_use: Some(GIB),
+        ..member(None)
+    };
+    let usage = crate::proto::Usage {
+        memory_total: total,
+        memory_in_use: Some(GIB + by),
+        ..usage(None)
+    };
+    capacity_told(&member, None, &Default::default(), "w", &usage).is_some()
+}
+
+/// A worker's memory in use is recorded again once it moves by a fiftieth
+/// of the worker's memory, at least 64 MiB and at most 1 GiB; on a worker
+/// of more than 100 GiB, by a hundredth.
+#[test]
+fn memory_in_use_is_recorded_once_it_moves_by_a_fiftieth_of_the_worker_s_memory() {
+    const MIB: u64 = 1 << 20;
+    // 1 GiB: a fiftieth is under 64 MiB, so 64 MiB.
+    assert!(!recorded_after(GIB, 64 * MIB));
+    assert!(recorded_after(GIB, 64 * MIB + 1));
+    // 4 GiB: a fiftieth, some 82 MiB.
+    assert!(!recorded_after(4 * GIB, 4 * GIB / 50));
+    assert!(recorded_after(4 * GIB, 100 * MIB));
+    // 64 GiB: a fiftieth is past 1 GiB, so 1 GiB.
+    assert!(!recorded_after(64 * GIB, GIB));
+    assert!(recorded_after(64 * GIB, GIB + 1));
+    // 512 GiB: a hundredth, as before.
+    assert!(!recorded_after(512 * GIB, 512 * GIB / 100));
+    assert!(recorded_after(512 * GIB, 512 * GIB / 100 + 1));
 }

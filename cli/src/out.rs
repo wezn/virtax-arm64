@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::failure::Failure;
+use crate::failure::{Exit as _, Failure};
 use crate::inert::{InertStream, Kept, inert};
 use crate::json::Json;
 use crate::shown;
@@ -310,12 +310,37 @@ impl Out {
     }
 }
 
+/// Whether a problem vx meets while it writes is said as fields, as
+/// `--json` asks.
+static JSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says problems met while writing as `--json` asks, or not.
+pub fn problems_as_json(json: bool) {
+    JSON.store(json, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn write_out(bytes: &[u8]) {
     let mut stdout = io::stdout().lock();
-    let written = stdout.write_all(bytes).and_then(|()| stdout.flush());
-    if written.is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe) {
+    if let Err(error) = stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        unwritten(&error);
+    }
+}
+
+/// Ends vx when its standard output could not be written: quietly with 0
+/// when its reader has gone away, as `head` does or a socket's peer that
+/// resets; for any other reason, a full disk among them, as a failure that
+/// says why, never as done.
+pub fn unwritten(error: &io::Error) -> ! {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    ) {
         std::process::exit(0);
     }
+    let failure = Failure::unavailable("standard output cannot be written")
+        .detail("error", error.to_string());
+    Out::new(JSON.load(std::sync::atomic::Ordering::Relaxed)).problem(&failure);
+    std::process::exit(i32::from(failure.class.exit()));
 }
 
 pub fn status_line(status: Status, message: &str, stream: Stream) -> String {

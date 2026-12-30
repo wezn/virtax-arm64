@@ -44,6 +44,16 @@ impl PduKind {
         }
     }
 
+    /// Whether a PDU of the kind may carry anything after its header: a
+    /// capsule its data, a data PDU its data, a termination request the
+    /// header that caused it. The others are their header alone.
+    const fn carries_data(self) -> bool {
+        matches!(
+            self,
+            Self::CapsuleCmd | Self::H2cData | Self::C2hData | Self::H2cTermReq | Self::C2hTermReq
+        )
+    }
+
     const fn code(self) -> u8 {
         match self {
             Self::IcReq => 0x00,
@@ -93,6 +103,10 @@ pub enum Protocol {
     Version(u16),
     #[error("digests {0:#x} where none were asked for")]
     Digests(u8),
+    #[error("a data alignment of {0} where the protocol allows at most 31")]
+    Cpda(u8),
+    #[error("a transfer request of no bytes for command {0}")]
+    EmptyR2t(u16),
     #[error("at most {0} bytes of data per PDU, below the least the protocol allows")]
     SmallH2cData(u32),
     #[error("a PDU for command {0}, which is not outstanding")]
@@ -126,6 +140,8 @@ pub enum Protocol {
     },
     #[error("a namespace of {blocks} blocks of 2^{block_shift} bytes, more than can be said")]
     NamespaceSize { blocks: u64, block_shift: u8 },
+    #[error("an active namespace list gave NSID {nsid} after {after}: the list is not ascending")]
+    NamespaceList { after: u32, nsid: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,7 +167,8 @@ impl Header {
         let fits = hlen == kind.header_len()
             && header.plen >= u32::from(header.hlen)
             && (header.pdo == 0 || header.pdo >= header.hlen)
-            && u32::from(header.pdo) <= header.plen;
+            && u32::from(header.pdo) <= header.plen
+            && (kind.carries_data() || (header.plen == u32::from(header.hlen) && header.pdo == 0));
         fits.ok_or(Protocol::BadHeader {
             kind,
             hlen: header.hlen,
@@ -226,6 +243,9 @@ impl IcResp {
         }
         if b[11] != 0 {
             return Err(Protocol::Digests(b[11]));
+        }
+        if b[10] > 31 {
+            return Err(Protocol::Cpda(b[10]));
         }
         let max_h2c_data = le32(b, 12);
         if max_h2c_data < 4096 {
@@ -871,6 +891,80 @@ mod tests {
             cpda,
             max_h2c_data: 131_072,
         }
+    }
+
+    fn header(kind: PduKind, hlen: u8, pdo: u8, plen: u32) -> Result<Header, Protocol> {
+        let mut b = [0u8; COMMON_HEADER];
+        Header {
+            kind,
+            flags: 0,
+            hlen,
+            pdo,
+            plen,
+        }
+        .encode(&mut b);
+        Header::parse(&b)
+    }
+
+    /// A PDU of a kind that carries nothing after its header is that header
+    /// alone: a longer one, or one that says where data would begin, is
+    /// refused, so that nothing after the header is read as the next PDU.
+    #[test]
+    fn a_pdu_that_carries_no_data_is_its_header_alone() {
+        for kind in [PduKind::CapsuleResp, PduKind::R2t] {
+            assert!(header(kind, 24, 0, 24).is_ok(), "{kind:?} alone");
+            assert!(
+                header(kind, 24, 0, 28).is_err(),
+                "{kind:?} with more after it"
+            );
+            assert!(
+                header(kind, 24, 24, 24).is_err(),
+                "{kind:?} saying where data begins"
+            );
+            assert!(
+                header(kind, 24, 24, 28).is_err(),
+                "{kind:?} with data after it"
+            );
+        }
+        assert!(header(PduKind::IcResp, 128, 0, 128).is_ok());
+        assert!(header(PduKind::IcResp, 128, 0, 132).is_err());
+        assert!(header(PduKind::IcResp, 128, 128, 128).is_err());
+        assert!(
+            header(PduKind::C2hData, 24, 0, 24 + 512).is_ok(),
+            "data after a data header"
+        );
+        assert!(
+            header(PduKind::C2hData, 24, 32, 32 + 512).is_ok(),
+            "data from its offset"
+        );
+        assert!(
+            header(PduKind::C2hTermReq, 24, 0, 24 + 128).is_ok(),
+            "a termination request with the header that caused it"
+        );
+    }
+
+    /// The data alignment a target asks for at ICResp is at most 31, as
+    /// NVMe/TCP allows: more is refused, before any PDU is laid out by it.
+    #[test]
+    fn a_data_alignment_past_31_is_refused() {
+        let of = |cpda: u8| {
+            let mut b = [0u8; IC_LEN];
+            Header {
+                kind: PduKind::IcResp,
+                flags: 0,
+                hlen: IC_LEN as u8,
+                pdo: 0,
+                plen: IC_LEN as u32,
+            }
+            .encode(&mut b);
+            b[10] = cpda;
+            b[12..16].copy_from_slice(&131_072u32.to_le_bytes());
+            IcResp::parse(&b)
+        };
+        assert_eq!(of(0).map(|ic| ic.cpda), Ok(0));
+        assert_eq!(of(31).map(|ic| ic.cpda), Ok(31));
+        assert_eq!(of(32), Err(Protocol::Cpda(32)));
+        assert_eq!(of(255), Err(Protocol::Cpda(255)));
     }
 
     /// Each kind's header is as long as NVMe/TCP fixes: a shorter one, whose

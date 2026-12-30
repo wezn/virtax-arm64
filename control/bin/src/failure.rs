@@ -176,6 +176,19 @@ pub fn node_name_too_long(length: usize) -> Status {
     )
 }
 
+/// What a join of a worker at another address than an IPv4 one is told.
+pub const WORKER_AT_AN_IPV4_ADDRESS: &str = "a worker joins at an IPv4 address, as the packet path to its machines is IPv4: neither a host name nor an IPv6 address will do (a control node's may be either)";
+
+/// The refusal of a join of a worker at `at`, which is no IPv4 address.
+pub fn worker_not_at_an_ipv4_address(at: &str) -> Status {
+    failure(
+        Code::InvalidArgument,
+        WORKER_AT_AN_IPV4_ADDRESS,
+        "virtax.cluster.WorkerNotAtAnIpv4Address",
+        &virtax_cluster::proto::WorkerNotAtAnIpv4Address { at: at.to_owned() },
+    )
+}
+
 pub fn refused<F: virtax_cluster::apply::Failure>(failure: &F) -> Status {
     self::failure(F::CLASS.code(), F::REASON, F::NAME, failure)
 }

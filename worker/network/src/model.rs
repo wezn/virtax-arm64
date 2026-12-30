@@ -32,6 +32,18 @@ pub struct Settings {
     /// machines send what is for a port the ingress node has on the host's
     /// public address into that node's namespace, as a caller from outside.
     pub single_node: Option<std::path::PathBuf>,
+    /// Where the last owner of each address this worker saw is kept, so that
+    /// a change of owner while the program was not running is seen at its
+    /// next start, as one while it runs is: the host kernel's tracking of
+    /// the old owner's connections outlives the program. None keeps them in
+    /// memory alone.
+    pub owners: Option<std::path::PathBuf>,
+    /// The programs are an ingress node's of a single node: its machines'
+    /// calls come across from the worker with their own addresses, and the
+    /// programs take such an address only from there
+    /// ([`flags::SINGLE_NODE`](virtax_network_maps::flags::SINGLE_NODE)). A
+    /// worker's are never so.
+    pub single_node_ingress: bool,
 }
 
 /// This host as one of a fabric's tunnel endpoints: the address the fabric
@@ -198,6 +210,11 @@ pub struct Routes {
     /// Every connected network of the cluster, whether or not a net of it
     /// is here.
     pub connected: Vec<ConnectedRoute>,
+    /// Every address a machine of the cluster holds, whatever its phase or
+    /// scope, routed or not (a hibernated or stopped machine has no route):
+    /// the start's sweep of the host's tracking spares them, so that a
+    /// worker's restart takes no machine's connections.
+    pub held: Vec<Ipv4Addr>,
 }
 
 impl Routes {
@@ -219,6 +236,7 @@ impl Routes {
             && self.replies == other.replies
             && self.public == other.public
             && self.connected == other.connected
+            && self.held == other.held
     }
 }
 
@@ -424,6 +442,9 @@ pub struct ReplyRoute {
     pub protocol: Transport,
     pub port: u16,
     pub ingress: Ipv4Addr,
+    /// The public port that points at the machine's port; none when its
+    /// address is IPv6, which no answer leaves under from a worker.
+    pub public: Option<std::net::SocketAddrV4>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

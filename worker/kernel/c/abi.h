@@ -17,14 +17,18 @@
 
 struct virtax_open {
 	char layer[VIRTAX_NAME_SIZE];
+	/* The layer's size, in bytes: a whole number of pages. */
 	u64 size;
 	u32 failure;
 	u32 reserved;
 };
 
 struct virtax_runs {
+	/* The address of the caller's array of `capacity` Pages. */
 	u64 runs;
+	/* How many Pages `runs` has room for (a count of entries). */
 	u64 capacity;
+	/* How many Pages the module wrote to `runs` (a count of entries). */
 	u64 count;
 };
 
@@ -37,6 +41,7 @@ struct virtax_runs {
 
 struct virtax_take {
 	char memory[VIRTAX_NAME_SIZE];
+	/* The memory's size, in bytes, as the module answers it. */
 	u64 size;
 	u32 failure;
 	u32 mode;
@@ -46,8 +51,11 @@ struct virtax_take {
 #define VIRTAX_MEMORY_SEAL _IO(VIRTAX_KIND, 3)
 
 struct virtax_release {
+	/* The first page to give back, as a page's index in the memory (in pages, not bytes). */
 	u64 first;
+	/* How many pages to give back (in pages, not bytes). */
 	u64 count;
+	/* How many pages were given back (in pages, not bytes). */
 	u64 released;
 };
 

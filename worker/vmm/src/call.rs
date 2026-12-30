@@ -58,10 +58,17 @@ impl Decoder for Raw {
     }
 }
 
-/// How often the connection to init is pinged, and how long an answer may
-/// take, so that a connection the machine dropped without a word is found
-/// dead and the next call opens a new one.
+/// How often init is asked whether it is there while its machine runs, and
+/// how long its answer may take, so that a connection the machine dropped
+/// without a word is found dead and the next call opens a new one. Only the
+/// machine's running time counts: while it is held paused, init is not
+/// asked, and its silence is no sign (control/inside: what is open into a
+/// paused machine waits for as long as the pause lasts).
 const PING: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What init is asked to tell that it is there: no init has the method, and
+/// its answer that it has none is the sign, from any build of init.
+const ALIVE: &str = "/virtax.init.Init/Alive";
 
 /// The ask of how the machine's command ends ([`ENDED`]).
 pub const ENDED: &str = "/virtax.init.Init/Ended";
@@ -82,12 +89,12 @@ pub fn on_its_own(method: &str) -> bool {
 /// shares; each opened when first needed, and again after it broke.
 #[derive(Default)]
 pub struct Connections {
-    calls: Option<(u64, Channel)>,
-    ended: Option<(u64, Channel)>,
+    calls: Option<(u64, Watched)>,
+    ended: Option<(u64, Watched)>,
 }
 
 impl Connections {
-    fn kept(&mut self, own: bool) -> &mut Option<(u64, Channel)> {
+    fn kept(&mut self, own: bool) -> &mut Option<(u64, Watched)> {
         match own {
             true => &mut self.ended,
             false => &mut self.calls,
@@ -96,13 +103,14 @@ impl Connections {
 
     /// The connection a call of run `run` is made on, opened by `open` when
     /// there is none for this run.
-    pub fn of(&mut self, own: bool, run: u64, open: impl FnOnce() -> Channel) -> Channel {
+    pub fn of(&mut self, own: bool, run: u64, open: impl FnOnce() -> Watched) -> Channel {
         let kept = self.kept(own);
         match kept {
-            Some((of, channel)) if *of == run => channel.clone(),
+            Some((of, watched)) if *of == run => watched.channel.clone(),
             _ => {
-                let channel = open();
-                *kept = Some((run, channel.clone()));
+                let watched = open();
+                let channel = watched.channel.clone();
+                *kept = Some((run, watched));
                 channel
             }
         }
@@ -120,21 +128,234 @@ impl Connections {
     }
 }
 
-pub fn channel(connector: Connector) -> Channel {
-    Endpoint::from_static("http://machine")
-        .max_frame_size(FRAME)
-        .http2_keep_alive_interval(PING)
-        .keep_alive_timeout(PING)
-        .keep_alive_while_idle(true)
-        .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
+/// A connection to init, with what watches it: the watch ends once this is
+/// let go.
+pub struct Watched {
+    channel: Channel,
+    _watch: tokio_util::sync::DropGuard,
+}
+
+impl Watched {
+    pub fn channel(&self) -> Channel {
+        self.channel.clone()
+    }
+
+    /// A connection kept with no watch, as a test's own to an init it runs.
+    pub fn unwatched(channel: Channel) -> Self {
+        Self {
+            channel,
+            _watch: tokio_util::sync::CancellationToken::new().drop_guard(),
+        }
+    }
+}
+
+/// A machine that is never held paused, for a connection made without one.
+pub fn running() -> tokio::sync::watch::Receiver<bool> {
+    tokio::sync::watch::channel(false).1
+}
+
+/// The connection to init in the machine `connector` reaches, `paused`
+/// saying when its processors are held paused. Every [`PING`] of the
+/// machine's running time init is asked whether it is there; one that does
+/// not answer within [`PING`] while the machine runs has its connection cut,
+/// which ends every call on it, and the next call opens a new one. While the
+/// machine is paused nothing is asked or counted, and what is open on the
+/// connection waits.
+pub fn channel(connector: Connector, paused: tokio::sync::watch::Receiver<bool>) -> Watched {
+    watched(
+        move || {
             let connector = connector.clone();
+            Box::pin(async move { connector.connect_when_listening(PORT).await })
+        },
+        paused,
+    )
+}
+
+/// What opens a connection to init: the vsock in the machine, or a test's
+/// own.
+type Opened<T> = Pin<Box<dyn std::future::Future<Output = std::io::Result<T>> + Send>>;
+
+/// [`channel`] over connections `connect` opens.
+fn watched<T>(
+    connect: impl Fn() -> Opened<T> + Clone + Send + 'static,
+    paused: tokio::sync::watch::Receiver<bool>,
+) -> Watched
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let current = std::sync::Arc::new(std::sync::Mutex::new(Current::default()));
+    let opening = std::sync::Arc::clone(&current);
+    let channel = Endpoint::from_static("http://machine")
+        .max_frame_size(FRAME)
+        .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
+            let connect = connect.clone();
+            let opening = std::sync::Arc::clone(&opening);
             async move {
-                connector
-                    .connect_when_listening(PORT)
-                    .await
-                    .map(TokioIo::new)
+                let stream = connect().await?;
+                let cut = tokio_util::sync::CancellationToken::new();
+                *lock(&opening) = Current {
+                    cut: Some(cut.clone()),
+                };
+                Ok::<_, std::io::Error>(TokioIo::new(Cuttable::new(stream, cut)))
             }
-        }))
+        }));
+    let retired = tokio_util::sync::CancellationToken::new();
+    tokio::spawn(watch(channel.clone(), paused, current, retired.clone()));
+    Watched {
+        channel,
+        _watch: retired.drop_guard(),
+    }
+}
+
+/// The connection the channel has now, to be cut when init is silent.
+#[derive(Default)]
+struct Current {
+    cut: Option<tokio_util::sync::CancellationToken>,
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Asks init whether it is there every [`PING`] of the machine's running
+/// time, and cuts the connection it has when it does not answer within
+/// [`PING`] while the machine runs; until `retired`.
+async fn watch(
+    channel: Channel,
+    mut paused: tokio::sync::watch::Receiver<bool>,
+    current: std::sync::Arc<std::sync::Mutex<Current>>,
+    retired: tokio_util::sync::CancellationToken,
+) {
+    // Whether the machine's pauses can still change: they cannot once its
+    // vmm let go of the machine, and the connection is retired then anyway.
+    let mut followed = true;
+    loop {
+        // PING of running time: begun again at every pause.
+        let ran = loop {
+            while followed && *paused.borrow_and_update() {
+                tokio::select! {
+                    () = retired.cancelled() => return,
+                    changed = paused.changed() => followed = changed.is_ok(),
+                }
+            }
+            tokio::select! {
+                () = retired.cancelled() => return,
+                () = tokio::time::sleep(PING) => break true,
+                changed = paused.changed(), if followed => followed = changed.is_ok(),
+            }
+        };
+        let now = lock(&current).cut.clone();
+        let cut = match (ran, now) {
+            (true, Some(cut)) if !cut.is_cancelled() => cut,
+            _ => continue,
+        };
+        tokio::select! {
+            () = retired.cancelled() => return,
+            answered = tokio::time::timeout(PING, alive(channel.clone())) => {
+                if answered.is_err() && !*paused.borrow() {
+                    tracing::info!("init has not answered for {PING:?} while its machine runs: its connection is cut, and the next call opens a new one");
+                    cut.cancel();
+                }
+            }
+            // A pause begun while init was asked: its answer is no sign.
+            changed = paused.changed(), if followed => followed = changed.is_ok(),
+        }
+    }
+}
+
+/// Asks init a method none has: any answer is a sign that it is there. The
+/// ask is a stream of its own on the connection, so this relies on init
+/// setting no limit on the streams it takes at once (it sets none, nor does
+/// tonic's server by default): were one set, a machine with that many calls
+/// open would have its ask wait behind them, and its connection cut for a
+/// silence that is only its being busy.
+async fn alive(channel: Channel) {
+    let mut grpc = tonic::client::Grpc::new(channel);
+    if grpc.ready().await.is_err() {
+        return;
+    }
+    let _ = grpc
+        .unary(
+            tonic::Request::new(Bytes::new()),
+            PathAndQuery::from_static(ALIVE),
+            Raw,
+        )
+        .await;
+}
+
+/// A connection that ends at once, its reads and writes failing, when its
+/// cut is cancelled.
+struct Cuttable<T> {
+    inner: T,
+    cut: tokio_util::sync::CancellationToken,
+    waiting: Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+}
+
+impl<T> Cuttable<T> {
+    fn new(inner: T, cut: tokio_util::sync::CancellationToken) -> Self {
+        let waiting = Box::pin(cut.clone().cancelled_owned());
+        Self {
+            inner,
+            cut,
+            waiting,
+        }
+    }
+
+    fn cut(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        self.cut.is_cancelled() || std::future::Future::poll(self.waiting.as_mut(), cx).is_ready()
+    }
+}
+
+fn severed() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        "init did not answer while its machine ran",
+    )
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Cuttable<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.cut(cx) {
+            return std::task::Poll::Ready(Err(severed()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Cuttable<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.cut(cx) {
+            return std::task::Poll::Ready(Err(severed()));
+        }
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.cut(cx) {
+            return std::task::Poll::Ready(Err(severed()));
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 fn method(named: &str) -> Result<PathAndQuery, Status> {
@@ -282,7 +503,7 @@ mod tests {
         let opened = std::cell::Cell::new(0);
         let open = || {
             opened.set(opened.get() + 1);
-            Endpoint::from_static("http://machine").connect_lazy()
+            Watched::unwatched(Endpoint::from_static("http://machine").connect_lazy())
         };
         let mut connections = Connections::default();
         connections.of(on_its_own("/virtax.init.Init/Exec"), 1, open);
@@ -328,7 +549,7 @@ mod tests {
         }
     }
 
-    struct Long(usize);
+    pub(super) struct Long(pub(super) usize);
 
     #[tonic::async_trait]
     impl virtax_init_proto::init::root_server::Root for Long {
@@ -376,7 +597,11 @@ mod tests {
             .expect("an in-memory connection")
     }
 
-    async fn asked(channel: Channel, method: &str, said: Vec<u8>) -> Result<Vec<u8>, Status> {
+    pub(super) async fn asked(
+        channel: Channel,
+        method: &str,
+        said: Vec<u8>,
+    ) -> Result<Vec<u8>, Status> {
         let request = CallRequest {
             method: method.into(),
             said: Some(Characters { bytes: said }),
@@ -547,5 +772,193 @@ mod tests {
             answer.expect("a stream that ends is a whole write");
         }
         assert_eq!(*writes.0.lock().unwrap(), ["whole"]);
+    }
+}
+
+#[cfg(test)]
+mod paused_tests {
+    //! Issue 2446: what is open into a machine waits while it is paused; the
+    //! connection's watch still finds an init that is silent while its
+    //! machine runs.
+
+    use super::*;
+
+    /// Init in memory, behind an IO that stands still, neither reading nor
+    /// writing, while `frozen` says so: as a paused machine's init does.
+    struct Frozen {
+        inner: tokio::io::DuplexStream,
+        frozen: tokio::sync::watch::Receiver<bool>,
+        thawed: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+    }
+
+    impl Frozen {
+        fn still(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+            if !*self.frozen.borrow() {
+                self.thawed = None;
+                return false;
+            }
+            let thawed = self.thawed.get_or_insert_with(|| {
+                let mut frozen = self.frozen.clone();
+                Box::pin(async move {
+                    let _ = frozen.wait_for(|frozen| !frozen).await;
+                })
+            });
+            match thawed.as_mut().poll(cx) {
+                std::task::Poll::Ready(()) => {
+                    self.thawed = None;
+                    false
+                }
+                std::task::Poll::Pending => true,
+            }
+        }
+    }
+
+    impl tonic::transport::server::Connected for Frozen {
+        type ConnectInfo = ();
+
+        fn connect_info(&self) -> Self::ConnectInfo {}
+    }
+
+    impl tokio::io::AsyncRead for Frozen {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.still(cx) {
+                return std::task::Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Frozen {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.still(cx) {
+                return std::task::Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.still(cx) {
+                return std::task::Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// A machine's connection to its init in memory: `freeze` stops init,
+    /// `pause` says the machine is held paused.
+    struct Machine {
+        watched: Watched,
+        freeze: tokio::sync::watch::Sender<bool>,
+        pause: tokio::sync::watch::Sender<bool>,
+    }
+
+    fn machine() -> Machine {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let freeze = tokio::sync::watch::Sender::new(false);
+        let theirs = Frozen {
+            inner: theirs,
+            frozen: freeze.subscribe(),
+            thawed: None,
+        };
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(virtax_init_proto::init::root_server::RootServer::new(
+                    tests::Long(3),
+                ))
+                .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(theirs))),
+        );
+        let ours = std::sync::Arc::new(std::sync::Mutex::new(Some(ours)));
+        let pause = tokio::sync::watch::Sender::new(false);
+        let watched = watched(
+            move || {
+                let taken = lock(&ours).take();
+                Box::pin(async move {
+                    taken.ok_or_else(|| std::io::Error::other("one connection only"))
+                })
+            },
+            pause.subscribe(),
+        );
+        Machine {
+            watched,
+            freeze,
+            pause,
+        }
+    }
+
+    async fn which(channel: Channel) -> Result<Vec<u8>, Status> {
+        use prost::Message;
+        tests::asked(
+            channel,
+            "/virtax.init.Root/Which",
+            virtax_init_proto::init::WhichRequest {}.encode_to_vec(),
+        )
+        .await
+    }
+
+    /// The bound was a ping every 5 s answered within 5 s: a call open across
+    /// a pause six times as long waits, and is answered after the resume.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_open_across_a_pause_longer_than_the_bound_is_answered_after_the_resume() {
+        let machine = machine();
+        let first = which(machine.watched.channel())
+            .await
+            .expect("init answers");
+        machine.pause.send_replace(true);
+        machine.freeze.send_replace(true);
+        let open = tokio::spawn(which(machine.watched.channel()));
+        tokio::time::sleep(PING * 6).await;
+        assert!(
+            !open.is_finished(),
+            "the call waits while the machine is paused"
+        );
+        machine.freeze.send_replace(false);
+        machine.pause.send_replace(false);
+        let answered = open
+            .await
+            .expect("the call ends")
+            .expect("answered after the resume");
+        assert_eq!(answered, first);
+        assert_eq!(
+            which(machine.watched.channel())
+                .await
+                .expect("the connection is kept"),
+            first
+        );
+    }
+
+    /// An init that does not answer while its machine runs still has its
+    /// connection cut, and the call on it ends.
+    #[tokio::test(start_paused = true)]
+    async fn an_init_silent_while_its_machine_runs_has_its_connection_cut() {
+        let machine = machine();
+        which(machine.watched.channel())
+            .await
+            .expect("init answers");
+        machine.freeze.send_replace(true);
+        let open = tokio::spawn(which(machine.watched.channel()));
+        tokio::time::sleep(PING * 3).await;
+        assert!(
+            open.is_finished(),
+            "cut within twice the bound of running time"
+        );
+        assert!(open.await.expect("the call ends").is_err());
     }
 }

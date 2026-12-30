@@ -18,7 +18,7 @@ use tonic::transport::Channel;
 use virtax_init_proto::init::init_client::InitClient;
 use virtax_init_proto::init::{EndedRequest, ExecRequest};
 use virtax_program::testing::Running;
-use virtax_vmm::call::{Connections, ENDED, on_its_own};
+use virtax_vmm::call::{Connections, ENDED, Watched, on_its_own};
 
 const EXEC: &str = "/virtax.init.Init/Exec";
 
@@ -192,7 +192,7 @@ async fn a_command_writing_nothing_runs_on_in_a_machine_carried_on_while_its_end
     let way = assets.directory.path().join("vmm");
     let (carry, mut reached) = way_to(assets.directory.path().join("channel"), way.clone());
     let mut connections = Connections::default();
-    let open = || virtax_guest_program::unix_channel(&way);
+    let open = || Watched::unwatched(virtax_guest_program::unix_channel(&way));
     let pid = assets.directory.path().join("pid");
     let (send, receive) = mpsc::channel(4);
     send.send(ExecRequest {
@@ -248,7 +248,7 @@ async fn the_ask_of_how_the_command_ends_is_answered_again_on_a_new_connection_a
     let way = assets.directory.path().join("vmm");
     let (carry, mut reached) = way_to(assets.directory.path().join("channel"), way.clone());
     let mut connections = Connections::default();
-    let open = || virtax_guest_program::unix_channel(&way);
+    let open = || Watched::unwatched(virtax_guest_program::unix_channel(&way));
     let ask = |channel: Channel| async move {
         tokio::time::timeout(
             ASK_WAITS + Duration::from_secs(10),

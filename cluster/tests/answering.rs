@@ -503,8 +503,13 @@ async fn a_follower_that_stops_answering_while_the_leader_waits_is_brought_up_to
         let noticed = || {
             said.lines("the leader cannot bring a node up to date", fronts[lost]) > 0
         };
-        while !noticed() && watching.elapsed() < SOON {
+        // The lag is read at least once: a leader that says so before the
+        // first read still counts how far behind the node is.
+        loop {
             most_behind = most_behind.max(lag_of(&nodes[leader].cluster, lost_id));
+            if noticed() || watching.elapsed() >= SOON {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let shown = noticed();
@@ -601,6 +606,7 @@ async fn a_worker_that_stops_answering_while_its_one_control_node_waits_is_broug
         let control = up(&common, 0, control_at, keep.path()).await;
         let worker = learner(&common, front, back, keep.path()).await;
         propose(&control.cluster, network("net-first")).await;
+        agreed_on(&control.cluster, worker_joined_at(front)).await;
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
@@ -975,4 +981,35 @@ async fn a_follower_that_answers_heartbeats_and_no_change_is_said_once_not_to_fo
     })
     .await
     .expect("the test finishes within two minutes");
+}
+
+/// worker-0's join at `at`, as control's join puts it in the record before
+/// it makes it a learner of the raft: the leader keeps its raft's learners
+/// to the record's members, so a learner no member names is taken out.
+fn worker_joined_at(at: std::net::Ipv4Addr) -> virtax_cluster::proto::Change {
+    virtax_cluster::proto::Change {
+        change: Some(virtax_cluster::proto::change::Change::Join(
+            virtax_cluster::proto::JoinNode {
+                name: String::from("worker-0"),
+                at: at.to_string(),
+                kind: virtax_cluster::proto::NodeKind::Worker as i32,
+                applies: Some(virtax_cluster::APPLIES),
+                has: Some(virtax_machine::proto::Has {
+                    architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                    interrupt_controllers: Vec::new(),
+                }),
+            },
+        )),
+    }
+}
+
+/// Proposes `change` on `cluster` until it is agreed.
+async fn agreed_on(cluster: &virtax_cluster::Cluster, change: virtax_cluster::proto::Change) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while cluster.proposer().propose(change.clone()).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the join is agreed in time");
 }

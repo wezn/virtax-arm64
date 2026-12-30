@@ -691,7 +691,8 @@ fn a_hand_in_over_pages_whose_batch_fails_gives_each_slot_back_once() {
     handed_in_part(&storage, &name, &whole);
     control
         .put_away(Some(&file.host()), Some(Bytes(4 * MIB)))
-        .expect("the test machine can do this");
+        .expect("the test machine can do this")
+        .expect("the file is on a disk");
     wait_put_away(&control, 2 * MIB);
     let held = crate::away::HeldWriteback::held();
     let at_hold = control.held().expect("the test machine can do this");
@@ -702,7 +703,8 @@ fn a_hand_in_over_pages_whose_batch_fails_gives_each_slot_back_once() {
     );
     control
         .put_away(Some(&file.host()), Some(Bytes(2 * size)))
-        .expect("the test machine can do this");
+        .expect("the test machine can do this")
+        .expect("the file is on a disk");
     let other: Vec<u8> = whole.iter().map(|byte| !byte).collect();
     let incoming = storage
         .incoming(&name)
@@ -788,11 +790,13 @@ fn handed_in_part(storage: &Storage, name: &MemoryLayerName, bytes: &[u8]) {
 fn put_away_until(control: &Control, file: &crate::away::File, at_least: u64) {
     control
         .put_away(Some(&file.host()), Some(Bytes(4 * MIB)))
-        .expect("the test machine can do this");
+        .expect("the test machine can do this")
+        .expect("the file is on a disk");
     wait_put_away(control, at_least);
     control
         .put_away(Some(&file.host()), Some(Bytes(64 * MIB)))
-        .expect("the test machine can do this");
+        .expect("the test machine can do this")
+        .expect("the file is on a disk");
 }
 
 fn wait_put_away(control: &Control, at_least: u64) {

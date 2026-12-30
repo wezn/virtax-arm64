@@ -281,3 +281,253 @@ async fn a_machine_captured_two_hundred_times_with_its_newest_point_kept_stays_s
     );
     bench.end().await;
 }
+
+/// Stops `machine` and takes it out of the record, as a person removing it
+/// does.
+async fn gone(bench: &Bench, machine: &str) {
+    want(
+        &bench.local,
+        Want::Want {
+            machine: machine.into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of(machine, Phase::Stopped)).await;
+    want(
+        &bench.local,
+        Want::Remove {
+            machine: machine.into(),
+        },
+    )
+    .await;
+}
+
+/// A line of machines started from points: `generations` times, the newest
+/// machine is captured and the next one started from that point, the point
+/// before taken out, and, unless `before_kept`, the machine before the newest
+/// stopped and taken out, so that only the newest parent point names what
+/// lies under the newest machine; when `to_half`, it ends once the newest
+/// machine's region is past half the most a region may have, or a merge
+/// came. Answers the newest machine, its parent point, and the most layers
+/// a region of the line came to.
+async fn line(
+    bench: &Bench,
+    prefix: &str,
+    generations: usize,
+    before_kept: bool,
+    to_half: bool,
+) -> (String, String, usize) {
+    let merged = merges(bench);
+    let first = format!("{prefix}-m0");
+    bench.create(&first, "10.64.0.3").await;
+    want(&bench.local, phase_of(&first, Phase::Running)).await;
+    let (mut newest, mut parent, mut deepest) = (first, None::<String>, 0);
+    let mut older: Option<String> = None;
+    for generation in 1..=generations {
+        let point = format!("{prefix}-p{generation}");
+        captured(bench, &newest, &point).await;
+        let next = format!("{prefix}-m{generation}");
+        want(
+            &bench.local,
+            Want::CarryOn {
+                point: point.as_str().into(),
+                machine: next.as_str().into(),
+            },
+        )
+        .await;
+        want(&bench.local, phase_of(&next, Phase::Running)).await;
+        if let Some(before) = parent.replace(point) {
+            removed(bench, &before);
+        }
+        let before = std::mem::replace(&mut newest, next);
+        match before_kept {
+            false => gone(bench, &before).await,
+            true => {
+                if let Some(older) = older.replace(before) {
+                    gone(bench, &older).await;
+                }
+            }
+        }
+        let depth = layers_of(bench, &newest).len();
+        deepest = deepest.max(depth);
+        if to_half && (depth > super::super::MOST_LAYERS / 2 || merges(bench) > merged) {
+            break;
+        }
+    }
+    (newest, parent.unwrap_or_default(), deepest)
+}
+
+/// A line of seventy machines started from points, each one's machine before
+/// and point before taken out: the parent point, a point of another machine,
+/// holds its layers back only to half the most a region may have, so the
+/// layers are merged past it, no capture is refused, and no region of the
+/// line comes to the most.
+#[tokio::test]
+async fn a_line_of_machines_started_from_points_is_merged_past_half_and_never_reaches_the_most() {
+    let bench = Bench::new().await;
+    let (_, _, deepest) = line(&bench, "l", 70, false, false).await;
+    assert!(
+        deepest < super::super::MOST_LAYERS,
+        "no region of the line reaches the most a region may have: {deepest}"
+    );
+    assert!(merges(&bench) > 0, "the line was made short");
+    bench.end().await;
+}
+
+/// The same line with the machine before the newest still there: its region
+/// has the layers under the newest, and those are not merged away.
+#[tokio::test]
+async fn a_line_whose_machine_before_is_kept_keeps_the_layers_that_machine_has() {
+    let bench = Bench::new().await;
+    let generations = super::super::MOST_LAYERS / 2 + 4;
+    let before_any = merges(&bench);
+    let (newest, _, deepest) = line(&bench, "k", generations, true, false).await;
+    assert!(
+        deepest > super::super::MOST_LAYERS / 2,
+        "nothing of a line whose machine before is kept is merged: it grows as before ({deepest})"
+    );
+    let before = format!("k-m{}", generations - 1);
+    let theirs = layers_of(&bench, &before);
+    // A merge is tried as the newest machine is frozen again, and lands
+    // beside everything else: it is captured once more and watched long
+    // enough for one to land if one were to.
+    captured(&bench, &newest, "k-last").await;
+    let watched = std::time::Instant::now();
+    while watched.elapsed() < Duration::from_secs(10) {
+        let mine = layers_of(&bench, &newest);
+        for layer in &theirs[..theirs.len() - 1] {
+            assert!(
+                mine.contains(layer),
+                "{layer}, which the machine before has, is not merged away: {mine:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(merges(&bench), before_any, "no merge was made");
+    bench.end().await;
+}
+
+/// Past the merge, the parent point of the line names the layers it had,
+/// each whole in the pool, and a machine started from it is made over them.
+#[tokio::test]
+async fn a_machine_started_from_a_line_s_parent_point_after_the_merge_gets_the_point_s_memory() {
+    let bench = Bench::new().await;
+    let before = merges(&bench);
+    let (newest, parent, _) = line(&bench, "s", super::super::MOST_LAYERS, false, true).await;
+    merged_since(&bench, &newest, before).await;
+    let named: Vec<MemoryLayerName> = bench.local.state().points[&PointId::from(parent.as_str())]
+        .memory()
+        .cloned()
+        .collect();
+    let region = layers_of(&bench, &newest);
+    assert!(
+        named.iter().any(|layer| !region.contains(layer)),
+        "the newest machine went over to the merged layer: {region:?}"
+    );
+    for layer in &named {
+        assert!(
+            bench
+                .local
+                .state()
+                .memory
+                .get(layer)
+                .is_some_and(|found| found.whole),
+            "{layer} stays whole in the pool while the point names it"
+        );
+    }
+    want(
+        &bench.local,
+        Want::CarryOn {
+            point: parent.as_str().into(),
+            machine: "s-again".into(),
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("s-again", Phase::Running)).await;
+    let carried = layers_of(&bench, "s-again");
+    assert_eq!(
+        carried[..carried.len() - 1],
+        named[..],
+        "the machine started from the point is made over the point's own layers"
+    );
+    bench.end().await;
+}
+
+/// A machine deep in such a line, wanted hibernated, hibernates: its memory
+/// is frozen once more, as a region short of the most may be.
+#[tokio::test]
+async fn a_machine_deep_in_a_line_of_points_hibernates() {
+    let bench = Bench::new().await;
+    let (newest, _, _) = line(&bench, "h", super::super::MOST_LAYERS + 2, false, false).await;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: newest.as_str().into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(
+        &bench.local,
+        Want::Wait {
+            on: Awaited::Phase {
+                machine: newest.as_str().into(),
+                phase: Phase::Hibernated,
+            },
+            seconds: 60,
+        },
+    )
+    .await;
+    bench.end().await;
+}
+
+/// A machine started from a point of another takes nothing from the machine
+/// the point was captured from: that one runs on, on its worker, at its own
+/// address, and the worker points none of its addresses anywhere else and
+/// asks no worker to forget its connections. (The copy's address is the
+/// cluster's to give: the worker's own control here copies the point's.)
+#[tokio::test]
+async fn a_machine_carried_on_from_a_point_takes_nothing_from_the_machine_it_was_captured_from() {
+    let bench = Bench::new().await;
+    bench.create("m-fork-src", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-fork-src", Phase::Running)).await;
+    let address = |bench: &Bench, machine: &str| {
+        bench.local.state().machines[&MachineId::from(machine)]
+            .shape
+            .nets
+            .iter()
+            .map(|net| net.address.clone())
+            .collect::<Vec<_>>()
+    };
+    let before = crate::work::redirect::flips::of("m-fork-src");
+    let _ = captured(&bench, "m-fork-src", "p-fork").await;
+    want(
+        &bench.local,
+        Want::CarryOn {
+            point: "p-fork".into(),
+            machine: "n-fork-copy".into(),
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("n-fork-copy", Phase::Running)).await;
+    let state = bench.local.state();
+    let source = &state.machines[&MachineId::from("m-fork-src")];
+    assert_eq!(source.phase, Phase::Running, "the first machine runs on");
+    assert_eq!(
+        source.on.as_ref(),
+        Some(bench.local.node()),
+        "on its worker"
+    );
+    assert_eq!(
+        address(&bench, "m-fork-src"),
+        ["10.64.0.3"],
+        "at its own address"
+    );
+    assert_eq!(
+        crate::work::redirect::flips::of("m-fork-src"),
+        before,
+        "nothing of the first machine is pointed elsewhere or forgotten"
+    );
+    bench.end().await;
+}

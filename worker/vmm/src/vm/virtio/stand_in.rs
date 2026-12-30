@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 
 use anyhow::Context;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Address, Bytes, GuestMemoryMmap};
+use vm_memory::{Address, Bytes, GuestMemoryBackend, GuestMemoryMmap};
 
 use super::ring::{self, Stop};
 use super::{Activation, Active, Backend, Ending, Interrupt, Position, Positions, VERSION_1};
@@ -297,9 +297,21 @@ fn answer(
     else {
         return 0;
     };
-    let at = last
+    // Its last byte, only where the whole of the part lies in the guest's
+    // memory: a part whose end wraps past the top of the address space, or
+    // runs off the memory, is no part to answer in.
+    let Some(at) = last
         .addr()
-        .unchecked_add(u64::from(last.len().saturating_sub(1)));
+        .checked_add(u64::from(last.len() - 1))
+        .filter(|_| {
+            memory.check_range(
+                last.addr(),
+                usize::try_from(last.len()).unwrap_or(usize::MAX),
+            )
+        })
+    else {
+        return 0;
+    };
     match memory.write_obj(said, at) {
         Ok(()) => 1,
         Err(_) => 0,
@@ -456,5 +468,33 @@ mod tests {
     #[test]
     fn nothing_stands_in_for_a_device_of_another_kind() {
         assert!(StandIn::of(&device(saved::Kind::Vsock, 3, 0)).is_err());
+    }
+
+    #[test]
+    fn a_stand_in_answers_only_in_a_part_wholly_in_the_guest_s_memory() {
+        use vm_memory::GuestAddress;
+        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        memory.write_slice(&[0xff; 0x20], GuestAddress(0)).unwrap();
+        let writes = virtio_bindings::virtio_ring::VRING_DESC_F_WRITE as u16;
+        let part =
+            |at: u64, len: u32| virtio_queue::desc::split::Descriptor::new(at, len, writes, 0);
+        assert_eq!(
+            answer(&memory, Role::Answers, &[part(u64::MAX - 0xe, 0x20)]),
+            0,
+            "a part whose end wraps is no part to answer in"
+        );
+        assert_eq!(
+            answer(&memory, Role::Answers, &[part(0x1_fff0, 0x20)]),
+            0,
+            "nor one off the memory"
+        );
+        let mut low = [0u8; 0x20];
+        memory.read_slice(&mut low, GuestAddress(0)).unwrap();
+        assert_eq!(
+            low, [0xff; 0x20],
+            "nothing is written where a wrapped sum would land"
+        );
+        assert_eq!(answer(&memory, Role::Answers, &[part(0x1000, 4)]), 1);
+        assert_eq!(memory.read_obj::<u8>(GuestAddress(0x1003)).unwrap(), DONE);
     }
 }

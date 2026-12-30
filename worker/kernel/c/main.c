@@ -1,8 +1,14 @@
 #include <linux/init.h>
 #include <linux/module.h>
+#include <linux/random.h>
 
 #include "abi.h"
 #include "virtax.h"
+
+u64 virtax_random(void)
+{
+	return get_random_u64();
+}
 
 /*
  * Read only: says to the worker that this module copies to and from its

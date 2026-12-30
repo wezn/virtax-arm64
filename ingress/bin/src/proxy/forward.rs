@@ -10,7 +10,7 @@ use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::uri::Authority;
 use http::{Request, Response, StatusCode, Uri, Version};
-use http_body_util::combinators::BoxBody;
+use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
@@ -25,7 +25,10 @@ use super::standing::{Current, Holds, OwnStanding, Standing};
 use super::wake::Wakes;
 use crate::state::{DnsName, Learned, Served};
 
-type Body = BoxBody<Bytes, hyper::Error>;
+type Body = UnsyncBoxBody<Bytes, Failed>;
+
+/// Why a response's body ended before its machine had sent all of it.
+type Failed = Box<dyn std::error::Error + Send + Sync>;
 
 /// How much a caller may send on one stream, and on the whole connection,
 /// before the node says it has taken it: large from the first byte, so that a
@@ -38,6 +41,13 @@ const CONSOLES: &str = "consoles";
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+/// The browser this node says a request to the console is from, and what
+/// it says of it: the console hands both on to a control node, which
+/// believes the browser by them alone.
+const BROWSER: HeaderName = HeaderName::from_static("virtax-browser");
+const BROWSER_VOUCH: HeaderName = HeaderName::from_static("virtax-browser-vouch");
+/// The console's own peer, which the console alone says to control.
+const BROWSER_VIA: HeaderName = HeaderName::from_static("virtax-browser-via");
 const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
 const HOP_BY_HOP: [HeaderName; 6] = [
@@ -73,6 +83,9 @@ pub struct Forwarding {
     caller: IpAddr,
     name: DnsName,
     client: Client<Connector, Incoming>,
+    /// The connection's place in the node's count, which a stream it is
+    /// upgraded to keeps.
+    admitted: super::bounds::Admitted,
 }
 
 #[derive(Clone)]
@@ -94,6 +107,7 @@ impl Forwarding {
         preface: Preface,
         caller: IpAddr,
         name: DnsName,
+        admitted: super::bounds::Admitted,
     ) -> Self {
         let controls = match &to {
             Upstream::Machine { .. } => None,
@@ -108,6 +122,7 @@ impl Forwarding {
             caller: caller.to_canonical(),
             name,
             client,
+            admitted,
         }
     }
 
@@ -132,12 +147,14 @@ impl Forwarding {
                         false => return unanswered(Gone::AnotherName),
                     },
                 };
-                // A stream upgraded for another name than the connection's,
-                // one its host's wildcard covers, holds to that name: it ends
-                // once that name is no longer this host's, or no longer lets
-                // the caller in, as the connection does for its own.
-                let holding = match (&upgrading, &asking) {
-                    (Upgrading::Yes, Some(asking)) if asking.name != self.name => Standing::new(
+                // A request for another name than the connection's, one its
+                // host's wildcard covers, holds to that name, its stream once
+                // upgraded and its response's body alike: they end once that
+                // name is no longer this host's, or no longer lets the caller
+                // in, as the connection does for its own; an upgraded stream
+                // ends too once the host is pointed elsewhere.
+                let holding = match &asking {
+                    Some(asking) if asking.name != self.name => Standing::new(
                         self.learned.clone(),
                         asking.name.clone(),
                         self.caller,
@@ -197,6 +214,9 @@ impl Forwarding {
             }
         };
         strip(&mut parts.headers, upgrading);
+        if parts.version == Version::HTTP_2 {
+            join_cookies(&mut parts.headers);
+        }
         if let Some(host) = host {
             parts.headers.insert(header::HOST, host);
         }
@@ -214,6 +234,17 @@ impl Forwarding {
         parts
             .headers
             .insert(X_FORWARDED_PROTO, HeaderValue::from_static("https"));
+        // Only this node names the browser to the console, never the caller.
+        parts.headers.remove(BROWSER);
+        parts.headers.remove(BROWSER_VOUCH);
+        parts.headers.remove(BROWSER_VIA);
+        if let Upstream::Console(controls, _) = &self.to
+            && let Some(vouch) = controls.vouch()
+        {
+            let (browser, said) = vouched_browser(vouch, self.caller);
+            parts.headers.insert(BROWSER, browser);
+            parts.headers.insert(BROWSER_VOUCH, said);
+        }
         parts.uri = upstream(&at, &parts.uri);
         parts.version = Version::HTTP_11;
         let mut response = match self.client.request(Request::from_parts(parts, body)).await {
@@ -226,14 +257,33 @@ impl Forwarding {
                 });
             }
         };
-        match (downstream, response.status()) {
-            (Some(downstream), StatusCode::SWITCHING_PROTOCOLS) => {
+        let for_another = match &sent {
+            Sent::Machine(Some(asking)) => asking.name != self.name,
+            Sent::Machine(None) | Sent::Console(_) => false,
+        };
+        match (downstream, response.status(), held) {
+            (Some(downstream), StatusCode::SWITCHING_PROTOCOLS, held) => {
                 let upstream = hyper::upgrade::on(&mut response);
-                tokio::spawn(join(downstream, upstream, held));
+                // The stream holds the connection's place in the node's
+                // count for as long as it is open.
+                tokio::spawn(join(downstream, upstream, held, self.admitted.clone()));
+            }
+            // A response for another name is answered as one for the
+            // connection's own: to its end by the machine it went to, also
+            // when the host is pointed elsewhere meanwhile, and ended once
+            // that name is no longer the host's, or no longer lets the
+            // caller in.
+            (_, _, Some(watch)) if for_another => {
+                strip(response.headers_mut(), Upgrading::No);
+                let watch = match watch {
+                    Watch::Host(holding, _) => Watch::Host(holding, Holds::Host),
+                    own @ Watch::Own(_) => own,
+                };
+                return response.map(|body| HeldBody::new(body, watch).boxed_unsync());
             }
             _ => strip(response.headers_mut(), Upgrading::No),
         }
-        response.map(BodyExt::boxed)
+        response.map(|body| body.map_err(Failed::from).boxed_unsync())
     }
 }
 
@@ -344,8 +394,13 @@ where
         Upstream::Console(_, own) => Watch::Own(own.clone()),
     };
     let forwarding = Arc::new(forwarding);
+    // A request is under way from its head until its response's last byte;
+    // the connection is closed after a while with none.
+    let under = super::bounds::UnderWay::new();
+    let counting = under.clone();
     let service = hyper::service::service_fn(move |request| {
         let forwarding = Arc::clone(&forwarding);
+        let answering = counting.begin();
         async move {
             let started = std::time::Instant::now();
             let upstream = match forwarding.to {
@@ -354,7 +409,10 @@ where
             };
             let response = forwarding.pass(request).await;
             crate::metered::http_forwarded(upstream, response.status().as_u16(), started);
-            Ok::<_, Infallible>(response)
+            Ok::<_, Infallible>(response.map(|body| Counted {
+                body,
+                answering: Some(answering),
+            }))
         }
     });
     let mut server = auto::Builder::new(TokioExecutor::new());
@@ -362,11 +420,19 @@ where
         .http2()
         .initial_stream_window_size(STREAM_WINDOW)
         .initial_connection_window_size(CONNECTION_WINDOW);
+    // Until the caller has taken the last of an answer, the connection is
+    // not idle: a write that waits for the caller to read holds it, for the
+    // idle time from when it began to wait. A caller that takes nothing for
+    // that long has the connection closed, its answer under way or not.
+    let outside = under.writing(outside);
     let serving = server.serve_connection_with_upgrades(TokioIo::new(outside), service);
     tokio::select! {
         biased;
         lost = lost(Some(&watch)) => {
             tracing::info!(reason = %lost, "ending the connection");
+        }
+        () = under.idle(super::bounds::BETWEEN_REQUESTS) => {
+            tracing::debug!("a connection with no request for a while is closed");
         }
         served = serving => if let Err(error) = served {
             tracing::debug!(error = %error, "an https connection ended");
@@ -379,6 +445,29 @@ fn upgrading(request: &Request<Incoming>) -> Upgrading {
         Upgrading::Yes
     } else {
         Upgrading::No
+    }
+}
+
+/// Joins the Cookie fields of a request that came over HTTP/2, where a
+/// caller may send each cookie in a field of its own, into one, in the order
+/// they came, as HTTP/1.1 has them (RFC 9113, 8.2.3).
+fn join_cookies(headers: &mut HeaderMap) {
+    let mut fields = headers.get_all(header::COOKIE).iter();
+    let Some(first) = fields.next() else {
+        return;
+    };
+    let mut joined = first.as_bytes().to_vec();
+    let mut more = false;
+    for field in fields {
+        joined.extend_from_slice(b"; ");
+        joined.extend_from_slice(field.as_bytes());
+        more = true;
+    }
+    if !more {
+        return;
+    }
+    if let Ok(joined) = HeaderValue::from_bytes(&joined) {
+        headers.insert(header::COOKIE, joined);
     }
 }
 
@@ -416,6 +505,85 @@ fn upstream(at: &str, uri: &Uri) -> Uri {
         .unwrap_or_else(|_| Uri::from_static("/"))
 }
 
+/// A response's body for a request for another name than its connection's:
+/// it ends, broken, once that name holds no longer, though the connection's
+/// own name still does.
+/// A response's body, its request counted as under way until the body ends
+/// or is given up.
+struct Counted {
+    body: Body,
+    answering: Option<super::bounds::Answering>,
+}
+
+impl hyper::body::Body for Counted {
+    type Data = Bytes;
+    type Error = Failed;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Failed>>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.body).poll_frame(cx);
+        if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
+            this.answering = None;
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+struct HeldBody {
+    body: Incoming,
+    lost: Option<Pin<Box<dyn Future<Output = super::standing::Lost> + Send>>>,
+}
+
+impl HeldBody {
+    fn new(body: Incoming, watch: Watch) -> Self {
+        Self {
+            body,
+            lost: Some(Box::pin(async move { lost(Some(&watch)).await })),
+        }
+    }
+}
+
+impl hyper::body::Body for HeldBody {
+    type Data = Bytes;
+    type Error = Failed;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Failed>>> {
+        let this = self.get_mut();
+        if let Some(lost) = &mut this.lost
+            && let Poll::Ready(lost) = lost.as_mut().poll(cx)
+        {
+            this.lost = None;
+            tracing::info!(reason = %lost, "ending a response");
+            return Poll::Ready(Some(Err(Box::new(lost))));
+        }
+        Pin::new(&mut this.body)
+            .poll_frame(cx)
+            .map_err(Failed::from)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
 async fn lost(watch: Option<&Watch>) -> super::standing::Lost {
     match watch {
         Some(Watch::Host(standing, holds)) => standing.lost(holds.clone()).await,
@@ -428,6 +596,7 @@ async fn join(
     downstream: hyper::upgrade::OnUpgrade,
     upstream: hyper::upgrade::OnUpgrade,
     held: Option<Watch>,
+    admitted: super::bounds::Admitted,
 ) {
     let (outside, machine) = match tokio::try_join!(downstream, upstream) {
         Ok(both) => both,
@@ -436,8 +605,24 @@ async fn join(
             return;
         }
     };
-    let mut outside = TokioIo::new(outside);
-    let mut machine = TokioIo::new(machine);
+    carried(TokioIo::new(outside), TokioIo::new(machine), held, admitted).await;
+}
+
+/// An upgraded connection's bytes carried both ways until an end closes it,
+/// its host lets the caller go, or its caller takes nothing of what is sent
+/// it for a while ([`super::bounds::UnderWay::stalled`]); a quiet one is
+/// kept. Its place in the node's count is given back then.
+async fn carried<O, M>(
+    outside: O,
+    mut machine: M,
+    held: Option<Watch>,
+    admitted: super::bounds::Admitted,
+) where
+    O: AsyncRead + AsyncWrite + Unpin,
+    M: AsyncRead + AsyncWrite + Unpin,
+{
+    let under = super::bounds::UnderWay::new();
+    let mut outside = under.writing(outside);
     let copied = tokio::io::copy_bidirectional_with_sizes(
         &mut outside,
         &mut machine,
@@ -449,10 +634,14 @@ async fn join(
         lost = lost(held.as_ref()) => {
             tracing::info!(reason = %lost, "ending an upgraded connection");
         }
+        () = under.stalled(super::bounds::BETWEEN_REQUESTS) => {
+            tracing::debug!("an upgraded connection whose caller takes nothing is closed");
+        }
         copied = copied => if let Err(error) = copied {
             tracing::debug!(%error, "an upgraded connection broke");
         },
     }
+    drop(admitted);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -481,7 +670,7 @@ fn malformed_request() -> Response<Body> {
     let mut response = Response::new(
         Full::new(Bytes::new())
             .map_err(|never| match never {})
-            .boxed(),
+            .boxed_unsync(),
     );
     *response.status_mut() = StatusCode::BAD_REQUEST;
     response
@@ -499,7 +688,7 @@ fn unanswered(gone: Gone) -> Response<Body> {
     let mut response = Response::new(
         Full::new(Bytes::from_static(words.as_bytes()))
             .map_err(|never| match never {})
-            .boxed(),
+            .boxed_unsync(),
     );
     *response.status_mut() = match gone {
         Gone::Stopped | Gone::Nowhere | Gone::Silent => StatusCode::BAD_GATEWAY,
@@ -544,3 +733,24 @@ impl tower::Service<Uri> for Connector {
         })
     }
 }
+
+/// The headers that name `browser` to the console, with what `vouch` says
+/// of it, in base64.
+fn vouched_browser(
+    vouch: &virtax_cluster::proof::Vouch,
+    browser: IpAddr,
+) -> (HeaderValue, HeaderValue) {
+    use base64::Engine as _;
+    let said = vouch.of(
+        &virtax_cluster::proof::Vouched::Browser(browser),
+        std::time::SystemTime::now(),
+    );
+    let said = base64::engine::general_purpose::STANDARD_NO_PAD.encode(said);
+    (
+        HeaderValue::from_str(&browser.to_string()).expect("an address is a header's value"),
+        HeaderValue::from_str(&said).expect("base64 is a header's value"),
+    )
+}
+
+#[cfg(test)]
+mod carried_tests;

@@ -43,6 +43,11 @@ void virtax_bucket_unlock(struct mutex *table, u32 bucket)
 	mutex_unlock(&table[bucket]);
 }
 
+void virtax_full_barrier(void)
+{
+	smp_mb();
+}
+
 void virtax_nap(void)
 {
 	usleep_range(500, 1000);

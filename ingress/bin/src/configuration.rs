@@ -45,6 +45,10 @@ pub enum Unusable {
     #[error("{address} is in none of the ranges of the common configuration")]
     InNoRange { address: AddressBlock },
     #[error(transparent)]
+    NodeKey(#[from] virtax_cluster::configuration::UnprovableKey),
+    #[error(transparent)]
+    HostServices(#[from] virtax_cluster::configuration::SharedUser),
+    #[error(transparent)]
     NotABlock(#[from] NotABlock),
     #[error("not an address: {0}")]
     NotAnAddress(String),
@@ -76,6 +80,8 @@ impl Configuration {
     }
 
     fn read(cluster: virtax_cluster::Configuration) -> Result<Self, Unusable> {
+        cluster.common.node_key_carried()?;
+        cluster.common.host_services_apart()?;
         if cluster.gives_an_endpoint() {
             return Err(Unusable::OnlyAWorker);
         }
@@ -155,6 +161,9 @@ fn blocks<'a>(written: impl Iterator<Item = &'a str>) -> Result<Vec<AddressBlock
 
 #[cfg(test)]
 mod only_tests;
+
+#[cfg(test)]
+mod node_key_tests;
 
 #[cfg(test)]
 mod tests {

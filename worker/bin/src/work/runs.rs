@@ -116,9 +116,10 @@ pub fn path(held: &Path) -> PathBuf {
 }
 
 impl RunsHere {
-    fn keep(&self) {
+    /// Keeps the promises on this worker's disk: whether they are kept.
+    fn keep(&self) -> Result<(), String> {
         let Some(path) = &self.path else {
-            return;
+            return Ok(());
         };
         let steps = &*self.steps.0;
         let kept = match self.promised.is_empty() {
@@ -131,9 +132,10 @@ impl RunsHere {
                         .map_err(|error| error.to_string())
                 }),
         };
-        if let Err(error) = kept {
+        if let Err(error) = &kept {
             tracing::error!(path = %path.display(), "the machines this worker said it does not run are not kept: {error}");
         }
+        kept
     }
 }
 
@@ -162,7 +164,9 @@ pub fn written_with(runs: &Runs, steps: Arc<dyn super::durable::Steps>) {
 /// What this worker answers of `id` now, to an asker whose view is at `at`
 /// (if it says): from what this worker did with the guest, never from its
 /// view, so at once. An answer that it does not run it is a promise, made
-/// under the same lock that a start of its guest takes. With `keep`, a worker
+/// under the same lock that a start of its guest takes, and made only once it
+/// is kept on this worker's disk: one it cannot keep it does not make, and
+/// says instead that it cannot tell. With `keep`, a worker
 /// that cannot tell (a vmm found paused after it started again, not resumed
 /// since) promises too, since it has not run the guest since then.
 pub fn answer(runs: &Runs, id: &MachineId, at: Option<u64>, keep: bool) -> Answer {
@@ -177,11 +181,19 @@ pub fn answer(runs: &Runs, id: &MachineId, at: Option<u64>, keep: bool) -> Answe
         Some(Guest::Unknown) if !keep => Answer::CannotTell,
         Some(Guest::Unknown) | None => {
             let at = at.unwrap_or(0).max(here.seen);
+            let before = here.promised.get(id).copied();
             let promise = here.promised.entry(id.clone()).or_default();
             if promise.at < at {
                 promise.at = at;
             }
-            here.keep();
+            if here.keep().is_err() {
+                match before {
+                    Some(before) => here.promised.insert(id.clone(), before),
+                    None => here.promised.remove(id),
+                };
+                tracing::warn!(%id, "this worker cannot keep a saying that it does not run the machine, so it does not make it: it says it cannot tell");
+                return Answer::CannotTell;
+            }
             tracing::info!(%id, at, "this worker says it does not run the machine: it takes nothing more of it and never runs it until a view at or past that position has it not on its way here");
             Answer::DoesNot
         }
@@ -358,7 +370,9 @@ pub fn follow(runs: &Runs, view: impl FnOnce() -> (u64, Arc<State>), node: &Node
         arriving_here
     });
     if here.promised != before {
-        here.keep();
+        // One not kept leaves the file holding a promise that is over: a
+        // worker started again keeps to it, the safe side, until it ends again.
+        let _ = here.keep();
     }
 }
 
@@ -575,6 +589,52 @@ mod tests {
         let again = Runs::default();
         kept_at(&again, file.clone()).unwrap();
         assert!(!promised(&again, &id()));
+    }
+
+    /// A saying that this worker does not run a machine is made only once it
+    /// is kept on its disk: one its disk will not take is not made, the
+    /// answer is that it cannot tell, and a worker started again has no
+    /// promise; once the disk takes it, it is made.
+    #[test]
+    fn a_saying_this_worker_cannot_keep_is_not_made_and_it_says_it_cannot_tell() {
+        struct Refusing(std::sync::atomic::AtomicBool);
+        impl super::super::durable::Steps for Refusing {
+            fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+                match self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    true => Err(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+                    false => std::fs::write(path, bytes),
+                }
+            }
+            fn sync(&self, _: &Path) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+                std::fs::rename(from, to)
+            }
+            fn remove(&self, path: &Path) -> std::io::Result<()> {
+                std::fs::remove_file(path)
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let file = path(&directory.path().join("held.json"));
+        let steps = Arc::new(Refusing(std::sync::atomic::AtomicBool::new(true)));
+        let runs = Runs::default();
+        kept_at(&runs, file.clone()).unwrap();
+        written_with(
+            &runs,
+            steps.clone() as Arc<dyn super::super::durable::Steps>,
+        );
+        ready(&runs);
+        assert_eq!(answer(&runs, &id(), Some(20), false), Answer::CannotTell);
+        assert!(!promised(&runs, &id()), "no promise is made");
+        assert!(takes(&runs, &id()).is_ok(), "nothing of it is refused");
+        assert!(!file.exists(), "nothing is kept");
+        let again = Runs::default();
+        kept_at(&again, file.clone()).unwrap();
+        assert!(!promised(&again, &id()), "a worker started again has none");
+        steps.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(answer(&runs, &id(), Some(20), false), Answer::DoesNot);
+        assert!(promised(&runs, &id()) && file.exists(), "kept, then made");
     }
 
     /// A file of promises that does not read, as a power loss could leave a

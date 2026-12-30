@@ -197,7 +197,8 @@ async fn moved_after_a_cut_hold(listing: Listing) {
         let (region, (_, own)) = module.regions.iter().next().expect("the machine's region");
         (region.clone(), own.clone())
     };
-    let fresh = MemoryLayerName::from("lyr_cut_own");
+    // Named as the worker names every own layer it makes for machine m.
+    let fresh = MemoryLayerName::from("m.c07");
     crate::memory::Memory::freeze(&memory, &region, &fresh).expect("the hold's freeze");
     let before_hold = (4 << 20, 4096);
     let written_since = (20 << 20, 4096);
@@ -225,6 +226,11 @@ async fn moved_after_a_cut_hold(listing: Listing) {
     let held: serde_json::Value =
         serde_json::from_slice(&std::fs::read(directory.path().join("held.json")).unwrap())
             .unwrap();
+    // A listing that failed as the worker started answers by the move: a
+    // hold freezes nothing the module has not just said is the machine's.
+    if listing == Listing::Fails {
+        memory.0.lock().unwrap().listing = Listing::Lists;
+    }
     local
         .change(|state| {
             if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
@@ -356,6 +362,12 @@ fn module_with(regions: &[(&str, &[&str], &str)]) -> FakeMemory {
                 RegionName::from(*name),
                 (under, MemoryLayerName::from(*own)),
             );
+            // Made for the memory of the machine its own layer is named for.
+            let machine = own.split_once('.').map_or("m", |(machine, _)| machine);
+            module.mapped.insert(
+                RegionName::from(*name),
+                super::super::memory_name(&MachineId::from(machine)),
+            );
         }
     }
     memory
@@ -377,7 +389,7 @@ fn of_several_regions_only_the_one_a_cut_hold_froze_is_taken_up_anew() {
     ]);
     let memory = module_with(&[
         ("r1", &["u1"], "o1"),
-        ("r2", &["u2", "o2"], "n2"),
+        ("r2", &["u2", "o2"], "m.2"),
         ("r3", &[], "o3"),
     ]);
     assert!(held.take_up(&memory), "the record changed");
@@ -385,7 +397,7 @@ fn of_several_regions_only_the_one_a_cut_hold_froze_is_taken_up_anew() {
         regions_of(&held),
         vec![
             region("r1", &["u1"], "o1"),
-            region("r2", &["u2", "o2"], "n2"),
+            region("r2", &["u2", "o2"], "m.2"),
             region("r3", &[], "o3"),
         ]
     );
@@ -401,7 +413,7 @@ fn of_several_regions_only_the_one_a_cut_hold_froze_is_taken_up_anew() {
 #[test]
 fn the_own_recorded_goes_under_though_asking_about_it_fails() {
     let mut held = holding(vec![region("r1", &["u1"], "o1")]);
-    let memory = module_with(&[("r1", &["u1", "o1"], "n1")]);
+    let memory = module_with(&[("r1", &["u1", "o1"], "m.1")]);
     memory
         .0
         .lock()
@@ -409,7 +421,7 @@ fn the_own_recorded_goes_under_though_asking_about_it_fails() {
         .held_fails
         .insert(MemoryLayerName::from("o1"));
     assert!(held.take_up(&memory));
-    assert_eq!(regions_of(&held), vec![region("r1", &["u1", "o1"], "n1")]);
+    assert_eq!(regions_of(&held), vec![region("r1", &["u1", "o1"], "m.1")]);
 }
 
 /// A module that cannot list its regions, or whose listing fails, leaves
@@ -420,7 +432,7 @@ fn the_own_recorded_goes_under_though_asking_about_it_fails() {
 fn regions_a_module_cannot_list_are_unsure_until_it_says_they_are_as_recorded() {
     for listing in [Listing::Cannot, Listing::Fails] {
         let mut held = holding(vec![region("r1", &["u1"], "o1"), region("r2", &[], "o2")]);
-        let memory = module_with(&[("r1", &["u1"], "o1"), ("r2", &["o2"], "n2")]);
+        let memory = module_with(&[("r1", &["u1"], "o1"), ("r2", &["o2"], "m.2")]);
         memory.0.lock().unwrap().listing = listing;
         assert!(held.take_up(&memory), "{listing:?}: the record changed");
         let unsure = |held: &super::super::Held| {
@@ -440,28 +452,477 @@ fn regions_a_module_cannot_list_are_unsure_until_it_says_they_are_as_recorded() 
         assert!(held.take_up(&memory));
         assert_eq!(
             unsure(&held),
-            vec![("o1".to_owned(), false), ("n2".to_owned(), true)],
+            vec![("o1".to_owned(), false), ("m.2".to_owned(), true)],
             "{listing:?}: sure where the module's own is the one recorded, still unsure where it is not"
         );
     }
 }
 
-/// A region held that a listing which answered does not name, as one made
-/// or removed between its pages can be missed, is taken up as recorded and
-/// unsure, so that its next move sends the whole of it; the regions listed
-/// are taken up as the module has them.
+/// A region held that the listing at the worker's start does not name is
+/// gone: nothing makes or removes a region while the worker starts, and a
+/// module loaded anew lists none of what was recorded. It is dropped from the
+/// record, so no later remove, freeze or read of the machine takes that name
+/// for a region the module makes since for another machine.
 #[test]
-fn a_held_region_the_listing_does_not_name_is_unsure() {
+fn a_held_region_the_listing_at_the_start_does_not_name_is_dropped() {
     let mut held = holding(vec![region("r1", &["u1"], "o1"), region("r2", &[], "o2")]);
     let memory = module_with(&[("r1", &["u1"], "o1")]);
     assert!(held.take_up(&memory), "the record changed");
-    let regions = regions_of(&held);
+    assert_eq!(regions_of(&held), vec![region("r1", &["u1"], "o1")]);
+    assert!(!held.take_up(&memory), "dropped once");
+}
+
+/// After the host module was loaded anew it names regions afresh, so a name
+/// held.json recorded for machine m may be one the module has made since
+/// for another machine. Such a region is dropped from m's record: nothing of
+/// m freezes, reads or removes it. A region of m's own, under the same name
+/// or another, is taken up as before.
+#[test]
+fn a_region_recorded_for_a_machine_that_the_module_made_since_for_another_is_dropped() {
+    let mut held = holding(vec![
+        region("region-1", &["u1"], "m.1"),
+        region("region-2", &[], "m.2"),
+    ]);
+    let memory = module_with(&[
+        ("region-1", &["uo"], "other.5"),
+        ("region-2", &["m.2"], "m.3"),
+    ]);
+    assert!(held.take_up(&memory), "the record changed");
     assert_eq!(
-        regions
-            .iter()
-            .map(|region| (region.name.0.as_str(), region.own.0.as_str(), region.unsure))
-            .collect::<Vec<_>>(),
-        vec![("r1", "o1", false), ("r2", "o2", true)]
+        regions_of(&held),
+        vec![region("region-2", &["m.2"], "m.3")],
+        "region-1 is the other machine's now: it is m's no longer"
     );
-    assert!(!held.take_up(&memory), "unsure already");
+}
+
+/// The reported case, through the worker: machine m ran, the host started
+/// again and the host module was loaded anew, and the name held.json records
+/// for m's region is now that of a region the module made for another
+/// machine. A capture of m, asked as a person asks it after the restart,
+/// freezes nothing of the other machine's region, keeps none of its layers
+/// in m's point, and removes nothing of it.
+#[tokio::test]
+async fn a_capture_after_the_module_named_another_machine_s_region_as_recorded_takes_nothing_of_it()
+{
+    took_after_the_module_named_another_machine_s_region(Took::Capture).await;
+}
+
+/// As above, for a hibernation of m.
+#[tokio::test]
+async fn a_hibernation_after_the_module_named_another_machine_s_region_as_recorded_takes_nothing_of_it()
+ {
+    took_after_the_module_named_another_machine_s_region(Took::Hibernation).await;
+}
+
+/// As above, for a move of m through the pool's point.
+#[tokio::test]
+async fn a_move_after_the_module_named_another_machine_s_region_as_recorded_takes_nothing_of_it() {
+    took_after_the_module_named_another_machine_s_region(Took::Move).await;
+}
+
+/// A hold lists the module's regions again right before it freezes: one
+/// whose listing fails then freezes nothing, and no point of it is taken.
+#[tokio::test]
+async fn a_capture_whose_listing_fails_at_its_hold_freezes_nothing() {
+    took_after_the_module_named_another_machine_s_region(Took::CaptureListingFails).await;
+}
+
+/// A stop whose listing fails removes none of the machine's regions: whose
+/// they are cannot be told; once the module lists them, they go.
+#[tokio::test]
+async fn a_stop_whose_listing_fails_removes_none_of_its_regions_until_it_answers() {
+    took_after_the_module_named_another_machine_s_region(Took::StopListingFails).await;
+}
+
+/// A capture of a running machine whose recorded region the listing leaves
+/// out, however long, is refused: never taken without that region, which
+/// the machine's vmm maps, and which a point without it would lack.
+#[tokio::test]
+async fn a_capture_of_a_region_never_listed_is_refused_never_taken_without_it() {
+    took_after_the_module_named_another_machine_s_region(Took::CaptureRegionNeverListed).await;
+}
+
+/// What is asked of m after the restart: each takes a point of its memory.
+#[derive(Debug, Clone, Copy)]
+enum Took {
+    Capture,
+    Hibernation,
+    Move,
+    CaptureListingFails,
+    StopListingFails,
+    CaptureRegionNeverListed,
+}
+
+async fn took_after_the_module_named_another_machine_s_region(took: Took) {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || {
+                State::new(
+                    64 * MIB,
+                    vec![Stretch {
+                        on: "pool".into(),
+                        from: 0,
+                        to: 1 << 30,
+                    }],
+                )
+            },
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+                lives: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let peer_at = directory.path().join("worker-1.sock");
+    let sent: Arc<Mutex<Vec<crate::proto::PageChunk>>> = Arc::default();
+    let (peers, mut asked) = crate::peers::peers();
+    let peer_serving = {
+        let (at, stop, pages) = (peer_at.clone(), stop.clone(), sent.clone());
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(
+                    crate::proto::workers_server::WorkersServer::new(super::TakesPages(
+                        peers, pages,
+                    )),
+                ),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let answering = tokio::spawn(async move {
+        while let Some(asking) = asked.recv().await {
+            if let Some(asking) = super::took_packets(asking) {
+                let _ = asking.answer.send(Ok(()));
+            }
+        }
+    });
+    let processes = Arc::new(FakeProcesses::default());
+    let memory = FakeMemory::default();
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: Vec::new(),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+            begin: None,
+        },
+    )
+    .await;
+    let seen: Arc<Mutex<Vec<Change>>> = Arc::default();
+    let first = start(
+        &local,
+        &seen,
+        &peer_at,
+        &link_at,
+        directory.path(),
+        &memory,
+        &processes,
+    );
+    want(&local, phase_of("m", Phase::Running)).await;
+    first.stop.cancel();
+    first.working.await.unwrap().unwrap();
+
+    let (recorded_name, recorded_own) = {
+        let module = memory.0.lock().unwrap();
+        let (region, (_, own)) = module.regions.iter().next().expect("the machine's region");
+        (region.clone(), own.clone())
+    };
+    let theirs = MemoryLayerName::from("other.5");
+    let under_theirs = MemoryLayerName::from("other-base");
+    // Loaded anew: m's region is made again under a fresh name, and the name
+    // recorded for it is another machine's region now. A stop's case keeps
+    // m's region under its name: what it shows is the listing's failure.
+    if !matches!(
+        took,
+        Took::StopListingFails | Took::CaptureRegionNeverListed
+    ) {
+        let mut module = memory.0.lock().unwrap();
+        let mine = module.regions.remove(&recorded_name).expect("m's region");
+        module.regions.insert(RegionName::from("region-9"), mine);
+        module.mapped.insert(
+            RegionName::from("region-9"),
+            super::super::memory_name(&MachineId::from("m")),
+        );
+        module.layers.insert(under_theirs.clone());
+        module.regions.insert(
+            recorded_name.clone(),
+            (vec![under_theirs.clone()], theirs.clone()),
+        );
+        module.mapped.insert(
+            recorded_name.clone(),
+            super::super::memory_name(&MachineId::from("other")),
+        );
+    }
+    let second = start(
+        &local,
+        &seen,
+        &peer_at,
+        &link_at,
+        directory.path(),
+        &memory,
+        &processes,
+    );
+    if let Took::CaptureRegionNeverListed = took {
+        memory
+            .0
+            .lock()
+            .unwrap()
+            .unlisted
+            .insert(recorded_name.clone());
+        want(
+            &local,
+            Want::Capture {
+                machine: "m".into(),
+                point: "p1".into(),
+            },
+        )
+        .await;
+        // Past the three listings the bound once counted, whatever the
+        // passes' backoff.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        assert!(
+            local
+                .state()
+                .points
+                .get(&PointId::from("p1"))
+                .is_none_or(|point| point.taken.is_none()),
+            "no point is taken without the region the listing leaves out"
+        );
+        let held: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.path().join("held.json")).unwrap())
+                .unwrap();
+        assert!(
+            held["m"]["regions"]
+                .as_array()
+                .is_some_and(|regions| regions
+                    .iter()
+                    .any(|region| region["name"] == recorded_name.0)),
+            "the region stays recorded: {held}"
+        );
+        second.stop.cancel();
+        second.working.await.unwrap().unwrap();
+        stop.cancel();
+        let _ = serving.await;
+        let _ = peer_serving.await;
+        answering.abort();
+        return;
+    }
+    if let Took::StopListingFails = took {
+        memory.0.lock().unwrap().listing = Listing::Fails;
+        want(
+            &local,
+            Want::Want {
+                machine: "m".into(),
+                phase: Phase::Stopped,
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            memory
+                .0
+                .lock()
+                .unwrap()
+                .regions
+                .contains_key(&recorded_name),
+            "none of m's regions is removed while the listing fails"
+        );
+        memory.0.lock().unwrap().listing = Listing::Lists;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while memory
+                .0
+                .lock()
+                .unwrap()
+                .regions
+                .contains_key(&recorded_name)
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("once the module answers, m's region is removed");
+        second.stop.cancel();
+        second.working.await.unwrap().unwrap();
+        stop.cancel();
+        let _ = serving.await;
+        let _ = peer_serving.await;
+        answering.abort();
+        return;
+    }
+    if let Took::CaptureListingFails = took {
+        memory.0.lock().unwrap().listing = Listing::Fails;
+        let frozen_before = memory.0.lock().unwrap().regions.clone();
+        want(
+            &local,
+            Want::Capture {
+                machine: "m".into(),
+                point: "p1".into(),
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            local
+                .state()
+                .points
+                .get(&PointId::from("p1"))
+                .is_none_or(|point| point.taken.is_none()),
+            "no point is taken while the module does not say what its regions are"
+        );
+        assert_eq!(
+            memory.0.lock().unwrap().regions,
+            frozen_before,
+            "nothing is frozen"
+        );
+        second.stop.cancel();
+        second.working.await.unwrap().unwrap();
+        stop.cancel();
+        let _ = serving.await;
+        let _ = peer_serving.await;
+        answering.abort();
+        return;
+    }
+    match took {
+        Took::Capture
+        | Took::CaptureListingFails
+        | Took::StopListingFails
+        | Took::CaptureRegionNeverListed => {
+            want(
+                &local,
+                Want::Capture {
+                    machine: "m".into(),
+                    point: "p1".into(),
+                },
+            )
+            .await;
+        }
+        Took::Hibernation => {
+            want(
+                &local,
+                Want::Want {
+                    machine: "m".into(),
+                    phase: Phase::Hibernated,
+                },
+            )
+            .await;
+        }
+        Took::Move => {
+            local
+                .change(|state| {
+                    if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                        m.moving = Some("worker-1".into());
+                    }
+                })
+                .unwrap();
+        }
+    }
+    let point = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let state = local.state();
+            let point = match took {
+                Took::Capture
+                | Took::CaptureListingFails
+                | Took::StopListingFails
+                | Took::CaptureRegionNeverListed => Some(PointId::from("p1")),
+                Took::Hibernation | Took::Move => {
+                    state.machines[&MachineId::from("m")].from.clone()
+                }
+            };
+            if let Some(point) = point
+                && state
+                    .points
+                    .get(&point)
+                    .is_some_and(|point| point.taken.is_some())
+            {
+                return point;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{took:?}: its point is taken"));
+    let layers: Vec<MemoryLayerName> = local.state().points[&point]
+        .taken
+        .clone()
+        .expect("taken")
+        .memory
+        .iter()
+        .flat_map(|region| region.layers.clone())
+        .collect();
+    assert!(
+        !layers.contains(&theirs) && !layers.contains(&under_theirs),
+        "{took:?}: m's point keeps nothing of the other machine's region: {layers:?}"
+    );
+    {
+        let module = memory.0.lock().unwrap();
+        assert_eq!(
+            module
+                .regions
+                .get(&recorded_name)
+                .map(|(_, own)| own.clone()),
+            Some(theirs.clone()),
+            "{took:?}: the other machine's region is neither frozen nor removed"
+        );
+    }
+    let held: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.path().join("held.json")).unwrap())
+            .unwrap();
+    assert!(
+        held["m"]["regions"].as_array().is_none_or(|regions| regions
+            .iter()
+            .all(|region| region["name"] != recorded_name.0)),
+        "{took:?}: m's record no longer names the other machine's region: {held}"
+    );
+    let _ = recorded_own;
+    second.stop.cancel();
+    second.working.await.unwrap().unwrap();
+    stop.cancel();
+    let _ = serving.await;
+    let _ = peer_serving.await;
+    answering.abort();
 }

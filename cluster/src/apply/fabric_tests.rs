@@ -98,6 +98,7 @@ fn built(state: &mut State, name: &str, to: u32) {
             build: format!("b{to}"),
             applies: Some(crate::proto::Applies { from: 5, to }),
             size: None,
+            of_itself: false,
         })),
     ));
 }

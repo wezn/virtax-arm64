@@ -253,6 +253,19 @@ words! {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Invalid {
+    /// A node's name is longer than a name in DNS may be: a join under it is refused before anything is proposed.
+    NodeNameTooLong {
+        /// How long the name given is, in bytes.
+        length: u64,
+        /// The most a node's name may be, in bytes: 253.
+        most: u64,
+    },
+    /// A worker joins at an IPv4 address, as the packet path to its machines is IPv4: a join of a worker at a host
+    /// name or an IPv6 address is refused before anything is proposed.
+    WorkerNotAtAnIpv4Address {
+        /// The address the worker was given to join at.
+        at: String,
+    },
     /// Two devices of a machine have the same name: give each its own.
     NameTwice {
         /// The name given twice.
@@ -417,6 +430,12 @@ pub enum Invalid {
         /// The processors asked.
         cpus: u32,
     },
+    /// A machine has at most 64 processors: it was asked for more, to start with or as the most it may be grown to,
+    /// whatever its kind and architecture. Nothing was made.
+    TooManyProcessors {
+        /// The processors asked.
+        cpus: u32,
+    },
     /// Only an arm64 machine has an interrupt controller to choose: one was said for a machine of another
     /// architecture. Nothing was made.
     NoInterruptControllerThere {
@@ -518,6 +537,10 @@ impl Invalid {
     #[must_use]
     pub fn reason(&self) -> &str {
         match self {
+            Self::NodeNameTooLong { .. } => "a node's name is at most 253 bytes",
+            Self::WorkerNotAtAnIpv4Address { .. } => {
+                "a worker joins at an IPv4 address, as the packet path to its machines is IPv4: neither a host name nor an IPv6 address will do (a control node's may be either)"
+            }
             Self::NameTwice { .. } => "two devices of a machine have the same name",
             Self::NothingToRun { .. } => {
                 "no command was given, and the boot disk was not made from an image that says what to run"
@@ -563,6 +586,7 @@ impl Invalid {
             Self::NotIssued { .. } => "only a certificate from an issuer can be got anew",
             Self::NotASpan { .. } => "the longest a machine may be held still is more than nothing",
             Self::GicV2Processors { .. } => "a machine with a gic-v2 has at most 8 processors",
+            Self::TooManyProcessors { .. } => "a machine has at most 64 processors",
             Self::NoInterruptControllerThere { .. } => {
                 "only an arm64 machine has an interrupt controller to choose"
             }
@@ -625,6 +649,10 @@ pub enum AskedPort {
 impl fmt::Display for Invalid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NodeNameTooLong { length, most } => Said::new(self.reason())
+                .field("length", length)
+                .field("most", most),
+            Self::WorkerNotAtAnIpv4Address { at } => Said::new(self.reason()).field("at", at),
             Self::NameTwice { name } => Said::new(self.reason()).field("name", name),
             Self::NothingToRun { disk } => Said::new(self.reason()).field("disk", disk),
             Self::NotSmaller { size } => Said::new(self.reason()).field("size", size),
@@ -689,6 +717,7 @@ impl fmt::Display for Invalid {
                 format_args!("{held_still_at_most} ms"),
             ),
             Self::GicV2Processors { cpus } => Said::new(self.reason()).field("cpus", cpus),
+            Self::TooManyProcessors { cpus } => Said::new(self.reason()).field("cpus", cpus),
             Self::NoInterruptControllerThere { architecture } => {
                 Said::new(self.reason()).field("architecture", architecture)
             }
@@ -998,6 +1027,14 @@ pub enum Conflict {
         /// The worker that still has it open.
         worker: NodeName,
     },
+    /// The disk's newest writes were on a worker whose local store does not have them: it can be removed, and is not
+    /// a block, a copy's source or part of a capture unless that worker's store comes back with them. From rules 12.
+    DiskLost {
+        /// The disk.
+        disk: DiskId,
+        /// The worker whose local store does not have them.
+        worker: NodeName,
+    },
     /// What the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer
     /// holds. It is not copied, and no machine is started from it. From rules 5.
     DiskInDoubt {
@@ -1097,10 +1134,20 @@ pub enum Conflict {
         /// The block.
         block: String,
     },
-    /// The worker still has machines on it.
+    /// The worker still has machines on it, or, from the cluster's
+    /// fourteenth rules, still holds disks it has not let go. Its reason's
+    /// words stay "the worker still has machines on it" in both cases:
+    /// `disks` not empty means it is the disks that keep it.
+    ///
+    /// More fields may come: match it with `..`.
+    #[non_exhaustive]
     NotDrained {
         /// The worker.
         node: NodeName,
+        /// The disks it still holds, when they are what keeps it from
+        /// leaving; empty before the fourteenth rules, and while machines
+        /// alone keep it.
+        disks: Vec<String>,
     },
     /// The machine is not between two workers: it runs, or is paused, where the cluster has it, or it was never
     /// moved, so there is nothing to bring back.
@@ -1270,6 +1317,9 @@ impl Conflict {
             }
             Self::DiskHeld { .. } => "a point still has the disk",
             Self::DiskNotLetGo { .. } => "a worker has not let the disk go yet",
+            Self::DiskLost { .. } => {
+                "the disk's newest writes were on a worker whose local store lost them"
+            }
             Self::DiskInDoubt { .. } => {
                 "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds"
             }
@@ -1356,6 +1406,9 @@ impl fmt::Display for Conflict {
             Self::DiskNotLetGo { disk, worker } => Said::new(self.reason())
                 .field("disk", disk)
                 .field("worker", worker),
+            Self::DiskLost { disk, worker } => Said::new(self.reason())
+                .field("disk", disk)
+                .field("worker", worker),
             Self::DiskInDoubt { disk } => Said::new(self.reason()).field("disk", disk),
             Self::DiskNotWhole { disk, worker } => {
                 let said = Said::new(self.reason()).field("disk", disk);
@@ -1401,7 +1454,9 @@ impl fmt::Display for Conflict {
             Self::NoEndpointThere { node } => Said::new(self.reason()).field("node", node),
             Self::NoInit { machine } => Said::new(self.reason()).field("machine", machine),
             Self::BootBlockStays { block } => Said::new(self.reason()).field("block", block),
-            Self::NotDrained { node } => Said::new(self.reason()).field("node", node),
+            Self::NotDrained { node, disks } => Said::new(self.reason())
+                .field("node", node)
+                .maybe("disks", (!disks.is_empty()).then(|| disks.join(", "))),
             Self::NotArriving { machine } => Said::new(self.reason()).field("machine", machine),
             Self::RunsThere { machine, on } | Self::NotHeard { machine, on } => {
                 Said::new(self.reason())
@@ -2022,6 +2077,17 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
             let it: api::fs::NotFound = decoded(bytes)?;
             Error::Missing(Missing::NotFound { path: it.path })
         }
+        "virtax.cluster.NodeNameTooLong" => {
+            let it: cluster::NodeNameTooLong = decoded(bytes)?;
+            Error::Invalid(Invalid::NodeNameTooLong {
+                length: it.length,
+                most: it.most,
+            })
+        }
+        "virtax.cluster.WorkerNotAtAnIpv4Address" => {
+            let it: cluster::WorkerNotAtAnIpv4Address = decoded(bytes)?;
+            Error::Invalid(Invalid::WorkerNotAtAnIpv4Address { at: it.at })
+        }
         "virtax.machine.NameTwice" => {
             let it: model::NameTwice = decoded(bytes)?;
             Error::Invalid(Invalid::NameTwice { name: it.name })
@@ -2206,6 +2272,13 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
                 worker: it.worker.into(),
             })
         }
+        "virtax.machine.DiskLost" => {
+            let it: model::DiskLost = decoded(bytes)?;
+            Error::Conflict(Conflict::DiskLost {
+                disk: it.disk.into(),
+                worker: it.worker.into(),
+            })
+        }
         "virtax.cluster.DiskInDoubt" => {
             let it: cluster::DiskInDoubt = decoded(bytes)?;
             Error::Conflict(Conflict::DiskInDoubt {
@@ -2271,12 +2344,14 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
             let it: cluster::NotDrained = decoded(bytes)?;
             Error::Conflict(Conflict::NotDrained {
                 node: it.node.into(),
+                disks: it.disks,
             })
         }
         "virtax.control.cluster.NotDrained" => {
             let it: api::cluster::NotDrained = decoded(bytes)?;
             Error::Conflict(Conflict::NotDrained {
                 node: it.node.into(),
+                disks: it.disks,
             })
         }
         "virtax.machine.NoRoom" => {
@@ -2594,6 +2669,10 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
                 held_still_at_most: it.held_still_at_most,
             })
         }
+        "virtax.machine.TooManyProcessors" => {
+            let it: model::TooManyProcessors = decoded(bytes)?;
+            Error::Invalid(Invalid::TooManyProcessors { cpus: it.cpus })
+        }
         "virtax.machine.GicV2Processors" => {
             let it: model::GicV2Processors = decoded(bytes)?;
             Error::Invalid(Invalid::GicV2Processors { cpus: it.cpus })
@@ -2722,10 +2801,12 @@ fn other(class: Class, name: String, reason: String) -> Error {
 impl From<tonic::Status> for Error {
     fn from(status: tonic::Status) -> Self {
         let class = match status.code() {
-            Code::InvalidArgument | Code::OutOfRange => Class::Invalid,
+            Code::InvalidArgument => Class::Invalid,
             Code::NotFound => Class::Missing,
             Code::FailedPrecondition | Code::AlreadyExists | Code::Aborted => Class::Conflict,
-            Code::ResourceExhausted => Class::Exhausted,
+            // OutOfRange is the library's own status for a message past what one side reads, whichever side: a
+            // request past what control reads, or an answer past `virtax_client::MOST_ANSWER` (rules/grpc `tooLong`).
+            Code::ResourceExhausted | Code::OutOfRange => Class::Exhausted,
             Code::PermissionDenied | Code::Unauthenticated => Class::Forbidden,
             Code::Unimplemented => return Self::Unavailable(Unavailable::NotInApi),
             Code::Ok

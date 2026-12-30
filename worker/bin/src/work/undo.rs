@@ -11,6 +11,161 @@ use crate::names::*;
 use crate::state::{Change, Doing, Machine};
 
 impl<C: Cluster, P: Processes> Hand<C, P> {
+    /// Ends the vmm that holds `id` paused while the cluster has it stopped
+    /// or hibernated: it is no run of the machine any more (as one a switch
+    /// left, run elsewhere since), so it is ended with what was set up for
+    /// it and never let run, and nothing of its disks is taken back from it.
+    /// A disk the storage server here still holds let go is given up, so
+    /// that the machine's next start or wake opens what the cluster has of
+    /// it rather than what was let go here: known once the server has said
+    /// what it holds. The GiveUp is ordered before any Warm of the start
+    /// after, and a storage server takes one volume's orders in turn, so a
+    /// give-up whose answer does not come in time still goes before it.
+    pub(super) async fn end_outlived(
+        &mut self,
+        id: &MachineId,
+        wanted: &Machine,
+    ) -> anyhow::Result<()> {
+        // What the storage server here holds let go is known only once it
+        // has said, on this conversation, what it holds: it tells its sizes
+        // after that. Until then the vmm stays, and nothing is decided.
+        self.until_heard(
+            super::WARMING,
+            "the storage server to say what it holds",
+            |_| false,
+            |heard| !heard.warms_wait(),
+        )
+        .await?;
+        tracing::warn!(%id, phase = %wanted.phase, "a vmm holds the machine paused while the cluster has it {}: it is no run of the machine any more, and is ended, never let run; nothing of its disks is taken back from it", wanted.phase);
+        self.give_up_machine(id, super::Leaving::Stays, super::VmmLog::Goes)
+            .await?;
+        let volumes: Vec<VolumeName> = wanted
+            .disks
+            .iter()
+            .map(|disk| disk.volume.clone())
+            .collect();
+        self.give_up_let_go(id, wanted, &volumes).await
+    }
+
+    /// Gives up each of `volumes` that the storage server here still holds
+    /// let go for a switch, before a vmm is made for `id` here: what was let
+    /// go here is another worker's to write, or was all in the pool when it
+    /// was let go, so the machine's start or wake opens what the cluster has
+    /// of it. Known once the server has said, on this conversation, what it
+    /// holds. The GiveUp is ordered before the start's Warm, and a storage
+    /// server takes one volume's orders in turn, so a give-up whose answer
+    /// does not come in time still goes before it.
+    ///
+    /// Nothing is given up while the record still has the machine moving to
+    /// another worker: a copy of its switch may still be agreed, and the
+    /// other worker would then go on from where the disk was let go, past
+    /// whatever a run here wrote. The start waits until the move is called
+    /// off, as a released disk's writes would.
+    pub(super) async fn give_up_let_go(
+        &self,
+        id: &MachineId,
+        wanted: &Machine,
+        volumes: &[VolumeName],
+    ) -> anyhow::Result<()> {
+        self.until_heard(
+            super::WARMING,
+            "the storage server to say what it holds",
+            |_| false,
+            |heard| !heard.warms_wait(),
+        )
+        .await?;
+        let released: Vec<VolumeName> = self.parts.link.heard.read(|heard| {
+            volumes
+                .iter()
+                .filter(|volume| heard.released.contains_key(*volume))
+                .cloned()
+                .collect()
+        });
+        if released.is_empty() {
+            return Ok(());
+        }
+        let node = self.node();
+        if let Some(to) = wanted.moving.as_ref().filter(|to| **to != node) {
+            self.call_off_cut_move(id, to).await?;
+        }
+        self.give_up_disks(&released).await?;
+        tracing::info!(%id, disks = released.len(), "the disks the storage server here held let go are given up before the machine is started here: it opens what the cluster has of them");
+        Ok(())
+    }
+
+    /// Settles the move to `to` of `id`, which has no vmm here and whose disks
+    /// are let go here for that move, by having the cluster agree that the
+    /// move is called off, as a switch cut short with its vmm still here is
+    /// ([`Self::undo_half_switch`]). Exactly one of the two is in its log
+    /// first: a switch already agreed leaves the machine on `to`, and nothing
+    /// here is given up or started; a call-off agreed first refuses every
+    /// copy of the switch after it. Ok only once the cluster has the machine
+    /// here, moving nowhere.
+    async fn call_off_cut_move(&self, id: &MachineId, to: &NodeName) -> anyhow::Result<()> {
+        let (stayed, placement) = self
+            .parts
+            .cluster
+            .decide_placing(
+                Change::Stayed {
+                    machine: id.clone(),
+                    why: format!(
+                        "its move to {to} was cut short when its worker {} restarted: it is called off, and the machine starts again on {}",
+                        self.node(),
+                        self.node()
+                    ),
+                    doing: Doing::Move,
+                    point: None,
+                },
+                id,
+            )
+            .await;
+        if let Err(refused) = &stayed {
+            tracing::info!(%id, %to, "the cluster did not take the move's call-off: {refused}; where it has the machine now decides");
+        }
+        let node = self.node();
+        match placement {
+            Some(Placement::On { on, moving })
+                if on.as_ref() == Some(&node)
+                    && moving.as_ref().is_none_or(|moving| *moving == node) =>
+            {
+                tracing::info!(%id, %to, "a move cut short with no vmm of it left here is called off: the machine starts here");
+                // The worker it was going to forgets what came of it at once,
+                // not at its next pass.
+                if let Some(mut peer) = self.parts.cluster.peer(to) {
+                    let (id, to, from) = (id.clone(), to.clone(), node.clone());
+                    tokio::spawn(async move {
+                        let forgotten = peer
+                            .forget(crate::proto::ForgetRequest {
+                                machine: id.0.clone(),
+                                from: from.0,
+                                ..Default::default()
+                            })
+                            .await;
+                        if let Err(status) = forgotten {
+                            tracing::warn!(%id, %to, "the worker its move was going to did not forget it: {}", status.message());
+                        }
+                    });
+                }
+                Ok(())
+            }
+            Some(Placement::On { on: Some(on), .. }) if on != node => anyhow::bail!(
+                "its move to {to} was agreed before it could be called off: it is on {on} now, and it is not started here"
+            ),
+            Some(Placement::On { on: Some(_), .. }) => anyhow::bail!(
+                "its disks are let go here for its move to {to}, which the cluster has not called off yet: it starts here once it has"
+            ),
+            Some(Placement::On { on: None, .. }) => {
+                anyhow::bail!("the cluster has it on no worker now: it is not started here")
+            }
+            Some(Placement::Gone) => {
+                anyhow::bail!("the cluster no longer has it: it is not started here")
+            }
+            None => anyhow::bail!(
+                "its disks are let go here for its move to {to}, and this worker does not know yet whether the cluster called the move off: it starts here once it has"
+            ),
+        }
+    }
+
     /// Whether `id`, paused here, is the machine of a switch cut short: the
     /// storage server says one of its disks is let go as it is, or it is
     /// wanted running and the cluster has it moving elsewhere. A machine

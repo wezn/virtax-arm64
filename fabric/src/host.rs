@@ -333,6 +333,7 @@ fn ways_of(reaching: &BTreeSet<Reaching>) -> Ways {
             endpoint: reaching.endpoint.octets(),
             router: reaching.router.octets(),
             _pad: [0; 2],
+            vni: reaching.vni.get(),
         };
     }
     ways.count = u32::try_from(reaching.len().min(MOST_WAYS)).unwrap_or(0);
@@ -360,6 +361,7 @@ impl Learned for LearnedMap {
                 .map(|way| Reaching {
                     endpoint: Ipv4Addr::from(way.endpoint),
                     router: RouterAddress::new(way.router),
+                    vni: Vni::new(way.vni).unwrap_or(vni),
                 })
                 .collect();
             read.insert((vni, block), reaching);
@@ -513,6 +515,62 @@ impl Cards for HostCards {
 pub struct Lazy<M> {
     pins: std::path::PathBuf,
     map: Option<M>,
+}
+
+/// Carries what the learned map of the builds before
+/// ([`virtax_fabric_maps::LEARNED_BEFORE`]) in `pins` holds over into this
+/// build's ([`LEARNED`]), each way under its network's own number (0), and
+/// then lets its pin go: so that a speaker started anew at an upgrade holds
+/// what the host held, as it does at any start. A program of the build
+/// before that still holds the old map keeps it as long as it runs. Says how
+/// linux/bpf.h's BPF_NOEXIST: an entry put only where there is none.
+const BPF_NOEXIST: u32 = 1;
+
+/// many entries were carried over, or none when there was no such pin.
+pub fn carry_over_the_learned_map_before(pins: &Path) -> io::Result<Option<usize>> {
+    let before = pins.join(virtax_fabric_maps::LEARNED_BEFORE);
+    let data = match MapData::from_pin(&before) {
+        Ok(data) => data,
+        Err(_) if !before.exists() => return Ok(None),
+        Err(error) => return Err(not_open(error)),
+    };
+    judged(&data, virtax_fabric_maps::LEARNED_BEFORE_SHAPE)?;
+    let old = LpmTrie::<_, Reached, virtax_fabric_maps::WaysBefore>::try_from(
+        aya::maps::Map::LpmTrie(data),
+    )
+    .map_err(not_open)?;
+    let entries: Vec<(Key<Reached>, virtax_fabric_maps::WaysBefore)> =
+        old.iter().collect::<Result<_, _>>().map_err(not_open)?;
+    let mut learned = match LearnedMap::open(pins) {
+        Ok(map) => map,
+        Err(_) if !pins.join(LEARNED).exists() => LearnedMap::make(pins)?,
+        Err(error) => return Err(error),
+    };
+    for (key, before) in &entries {
+        let mut ways = Ways {
+            count: before.count.min(MOST_WAYS as u32),
+            ..Ways::default()
+        };
+        for (way, was) in ways.ways.iter_mut().zip(&before.ways) {
+            *way = Way {
+                endpoint: was.endpoint,
+                router: was.router,
+                _pad: [0; 2],
+                vni: 0,
+            };
+        }
+        // Never over an entry this build wrote: an old pin that outlived a
+        // carry over (its removal failed) is carried again only where this
+        // build's map has nothing.
+        match learned.map.insert(key, &ways, u64::from(BPF_NOEXIST)) {
+            Ok(()) => {}
+            Err(aya::maps::MapError::SyscallError(failed))
+                if failed.io_error.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(error) => return Err(refused(error, LEARNED_SHAPE.entries)),
+        }
+    }
+    std::fs::remove_file(&before)?;
+    Ok(Some(entries.len()))
 }
 
 pub type LazyLearned = Lazy<LearnedMap>;

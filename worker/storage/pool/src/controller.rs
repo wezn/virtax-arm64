@@ -158,21 +158,72 @@ impl Controller {
     }
 
     pub fn namespaces(&mut self) -> Result<Vec<NamespaceIdentity>, Fault> {
-        let mut list = vec![0u8; IDENTIFY_DATA];
-        self.wire.command(
-            Step::Identify,
-            Sqe::identify(Cns::ActiveNamespaces, 0),
-            &[],
-            Some(&mut list),
-        )?;
-        pdu::namespace_list(&list)
+        self.active()?
             .into_iter()
             .map(|nsid| self.namespace(nsid))
             .collect()
     }
 
+    /// Every active NSID the controller shows, list after list: each list
+    /// holds the NSIDs above the one it is asked from, at most a list's
+    /// worth, and a list that ends short is the last.
+    fn active(&mut self) -> Result<Vec<u32>, Fault> {
+        const LISTED: usize = IDENTIFY_DATA / 4;
+        let mut active = Vec::new();
+        let mut from = 0u32;
+        loop {
+            let mut list = vec![0u8; IDENTIFY_DATA];
+            self.wire.command(
+                Step::Identify,
+                Sqe::identify(Cns::ActiveNamespaces, from),
+                &[],
+                Some(&mut list),
+            )?;
+            let listed = pdu::namespace_list(&list);
+            let full = listed.len() == LISTED;
+            let mut last = from;
+            for nsid in listed {
+                if nsid <= last {
+                    return Err(Fault::Protocol(Protocol::NamespaceList {
+                        after: last,
+                        nsid,
+                    }));
+                }
+                active.push(nsid);
+                last = nsid;
+            }
+            // NSIDs FFFFFFFEh and FFFFFFFFh may not begin a list.
+            if !full || last >= u32::MAX - 1 {
+                return Ok(active);
+            }
+            from = last;
+        }
+    }
+
+    /// The namespace whose NGUID is `nguid`, among every active one. One
+    /// whose Identify the target refuses (or answers with no size a
+    /// namespace can have) is passed over, as one removed meanwhile; if the
+    /// one sought is not found among the rest, that refusal is the answer,
+    /// as it may have been it.
     pub fn find(&mut self, nguid: &[u8; 16]) -> Result<Option<NamespaceIdentity>, Fault> {
-        Ok(self.namespaces()?.into_iter().find(|n| n.nguid == *nguid))
+        let mut passed = None;
+        for nsid in self.active()? {
+            match self.namespace(nsid) {
+                Ok(found) if found.nguid == *nguid => return Ok(Some(found)),
+                Ok(_) => {}
+                Err(
+                    fault @ (Fault::Refused { .. }
+                    | Fault::Protocol(Protocol::NamespaceSize { .. })),
+                ) => {
+                    passed.get_or_insert(fault);
+                }
+                Err(fault) => return Err(fault),
+            }
+        }
+        match passed {
+            Some(fault) => Err(fault),
+            None => Ok(None),
+        }
     }
 
     /// The asymmetric access log's change count and how many groups it

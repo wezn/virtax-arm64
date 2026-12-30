@@ -41,6 +41,7 @@ fn at_nine() -> State {
             build: String::from("b1"),
             applies: Some(crate::APPLIES),
             size: None,
+            of_itself: false,
         })),
     ));
     done::<model::Network>(apply(
@@ -57,6 +58,7 @@ fn raised(state: &mut State, to: u32) {
     done::<proto::Noted>(apply(
         state,
         change(Change::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to,
             judged: Vec::new(),
         })),

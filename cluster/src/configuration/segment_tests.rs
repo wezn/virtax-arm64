@@ -4,6 +4,7 @@ fn common(ranges: &str) -> Result<Common, toml::de::Error> {
     toml::from_str(&format!(
         r#"
         controls = [{{ name = "ctl-0", at = "10.0.0.1" }}]
+node_key = "node"
         ranges = [{ranges}]
         "#
     ))

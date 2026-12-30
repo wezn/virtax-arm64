@@ -335,7 +335,14 @@ fn a_config() -> serde_json::Value {
 
 fn converted(image: &ImageName, digest: &ImageDigest) -> Result<Converted, ImageError> {
     let mut disk = super::tests::Memory(Vec::new());
-    convert(image, digest, None, &known(image), &mut disk)
+    convert(
+        image,
+        digest,
+        None,
+        &known(image),
+        &std::env::temp_dir(),
+        &mut disk,
+    )
 }
 
 #[test]
@@ -451,6 +458,7 @@ fn an_index_gives_each_architecture_its_own_variant_and_either_is_made_on_any_ho
         None,
         &reach,
         Architecture::Arm64,
+        &std::env::temp_dir(),
         &mut disk,
     )
     .expect("a disk of arm64's variant is made, whatever this host is");
@@ -486,7 +494,16 @@ fn an_image_of_one_manifest_for_another_architecture_is_refused_in_the_specs_wor
             }
             Architecture::Arm64 => {
                 let mut disk = super::tests::Memory(Vec::new());
-                convert_for(&image, &digest, None, &known(&image), asked, &mut disk).map(|_| ())
+                convert_for(
+                    &image,
+                    &digest,
+                    None,
+                    &known(&image),
+                    asked,
+                    &std::env::temp_dir(),
+                    &mut disk,
+                )
+                .map(|_| ())
             }
         };
         assert!(
@@ -523,11 +540,11 @@ fn a_registry_that_answers_too_many_requests_with_no_body_is_busy_not_no_such_im
 }
 
 #[test]
-fn a_registry_s_errors_of_its_own_are_busy_in_its_words() {
+fn a_registry_s_errors_of_its_own_are_busy_by_their_codes_and_status() {
     for (answer, words) in [
         (
             too_many_requests(),
-            "TOOMANYREQUESTS: You have reached your unauthenticated pull rate limit.",
+            "429 Too Many Requests: TOOMANYREQUESTS",
         ),
         (
             ("503 Service Unavailable", Vec::new()),
@@ -542,7 +559,7 @@ fn a_registry_s_errors_of_its_own_are_busy_in_its_words() {
         let (image, digest) = served_busy(vec![Layer::tar(a_tar())], usize::MAX, answer);
         let resolved = resolve_for(&image, None, &known(&image), Architecture::of_this_host());
         assert!(
-            matches!(&resolved, Err(ImageError::Busy { reason, .. }) if reason.contains(words)),
+            matches!(&resolved, Err(ImageError::Busy { reason, .. }) if reason.contains(words) && !reason.contains("You have reached") && !reason.contains("<html>")),
             "{status}: {resolved:?}"
         );
         if status.starts_with("503") {
@@ -583,4 +600,199 @@ fn a_busy_registry_s_index_is_not_said_to_lack_the_variant_it_has() {
         matches!(&resolved, Err(ImageError::Busy { reason, .. }) if !reason.contains("has no variant")),
         "{resolved:?}"
     );
+}
+
+/// What a store, to which a registry sends the fetch of a layer, does with it.
+#[derive(Clone, Copy, Debug)]
+enum Store {
+    /// Answers nothing, for longer than the fetch waits.
+    Stalls,
+    /// Sends less of the body than its length.
+    Cuts,
+    /// Is not listening.
+    Refuses,
+    /// Answers 403 with S3's error, which repeats the request's signature.
+    Forbids,
+}
+
+/// A presigned URL's query, as a registry's redirect to its store carries it.
+const PRESIGNED: &str = "?X-Amz-Credential=CREDSECRET&X-Amz-Signature=SIGSECRET";
+
+/// A store of the test's own that does as `store` says: the presigned URL of
+/// a blob on it.
+fn a_store(store: Store) -> String {
+    let listener = TcpListener::bind((host_address(), 0)).expect("a port");
+    let url = format!(
+        "http://{}/bucket/blob{PRESIGNED}",
+        listener.local_addr().expect("an address")
+    );
+    if let Store::Refuses = store {
+        return url;
+    }
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            std::thread::spawn(move || {
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(1) => request.push(byte[0]),
+                        _ => return,
+                    }
+                }
+                match store {
+                    Store::Stalls => std::thread::sleep(std::time::Duration::from_secs(4)),
+                    Store::Cuts => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.write_all(&[0u8; 100]);
+                    }
+                    Store::Forbids => {
+                        let body = "<?xml version=\"1.0\"?><Error><Code>SignatureDoesNotMatch</Code><Message>no</Message><SignatureProvided>SIGSECRET</SignatureProvided><CanonicalRequest>GET\n/bucket/blob\nX-Amz-Credential=CREDSECRET&amp;X-Amz-Signature=SIGSECRET</CanonicalRequest></Error>";
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    Store::Refuses => {}
+                }
+            });
+        }
+    });
+    url
+}
+
+/// Serves an image whose layer the registry sends, by a 307, to `location`:
+/// the image's name and its manifest's digest.
+fn served_redirecting(location: String) -> (ImageName, ImageDigest) {
+    let (manifest, digest, blobs) =
+        manifest_of(a_config(), vec![Layer::tar(a_tar())], architecture());
+    let layer = blobs[1].0.clone();
+    let listener = TcpListener::bind((host_address(), 0)).expect("a port");
+    let address = listener.local_addr().expect("an address");
+    let (manifest, digest_served) = (Arc::new(manifest), digest.clone());
+    let (blobs, location) = (Arc::new(blobs), Arc::new(location));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let (manifest, digest, blobs, location, layer) = (
+                Arc::clone(&manifest),
+                digest_served.clone(),
+                Arc::clone(&blobs),
+                Arc::clone(&location),
+                layer.clone(),
+            );
+            std::thread::spawn(move || {
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(1) => request.push(byte[0]),
+                        _ => return,
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let mut words = request.split_whitespace();
+                let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                let (head, body): (String, Vec<u8>) = if path == "/v2/" {
+                    (
+                        "200 OK\r\nContent-Type: application/json".to_owned(),
+                        b"{}".to_vec(),
+                    )
+                } else if path.starts_with("/v2/test/image/manifests/") {
+                    (
+                        format!(
+                            "200 OK\r\nContent-Type: {MANIFEST}\r\nDocker-Content-Digest: {digest}"
+                        ),
+                        manifest.to_vec(),
+                    )
+                } else if path == format!("/v2/test/image/blobs/{layer}") {
+                    (
+                        format!("307 Temporary Redirect\r\nLocation: {location}"),
+                        Vec::new(),
+                    )
+                } else if let Some((_, bytes)) = path
+                    .strip_prefix("/v2/test/image/blobs/")
+                    .and_then(|asked| blobs.iter().find(|(digest, _)| digest == asked))
+                {
+                    (
+                        "200 OK\r\nContent-Type: application/octet-stream".to_owned(),
+                        bytes.clone(),
+                    )
+                } else {
+                    (
+                        "404 Not Found\r\nContent-Type: application/json".to_owned(),
+                        b"{}".to_vec(),
+                    )
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                if method != "HEAD" {
+                    let _ = stream.write_all(&body);
+                }
+            });
+        }
+    });
+    (
+        ImageName::new(format!("{address}/test/image:latest")),
+        ImageDigest::new(digest),
+    )
+}
+
+#[test]
+fn a_layer_the_registry_sends_to_a_presigned_url_fails_in_words_without_its_signature() {
+    let stall = std::time::Duration::from_secs(1);
+    for store in [Store::Stalls, Store::Cuts, Store::Refuses, Store::Forbids] {
+        let (image, digest) = served_redirecting(a_store(store));
+        let reach = Reach::Operator.told();
+        for (road, outcome) in [
+            (
+                "a disk",
+                go::from_image(
+                    image.as_str(),
+                    digest.as_str(),
+                    None,
+                    &reach,
+                    Architecture::of_this_host(),
+                    &std::env::temp_dir(),
+                    go::Bounds {
+                        stall,
+                        unpacked: go::Unpacked::Whole,
+                    },
+                    &mut super::tests::Memory(Vec::new()),
+                ),
+            ),
+            (
+                "files",
+                go::files(
+                    image.as_str(),
+                    digest.as_str(),
+                    None,
+                    &reach,
+                    Architecture::of_this_host(),
+                    &std::env::temp_dir(),
+                    stall,
+                    &mut super::tests::Memory(Vec::new()),
+                ),
+            ),
+        ] {
+            let reason = match outcome {
+                go::Outcome::Unusable(reason) | go::Outcome::Busy(reason) => reason,
+                go::Outcome::Done { .. } | go::Outcome::Refused(_) => {
+                    panic!("{store:?}, {road}: the fetch did not fail")
+                }
+            };
+            assert!(!reason.contains("SECRET"), "{store:?}, {road}: {reason}");
+        }
+    }
 }

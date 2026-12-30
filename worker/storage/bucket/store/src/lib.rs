@@ -120,6 +120,15 @@ struct State {
     /// How many GETs and HEADs to come find no object though it is there, as
     /// a store does while an object is moved onto its key.
     missing: AtomicU64,
+    /// HEADs, then appends, to answer 503 SlowDown before anything is done.
+    slow_heads: AtomicU64,
+    slow_appends: AtomicU64,
+    /// How many puts (or appends) to come are taken and then answered 408,
+    /// as a store that timed out the request after taking it.
+    taken_timed_out: AtomicU64,
+    /// A key written again whole, with the same bytes as a new writing,
+    /// once its next HEAD is answered.
+    rewritten_after_head: Mutex<Option<String>>,
 }
 
 /// A write or a delete as the store applied or refused it: when, to which
@@ -299,6 +308,39 @@ impl Store {
     fn missing_now(&self) -> bool {
         self.state
             .missing
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    /// Answers the next `count` HEADs 503 SlowDown, doing nothing, as a store
+    /// busy for a moment does.
+    pub fn slow_next_heads(&self, count: u64) {
+        self.state.slow_heads.store(count, Ordering::SeqCst);
+    }
+
+    /// Answers the next `count` appends 503 SlowDown, taking none of them.
+    pub fn slow_next_appends(&self, count: u64) {
+        self.state.slow_appends.store(count, Ordering::SeqCst);
+    }
+
+    /// Takes the next `count` puts and appends and answers each 408 Request
+    /// Timeout, as when the answer of a write the store took is lost to a
+    /// timeout.
+    pub fn take_then_time_out_next(&self, count: u64) {
+        self.state.taken_timed_out.store(count, Ordering::SeqCst);
+    }
+
+    /// Writes `key` again, with the same bytes, as a new writing (a new tag)
+    /// once its next HEAD is answered, as another writer between a HEAD and
+    /// what follows it would.
+    pub fn rewrite_after_next_head(&self, key: &str) {
+        *locked(&self.state.rewritten_after_head) = Some(key.to_owned());
+    }
+
+    fn one_of(counter: &AtomicU64) -> bool {
+        counter
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
@@ -528,6 +570,9 @@ impl S3 for Store {
     ) -> S3Result<S3Response<HeadObjectOutput>> {
         self.counted();
         self.allowed(&req)?;
+        if Self::one_of(&self.state.slow_heads) {
+            return Err(s3_error!(SlowDown, "slowed on purpose"));
+        }
         if self.missing_now() {
             return Err(s3_error!(NoSuchKey, "missing on purpose"));
         }
@@ -535,6 +580,16 @@ impl S3 for Store {
             .get(&req.input.key)
             .cloned()
             .ok_or_else(|| s3_error!(NoSuchKey))?;
+        let rewrite = {
+            let mut rewritten = locked(&self.state.rewritten_after_head);
+            match rewritten.as_deref() == Some(req.input.key.as_str()) {
+                true => rewritten.take(),
+                false => None,
+            }
+        };
+        if let Some(key) = rewrite {
+            self.insert(&key, kept.data.clone());
+        }
         Ok(S3Response::new(HeadObjectOutput {
             content_length: Some(size(&kept.data)),
             e_tag: Some(ETag::Strong(kept.tag.trim_matches('"').to_owned())),
@@ -575,6 +630,9 @@ impl S3 for Store {
             .is_ok()
         {
             return Err(s3_error!(PreconditionFailed, "refused on purpose"));
+        }
+        if write_offset_bytes.is_some() && Self::one_of(&self.state.slow_appends) {
+            return Err(s3_error!(SlowDown, "slowed on purpose"));
         }
         if write_offset_bytes.is_some() && data.is_empty() {
             return Err(s3_error!(
@@ -668,6 +726,12 @@ impl S3 for Store {
             },
         );
         drop(objects);
+        if Self::one_of(&self.state.taken_timed_out) {
+            let mut timed_out =
+                S3Error::with_message(S3ErrorCode::RequestTimeout, "timed out on purpose");
+            timed_out.set_status_code(tonic::codegen::http::StatusCode::REQUEST_TIMEOUT);
+            return Err(timed_out);
+        }
         Ok(S3Response::new(PutObjectOutput {
             e_tag: Some(ETag::Strong(tag.trim_matches('"').to_owned())),
             ..Default::default()

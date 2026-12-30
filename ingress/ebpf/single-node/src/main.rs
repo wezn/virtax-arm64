@@ -26,6 +26,10 @@ static PORTS: HashMap<u32, u8> = HashMap::pinned(most::SINGLE_NODE_PORTS, 0);
 const IPV4: [u8; 2] = [0x08, 0x00];
 const ETHERNET: usize = 14;
 const KIND: usize = 12;
+/// The sender a frame from the card is given as it goes across: no
+/// machine's (a machine's is 02:00 and its address), so that the ingress
+/// node never takes what came from outside for a machine's call.
+const FROM_THE_CARD: Hardware = [0x02, 0x01, 0, 0, 0, 0];
 const FRAGMENT_OFFSET: u16 = 0x1fff;
 /// An IPv4 header's fixed part, with no options.
 const MINIMUM_HEADER: usize = 20;
@@ -60,7 +64,8 @@ fn ipv4(ctx: &TcContext) -> Option<Ipv4> {
 /// On the card's ingress: a packet for the public address and a port in the
 /// set goes into the ingress node's namespace as it came, but for the
 /// hardware address it is for, which becomes the namespace's end of the
-/// veth so that the node's own listeners take it. So does an ICMP error to
+/// veth so that the node's own listeners take it, and from no machine's
+/// ([`FROM_THE_CARD`]). So does an ICMP error to
 /// the address about a flow the ingress node answers (the packet it quotes
 /// is from the address and a port in the set): fragmentation needed above
 /// all, without which the path's MTU is never learned. Anything else is the
@@ -93,7 +98,7 @@ pub fn to_the_ingress(ctx: TcContext) -> i32 {
         return TCX_NEXT;
     }
     let peer: Hardware = config.peer;
-    if ctx.store(0, &peer, 0).is_err() {
+    if ctx.store(0, &peer, 0).is_err() || ctx.store(6, &FROM_THE_CARD, 0).is_err() {
         return TC_ACT_SHOT;
     }
     // SAFETY: bpf_redirect_peer only records where the packet goes once the program returns.

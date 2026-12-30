@@ -70,6 +70,49 @@ fn a_disk_someone_asked_for_reaches_the_registries_kept_and_never_the_cluster_s_
     );
 }
 
+/// registry_token_hosts under [common]: "own-domain" when not given, "any"
+/// as written, any other word refused; what it says goes to the image code
+/// with each fetch's reach.
+#[test]
+fn registry_token_hosts_reaches_every_fetch_s_reach_as_the_configuration_says_it() {
+    use virtax_cluster::configuration::RegistryTokenHosts;
+    let with = |line: &str| {
+        toml::from_str::<virtax_cluster::Configuration>(&format!(
+            r#"
+            [common]
+            controls = [{{ name = "ctl-0", at = "203.0.113.10:7400" }}]
+            addresses = "10.240.0.0/16"
+            kek = "a test kek"
+            node_key = "a test node key"
+            {line}
+
+            [own]
+            name = "worker-0"
+            at = "127.0.0.1"
+            "#
+        ))
+        .map(|configuration| configuration.common)
+    };
+    assert_eq!(common().registry_token_hosts, RegistryTokenHosts::OwnDomain);
+    let any = with(r#"registry_token_hosts = "any""#).expect("any is a word of it");
+    assert_eq!(any.registry_token_hosts, RegistryTokenHosts::Any);
+    assert_eq!(
+        with(r#"registry_token_hosts = "own-domain""#)
+            .expect("own-domain is a word of it")
+            .registry_token_hosts,
+        RegistryTokenHosts::OwnDomain
+    );
+    assert!(with(r#"registry_token_hosts = "anywhere""#).is_err());
+    assert_eq!(
+        public_reach(&a_cluster(), &any),
+        public_reach(&a_cluster(), &common()).with_any_token_host(true)
+    );
+    assert_ne!(
+        public_reach(&a_cluster(), &any),
+        public_reach(&a_cluster(), &common())
+    );
+}
+
 fn images(scratch: &std::path::Path) -> Images {
     let pools = virtax_images::open_pools(
         &[(

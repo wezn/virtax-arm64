@@ -5,13 +5,14 @@ use virtax_cluster::proto::{
     Health, Ingress, Learner, Member, Membership, Placement, Worker, learner,
 };
 
-use crate::control_api::{DrainFor, check_can_drain_worker};
+use crate::control_api::{DrainFor, arriving_said, check_can_drain_worker};
 use crate::render::render_all;
 use crate::spec::ClusterSpec;
 use crate::state::ClusterState;
 use crate::up::{
-    ReconcilePlan, control_probe_script, ingress_probe_script, parse_probe_output, plan_reconcile,
-    sha256_hex, worker_probe_script,
+    Holding, ReconcilePlan, StillHeld, control_probe_script, disks_held_by, ingress_probe_script,
+    leave_once_it_holds_nothing, parse_probe_output, plan_reconcile, sha256_hex,
+    worker_probe_script,
 };
 
 const INSTALL_NODE: &str = include_str!("../node/install-node.sh");
@@ -447,6 +448,59 @@ fn run_service_convergence_holding(
     vmm_changed: bool,
     holds: &str,
 ) -> (bool, Vec<String>) {
+    let (ok, calls) = run_service_convergence_at(
+        role,
+        active_units,
+        restart_flags,
+        daemon_reload,
+        drained,
+        vmm_changed,
+        holds,
+        &Speaker::NONE,
+    );
+    (ok, said_apart(calls))
+}
+
+/// `calls` without what the script said between them.
+fn said_apart(calls: Vec<String>) -> Vec<String> {
+    calls
+        .into_iter()
+        .filter(|call| !call.starts_with("said: "))
+        .collect()
+}
+
+/// A worker's speaker, as the tail of install-node.sh finds it.
+struct Speaker<'a> {
+    /// Where the endpoint's settings are (`$endpoint_root`): a worker with a
+    /// speaker when given.
+    endpoint: Option<&'a std::path::Path>,
+    /// Whether this run wrote the speaker's unit on a host that had none.
+    unit_new: bool,
+    /// The units whose start and restart fail.
+    failing: &'a [&'a str],
+}
+
+impl Speaker<'_> {
+    const NONE: Speaker<'static> = Speaker {
+        endpoint: None,
+        unit_new: false,
+        failing: &[],
+    };
+}
+
+/// As [`run_service_convergence_holding`], with the worker's speaker as
+/// `speaker` says.
+#[allow(clippy::too_many_arguments)]
+fn run_service_convergence_at(
+    role: &str,
+    active_units: &[&str],
+    restart_flags: &[&str],
+    daemon_reload: bool,
+    drained: bool,
+    vmm_changed: bool,
+    holds: &str,
+    speaker: &Speaker<'_>,
+) -> (bool, Vec<String>) {
     let mark_start = INSTALL_NODE
         .find("mark_restart() {")
         .expect("install-node.sh has mark_restart");
@@ -472,10 +526,18 @@ fn run_service_convergence_holding(
             active_units.join("|")
         )
     };
+    let failing_case = if speaker.failing.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "case \"$2\" in {}) case \"$1\" in start|restart) exit 1 ;; esac ;; esac\n",
+            speaker.failing.join("|")
+        )
+    };
     crate::stubs::executable(
         &bin.join("systemctl"),
         &format!(
-            "#!/bin/sh\nif [ \"$1\" = \"is-active\" ]; then\n    {active_case}\nfi\necho \"$*\" >> {}\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = \"is-active\" ]; then\n    {active_case}\nfi\necho \"$*\" >> {}\n{failing_case}exit 0\n",
             log.display()
         ),
     );
@@ -486,10 +548,16 @@ fn run_service_convergence_holding(
     }
 
     let script = format!(
-        "set -euo pipefail\nrole='{role}'\ndrained={}\nvmm_changed={}\nrestart_control=0\nrestart_console=0\nrestart_storage=0\nrestart_worker=0\nrestart_ingress=0\nrestart_speaker=0\ndaemon_reload={}\nprograms_down=0\nsay() {{ :; }}\nworker_holds() {{ printf '{}'; }}\n{}\n{}\n{}\n{}\n{}",
+        "set -euo pipefail\nrole='{role}'\ndrained={}\nvmm_changed={}\nrestart_control=0\nrestart_console=0\nrestart_storage=0\nrestart_worker=0\nrestart_ingress=0\nrestart_speaker=0\nendpoint_root='{}'\nspeaker_unit_new={}\ndaemon_reload={}\nprograms_down=0\nsay() {{ echo \"said: $*\" >> {}; }}\nworker_holds() {{ printf '{}'; }}\nkeep_to_root() {{ :; }}\n{}\n{}\n{}\n{}\n{}",
         usize::from(drained),
         usize::from(vmm_changed),
+        speaker
+            .endpoint
+            .map(|endpoint| endpoint.display().to_string())
+            .unwrap_or_default(),
+        usize::from(speaker.unit_new),
         usize::from(daemon_reload),
+        log.display(),
         holds,
         install_node_function("holds_nothing"),
         install_node_function("end_spare_vmms"),
@@ -521,6 +589,10 @@ fn run_service_convergence_holding(
     (output.status.success(), calls)
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn install_node_does_not_restart_active_unchanged_worker_services() {
     let (ok, calls) = run_service_convergence(
@@ -589,6 +661,295 @@ fn install_node_stops_worker_before_restarting_storage_without_double_restart() 
     );
 }
 
+/// A worker with an endpoint, its speaker's settings in a directory of its own.
+fn with_endpoint(
+    active_units: &[&str],
+    restart_flags: &[&str],
+    drained: bool,
+    vmm_changed: bool,
+) -> Vec<String> {
+    said_apart(with_endpoint_saying(
+        active_units,
+        restart_flags,
+        drained,
+        vmm_changed,
+        false,
+        &[],
+    ))
+}
+
+/// As [`with_endpoint`], the speaker's unit new on the host when `unit_new`,
+/// the `failing` units' starts failing, with what the script said between
+/// the calls ("said: …").
+fn with_endpoint_saying(
+    active_units: &[&str],
+    restart_flags: &[&str],
+    drained: bool,
+    vmm_changed: bool,
+    unit_new: bool,
+    failing: &[&str],
+) -> Vec<String> {
+    let root = TempDir::new().expect("temp dir");
+    std::fs::create_dir_all(root.path().join("etc/virtax")).expect("etc/virtax");
+    std::fs::write(
+        root.path().join("etc/virtax/endpoint.env"),
+        "VIRTAX_ENDPOINT=10.255.0.1\n",
+    )
+    .expect("endpoint.env");
+    let (ok, calls) = run_service_convergence_at(
+        "worker",
+        active_units,
+        restart_flags,
+        false,
+        drained,
+        vmm_changed,
+        NOTHING_HELD,
+        &Speaker {
+            endpoint: Some(root.path()),
+            unit_new,
+            failing,
+        },
+    );
+    assert!(ok);
+    calls
+        .into_iter()
+        .filter(|call| !call.starts_with("enable "))
+        .collect()
+}
+
+/// The speaker of a worker with an endpoint is started before the worker
+/// wherever the installer starts the worker itself, so that a speaker of a
+/// new build carries what the host's learned map held over before the
+/// worker's programs read it; a restart of the worker restarts its speaker
+/// (PartOf, Before) and is not followed by another restart of it.
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn install_node_starts_the_speaker_before_the_worker() {
+    // The storage server changed: the worker is stopped, its speaker with it.
+    assert_eq!(
+        with_endpoint(
+            &["virtax-storage.service", "virtax-worker.service"],
+            &["virtax-storage.service"],
+            false,
+            false
+        ),
+        [
+            "stop virtax-worker.service",
+            "restart virtax-storage.service",
+            "start virtax-speaker.service",
+            "start virtax-worker.service"
+        ]
+    );
+    // Spare vmms refreshed on a drained worker.
+    assert_eq!(
+        with_endpoint(
+            &["virtax-storage.service", "virtax-worker.service"],
+            &[],
+            true,
+            true
+        ),
+        [
+            "stop virtax-worker.service",
+            "kill --kill-who=all --signal=SIGTERM virtax-worker.service",
+            "start virtax-speaker.service",
+            "start virtax-worker.service"
+        ]
+    );
+    // The worker's program changed: one restart, which restarts its speaker first.
+    assert_eq!(
+        with_endpoint(
+            &[
+                "virtax-storage.service",
+                "virtax-worker.service",
+                "virtax-speaker.service"
+            ],
+            &["virtax-worker.service"],
+            false,
+            false
+        ),
+        ["restart virtax-worker.service"]
+    );
+    // A first install: nothing runs yet.
+    assert_eq!(
+        with_endpoint(&[], &[], false, false),
+        [
+            "start virtax-storage.service",
+            "start virtax-speaker.service",
+            "start virtax-worker.service"
+        ]
+    );
+    // Only the speaker's unit changed.
+    assert_eq!(
+        with_endpoint(
+            &[
+                "virtax-storage.service",
+                "virtax-worker.service",
+                "virtax-speaker.service"
+            ],
+            &["virtax-speaker.service"],
+            false,
+            false
+        ),
+        ["restart virtax-speaker.service"]
+    );
+}
+
+/// A worker that failed beside a speaker of the build before that still runs
+/// (a failure of the worker is not passed on to its speaker): wherever the
+/// installer starts the worker itself and the worker's program changed, the
+/// speaker is restarted first, so that the new speaker runs beside the new
+/// worker.
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_failed_worker_beside_a_running_speaker_gets_the_new_speaker_first() {
+    let beside = ["virtax-storage.service", "virtax-speaker.service"];
+    assert_eq!(
+        with_endpoint(&beside, &["virtax-worker.service"], false, false),
+        [
+            "restart virtax-speaker.service",
+            "start virtax-worker.service"
+        ],
+        "the worker not active"
+    );
+    assert_eq!(
+        with_endpoint(&beside, &["virtax-storage.service"], false, false),
+        [
+            "restart virtax-storage.service",
+            "restart virtax-speaker.service",
+            "start virtax-worker.service"
+        ],
+        "the storage server changed"
+    );
+    assert_eq!(
+        with_endpoint(&beside, &["virtax-worker.service"], true, true),
+        [
+            "kill --kill-who=all --signal=SIGTERM virtax-worker.service",
+            "restart virtax-speaker.service",
+            "start virtax-worker.service"
+        ],
+        "spare vmms refreshed on a drained worker"
+    );
+    assert_eq!(
+        with_endpoint(&beside, &[], false, false),
+        ["start virtax-worker.service"],
+        "nothing changed: the speaker that runs is left"
+    );
+}
+
+/// A speaker whose unit was there before this run and is down when the
+/// worker's program changed has a learned map to carry over: the worker is
+/// stopped, the speaker started, and the worker started, as where the storage
+/// server changed. One whose unit this run wrote (a build before had none) is
+/// started after the worker's restart.
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_speaker_that_is_down_starts_before_the_changed_worker() {
+    let up = ["virtax-storage.service", "virtax-worker.service"];
+    assert_eq!(
+        with_endpoint(&up, &["virtax-worker.service"], false, false),
+        [
+            "stop virtax-worker.service",
+            "start virtax-speaker.service",
+            "start virtax-worker.service"
+        ]
+    );
+    assert_eq!(
+        said_apart(with_endpoint_saying(
+            &up,
+            &["virtax-worker.service", "virtax-speaker.service"],
+            false,
+            false,
+            true,
+            &[]
+        )),
+        [
+            "restart virtax-worker.service",
+            "start virtax-speaker.service"
+        ],
+        "its unit new here"
+    );
+}
+
+/// A speaker that does not start does not keep the worker down: it is said,
+/// and the worker starts without it.
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_speaker_that_does_not_start_leaves_the_worker_to_start_without_it() {
+    let failing = ["virtax-speaker.service"];
+    let calls = with_endpoint_saying(
+        &["virtax-storage.service"],
+        &[],
+        false,
+        false,
+        false,
+        &failing,
+    );
+    let at = |wanted: &dyn Fn(&str) -> bool| {
+        calls
+            .iter()
+            .position(|call| wanted(call))
+            .unwrap_or_else(|| panic!("{calls:?}"))
+    };
+    let start = at(&|call| call == "start virtax-speaker.service");
+    let said = at(&|call| {
+        call.starts_with("said: virtax-speaker.service did not start")
+            && call.ends_with("the worker starts without it")
+    });
+    let worker = at(&|call| call == "start virtax-worker.service");
+    assert!(start < said && said < worker, "{calls:?}");
+    let calls = with_endpoint_saying(
+        &["virtax-storage.service", "virtax-speaker.service"],
+        &["virtax-storage.service"],
+        false,
+        false,
+        false,
+        &failing,
+    );
+    assert_eq!(
+        said_apart(calls.clone()),
+        [
+            "restart virtax-storage.service",
+            "restart virtax-speaker.service",
+            "start virtax-worker.service"
+        ]
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.starts_with("said: virtax-speaker.service did not start again")),
+        "{calls:?}"
+    );
+    let calls = with_endpoint_saying(
+        &["virtax-storage.service", "virtax-worker.service"],
+        &["virtax-worker.service"],
+        false,
+        false,
+        false,
+        &failing,
+    );
+    assert_eq!(
+        said_apart(calls),
+        [
+            "stop virtax-worker.service",
+            "start virtax-speaker.service",
+            "start virtax-worker.service"
+        ],
+        "a speaker down before the changed worker"
+    );
+}
+
 #[cfg_attr(
     windows,
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
@@ -612,6 +973,10 @@ fn install_node_starts_inactive_services_on_fresh_install() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn install_node_does_not_restart_active_unchanged_control_or_ingress_services() {
     let (ok, calls) = run_service_convergence(
@@ -697,6 +1062,10 @@ fn install_node_refreshes_spare_vmms_only_when_drained_and_vmm_changed() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn install_node_ends_no_vmm_of_a_drained_worker_that_still_holds_a_machine() {
     let (ok, calls) = run_service_convergence_holding(
@@ -854,6 +1223,10 @@ fn what_a_worker_holds_is_read_only_when_it_says_all_three() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_without_a_worker_unit_is_never_read_as_holding_nothing() {
     let dir = TempDir::new().expect("temp dir");
@@ -1029,17 +1402,33 @@ fn install_node_starts_the_workers_programs_before_it_lets_the_swap_go() {
     assert!(started < let_go, "the programs are started before");
 }
 
+/// The worker a kvm reload is tried on.
+#[derive(Clone, Copy)]
+struct KvmWorker {
+    drained: bool,
+    running: bool,
+}
+
+/// What a kvm reload did: whether the run succeeded, the calls the
+/// stand-ins saw, what it said, and the module's file in /etc/modprobe.d.
+struct KvmReloaded {
+    ok: bool,
+    calls: Vec<String>,
+    said: String,
+    next_boot: String,
+}
+
 /// Runs install-node.sh's `ensure_amd_avic` or `ensure_intel_apicv` (by
 /// `function`) on a host whose kvm module `module` has `param` off and whose
-/// CPU can have it, with the worker running, then `then`; answers whether the
-/// run succeeded, the calls the stand-ins saw, and what it said.
+/// CPU can have it, on `worker`, then `then`.
 fn kvm_reload(
     function: &str,
     module: &str,
     param: &str,
     cpu: &str,
+    worker: KvmWorker,
     then: &str,
-) -> (bool, Vec<String>, String) {
+) -> KvmReloaded {
     let dir = TempDir::new().expect("temp dir");
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).expect("bin dir");
@@ -1055,7 +1444,10 @@ fn kvm_reload(
     for (name, body) in [
         (
             "systemctl",
-            format!("echo \"systemctl $*\" >> {log}\nif [ \"$1\" = is-active ]; then exit 0; fi\n"),
+            format!(
+                "echo \"systemctl $*\" >> {log}\nif [ \"$1\" = is-active ]; then exit {}; fi\n",
+                if worker.running { 0 } else { 3 }
+            ),
         ),
         ("rmmod", format!("echo \"rmmod $*\" >> {log}\n")),
         (
@@ -1081,11 +1473,13 @@ fn kvm_reload(
             &dir.path().join("modprobe.d").display().to_string(),
         );
     let script = format!(
-        "set -euo pipefail\nscratch='{}'\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_dest=''\nswap_before=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ :; }}\n{}\n{}\n{}\n{}\n{}\n{}\ntrap swap_put_back EXIT\n{reload}\n{function}\n{then}\n",
+        "set -euo pipefail\nscratch='{}'\ndrained={}\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_dest=''\nswap_before=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ echo \"$*\" >&2; }}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\ntrap swap_put_back EXIT\n{reload}\n{function}\n{then}\n",
         dir.path().display(),
+        u8::from(worker.drained),
         install_node_function("put_whole"),
         install_node_function("put_text"),
         install_node_function("is_module_param_enabled"),
+        install_node_function("kvm_reload_waits"),
         install_node_function("worker_program_files"),
         install_node_function("put_back_worker_programs"),
         install_node_function("swap_put_back")
@@ -1109,11 +1503,18 @@ fn kvm_reload(
         .lines()
         .map(str::to_owned)
         .collect();
-    (
-        output.status.success(),
-        seen,
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+    let next_boot = std::fs::read_dir(dir.path().join("modprobe.d"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| std::fs::read_to_string(entry.path()).unwrap_or_default())
+        .collect();
+    KvmReloaded {
+        ok: output.status.success(),
+        calls: seen,
+        said: String::from_utf8_lossy(&output.stderr).into_owned(),
+        next_boot,
+    }
 }
 
 #[cfg_attr(
@@ -1126,7 +1527,13 @@ fn a_failure_after_the_worker_is_stopped_to_reload_kvm_starts_it_again() {
         ("ensure_amd_avic", "kvm_amd", "avic", "avic"),
         ("ensure_intel_apicv", "kvm_intel", "enable_apicv", "apicv"),
     ] {
-        let (ok, calls, said) = kvm_reload(function, module, param, cpu, "false");
+        let drained = KvmWorker {
+            drained: true,
+            running: true,
+        };
+        let KvmReloaded {
+            ok, calls, said, ..
+        } = kvm_reload(function, module, param, cpu, drained, "false");
         assert!(!ok, "{function}: the run stops");
         assert_eq!(
             calls,
@@ -1143,11 +1550,82 @@ fn a_failure_after_the_worker_is_stopped_to_reload_kvm_starts_it_again() {
             said.contains("the run stopped with the worker's programs stopped: the worker's programs are started again"),
             "{function}: {said}"
         );
-        let (ok, calls, _) = kvm_reload(function, module, param, cpu, "programs_down=0");
+        let KvmReloaded { ok, calls, .. } =
+            kvm_reload(function, module, param, cpu, drained, "programs_down=0");
         assert!(ok, "{function}: {calls:?}");
         assert!(
             !calls.iter().any(|call| call.starts_with("systemctl start")),
             "{function}: a run that goes on leaves the start to the service section: {calls:?}"
+        );
+    }
+}
+
+/// A run on a worker that is not drained, its program running, as `up` runs
+/// one that only lacks a running program: kvm's setting is written for the
+/// next boot, said, and nothing is stopped or loaded again; the speaker, part
+/// of the worker's unit, is left as it is with it.
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_worker_not_drained_gets_kvms_setting_for_the_next_boot_and_nothing_is_stopped() {
+    for (function, module, param, cpu, wanted) in [
+        (
+            "ensure_amd_avic",
+            "kvm_amd",
+            "avic",
+            "avic",
+            "options kvm_amd avic=1\n",
+        ),
+        (
+            "ensure_intel_apicv",
+            "kvm_intel",
+            "enable_apicv",
+            "apicv",
+            "options kvm_intel enable_apicv=1\n",
+        ),
+    ] {
+        let serving = KvmWorker {
+            drained: false,
+            running: true,
+        };
+        let reloaded = kvm_reload(function, module, param, cpu, serving, "true");
+        assert!(reloaded.ok, "{function}: {}", reloaded.said);
+        assert_eq!(
+            reloaded.calls,
+            vec!["systemctl is-active --quiet virtax-worker.service".to_owned()],
+            "{function}: nothing is stopped, unloaded or loaded"
+        );
+        assert_eq!(
+            reloaded.next_boot, wanted,
+            "{function}: the next boot's line"
+        );
+        let said: Vec<&str> = reloaded.said.lines().collect();
+        assert_eq!(said.len(), 1, "{function}: one line: {said:?}");
+        assert!(
+            said[0].starts_with(&format!("{module} has "))
+                && said[0].contains("loaded again with it at this worker's next drained run or reboot; nothing that runs is stopped for it"),
+            "{function}: {said:?}"
+        );
+
+        // A worker whose program does not run, as a new one is, has nothing
+        // to stop: kvm is loaded again there now.
+        let new = KvmWorker {
+            drained: false,
+            running: false,
+        };
+        let reloaded = kvm_reload(function, module, param, cpu, new, "true");
+        assert!(reloaded.ok, "{function}: {}", reloaded.said);
+        assert_eq!(
+            reloaded.calls,
+            vec![
+                "systemctl is-active --quiet virtax-worker.service".to_owned(),
+                "systemctl is-active --quiet virtax-worker.service".to_owned(),
+                format!("rmmod {module}"),
+                format!("modprobe {module}"),
+            ],
+            "{function}: loaded again without a stop"
         );
     }
 }
@@ -1308,4 +1786,258 @@ fn an_ingress_node_that_kept_its_table_for_the_boot_without_the_unit_enabled_is_
     let script = ingress_probe_script("0.2.0", &rendered.ingress[0]);
     assert!(script.lines().any(|line| line
         == "[ ! -e /var/lib/virtax/ingress/unanswered.nft ] || systemctl is-enabled --quiet virtax-unanswered.service 2>/dev/null || echo 'start:virtax-unanswered.service not enabled'"));
+}
+
+const LAYERS_SAID: &str = "DISK\tdisk-a\nOPEN\t-\nHELD\tworker-1\nLAYER\tIS\tWHOLE\tSEGMENTS\nl0\tfrozen\tyes\t3\nl1\tlive\t-\t0\n\nDISK\tdisk-b\nOPEN\tworker-0\nHELD\tworker-0\nLAYER\tIS\tWHOLE\tSEGMENTS\nl2\tlive\t-\t0\n\nDISK\tdisk-c\nOPEN\tworker-1\nHELD\t-\nLAYER\tIS\tWHOLE\tSEGMENTS\n";
+
+#[test]
+fn the_disks_a_worker_holds_are_those_it_has_open_or_still_holds() {
+    let held = |name| disks_held_by(LAYERS_SAID, name).expect("layers' own words are read");
+    assert_eq!(held("worker-1"), ["disk-a", "disk-c"]);
+    assert_eq!(held("worker-0"), ["disk-b"]);
+    assert!(held("worker-2").is_empty());
+    assert!(
+        disks_held_by("", "worker-1")
+            .expect("no words is no disk")
+            .is_empty()
+    );
+}
+
+const NOT_WHOLE_SAID: &str = "DISK\tLAYER\tOPEN\tHELD\ndisk-a\tl0\t-\tworker-1\n";
+
+#[test]
+fn words_that_are_not_layers_own_are_never_read_as_holding_nothing() {
+    for (said, why) in [
+        (NOT_WHOLE_SAID, "line 1"),
+        ("error: no such command\n", "line 1"),
+        ("DISK\tdisk-a\nHELD\tworker-1\n", "not the OPEN line"),
+        ("DISK\tdisk-a\nOPEN\t-\nHELD\t-\n", "ends in the middle"),
+        (
+            "DISK\tdisk-a\nOPEN\t-\nHELD\t-\nLAYER\tIS\tWHOLE\tSEGMENTS\nl1\tlive\tyes\t0\n",
+            "not a layer's line",
+        ),
+        (
+            "DISK\tdisk-a\nOPEN\t-\nHELD\t-\nLAYER\tIS\tWHOLE\tSEGMENTS\n\n",
+            "ends in the middle",
+        ),
+    ] {
+        let refused = format!(
+            "{:#}",
+            disks_held_by(said, "worker-2").expect_err("an answer that cannot be read is refused")
+        );
+        assert!(refused.contains(why), "{said:?}: {refused}");
+        assert!(refused.contains(said.trim_end()), "{refused}");
+    }
+}
+
+async fn left_on(said: &'static str) -> (anyhow::Result<bool>, bool) {
+    let left = std::cell::Cell::new(false);
+    let answered = leave_once_it_holds_nothing(
+        "worker-1",
+        std::time::Instant::now() + std::time::Duration::from_secs(600),
+        std::time::Duration::from_secs(600),
+        holding_now(),
+        || async {
+            Ok(StillHeld {
+                disks: disks_held_by(said, "worker-1")?,
+                arriving: Vec::new(),
+            })
+        },
+        || async {
+            left.set(true);
+            Ok(true)
+        },
+    )
+    .await;
+    (answered, left.get())
+}
+
+#[tokio::test]
+async fn a_garbled_answer_stops_the_run_before_the_worker_leaves() {
+    let (answered, left) = left_on("DISK\tdisk-a\nOPEN\t-\nsomething else\n").await;
+    answered.expect_err("a garbled answer stops the run");
+    assert!(!left);
+}
+
+#[tokio::test]
+async fn the_not_whole_table_stops_the_run_before_the_worker_leaves() {
+    let (answered, left) = left_on(NOT_WHOLE_SAID).await;
+    answered.expect_err("the --not-whole table is not layers' answer");
+    assert!(!left);
+}
+
+fn holding_now() -> Holding {
+    Holding {
+        apart: std::time::Duration::ZERO,
+        poll: std::time::Duration::from_millis(1),
+    }
+}
+
+#[tokio::test]
+async fn a_removed_worker_that_still_holds_a_disk_is_not_left() {
+    let left = std::cell::Cell::new(false);
+    let said = leave_once_it_holds_nothing(
+        "worker-1",
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(600),
+        holding_now(),
+        || async {
+            Ok(StillHeld {
+                disks: disks_held_by(LAYERS_SAID, "worker-1")?,
+                arriving: Vec::new(),
+            })
+        },
+        || async {
+            left.set(true);
+            Ok(true)
+        },
+    )
+    .await
+    .expect_err("a worker that holds a disk is not made to leave");
+    assert!(!left.get());
+    let said = format!("{said:#}");
+    assert!(
+        said.contains("it still holds the disks disk-a, disk-c; it was not made to leave"),
+        "{said}"
+    );
+}
+
+#[tokio::test]
+async fn a_removed_worker_leaves_once_it_holds_nothing_seen_twice() {
+    let looks = std::cell::Cell::new(0);
+    let left = std::cell::Cell::new(false);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let answered = leave_once_it_holds_nothing(
+        "worker-1",
+        deadline,
+        std::time::Duration::from_secs(600),
+        holding_now(),
+        || {
+            looks.set(looks.get() + 1);
+            let held = match looks.get() {
+                1 => disks_held_by(LAYERS_SAID, "worker-1").map(|disks| StillHeld {
+                    disks,
+                    arriving: Vec::new(),
+                }),
+                2 => Ok(StillHeld {
+                    disks: Vec::new(),
+                    arriving: vec![String::from("m-1")],
+                }),
+                _ => Ok(StillHeld::default()),
+            };
+            async move { held }
+        },
+        || async {
+            left.set(true);
+            Ok(true)
+        },
+    )
+    .await
+    .expect("a worker that holds nothing leaves");
+    assert!(answered && left.get());
+    assert_eq!(
+        looks.get(),
+        4,
+        "a disk held, then a machine arriving, then nothing seen twice"
+    );
+}
+
+fn placed(id: &str, on: &str, arriving_from: Option<&str>) -> virtax_cluster::proto::Placed {
+    virtax_cluster::proto::Placed {
+        id: id.to_owned(),
+        on: Some(on.to_owned()),
+        arriving: arriving_from.map(|from| virtax_cluster::proto::Arriving {
+            from: from.to_owned(),
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_machines_arriving_from_a_worker_are_those_whose_arriving_names_it_wherever_they_are_on() {
+    let machines = [
+        placed("m-3", "worker-0", Some("worker-1")),
+        placed("m-1", "worker-2", Some("worker-1")),
+        placed("m-2", "worker-1", None),
+        placed("m-4", "worker-1", Some("worker-0")),
+    ];
+    assert_eq!(
+        arriving_said(5, "worker-1", &machines).expect("the oldest the release applies says it"),
+        ["m-1", "m-3"]
+    );
+    assert!(
+        arriving_said(13, "worker-2", &machines)
+            .expect("newer rules say it")
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_cluster_older_than_the_fifth_rules_is_never_read_as_none_arriving() {
+    for rules in [0, 1, 4] {
+        let refused = format!(
+            "{:#}",
+            arriving_said(rules, "worker-1", &[placed("m-1", "worker-1", None)])
+                .expect_err("no arriving is recorded under older rules")
+        );
+        assert!(
+            refused.contains(&format!("agreed rules {rules}, older than the fifth rules"))
+                && refused.contains("the run stops before it leaves"),
+            "{refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_removed_worker_a_machine_still_arrives_from_is_not_left() {
+    let left = std::cell::Cell::new(false);
+    let machines = [placed("m-1", "worker-0", Some("worker-1"))];
+    let said = leave_once_it_holds_nothing(
+        "worker-1",
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(600),
+        holding_now(),
+        || async {
+            Ok(StillHeld {
+                disks: disks_held_by("", "worker-1")?,
+                arriving: arriving_said(13, "worker-1", &machines)?,
+            })
+        },
+        || async {
+            left.set(true);
+            Ok(true)
+        },
+    )
+    .await
+    .expect_err("a worker a machine still arrives from is not made to leave");
+    assert!(!left.get());
+    let said = format!("{said:#}");
+    assert!(
+        said.contains("it still holds the machines m-1, still arriving where they moved from it; it was not made to leave"),
+        "{said}"
+    );
+}
+
+#[tokio::test]
+async fn a_cluster_older_than_the_fifth_rules_stops_the_run_before_the_worker_leaves() {
+    let left = std::cell::Cell::new(false);
+    leave_once_it_holds_nothing(
+        "worker-1",
+        std::time::Instant::now() + std::time::Duration::from_secs(600),
+        std::time::Duration::from_secs(600),
+        holding_now(),
+        || async {
+            Ok(StillHeld {
+                disks: disks_held_by("", "worker-1")?,
+                arriving: arriving_said(1, "worker-1", &[])?,
+            })
+        },
+        || async {
+            left.set(true);
+            Ok(true)
+        },
+    )
+    .await
+    .expect_err("an answer that cannot say what arrives stops the run");
+    assert!(!left.get());
 }

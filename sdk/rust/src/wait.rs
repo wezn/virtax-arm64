@@ -163,7 +163,7 @@ async fn settle(
         if let Some(arrival) = judged(now, until, asked, seen) {
             return Ok(arrival);
         }
-        match (events.next(client).await?, until) {
+        match (events.next_or_read(client).await, until) {
             (Next::Moved(moved), Until::Moved { to: Some(to), .. }) if moved == to.as_str() => {
                 seen.switched = true;
                 seen.current = true;
@@ -287,7 +287,15 @@ fn moved(now: Machine, from: Option<&NodeName>, to: &NodeName, seen: Seen) -> Op
 /// a stream begins when it starts it, so everything that happens from then on is in it, the call-off of what is asked
 /// included. Asked for before, what is done before the stream starts would be told to no one, and a read cannot tell a
 /// call-off from the one before it.
-const STARTED_WITHIN: Duration = Duration::from_secs(10);
+pub(crate) const STARTED_WITHIN: Duration = Duration::from_secs(10);
+
+/// How often a wait or a watch reads the machine although no event about it came, as the Python and TypeScript SDKs
+/// do: a read that answered from before the last event (one control node can tell of a change a moment before
+/// another, which the reads go to, shows it) or a stream lost unseen then holds it up only until the next read.
+const READ_EVERY: Duration = Duration::from_secs(3);
+
+/// How long the events wait before they are followed again after they ended or broke, as in the other SDKs.
+pub(crate) const FOLLOWED_AGAIN: Duration = Duration::from_millis(250);
 
 /// The words of a wait whose stream of events did not start: nothing was asked.
 #[derive(Debug)]
@@ -305,7 +313,9 @@ impl std::error::Error for NotStarted {}
 /// made has no id before it is made.
 struct Following {
     machine: Option<MachineId>,
-    events: Box<Streaming<cluster_api::Event>>,
+    /// None while the events could not be followed again: the machine is
+    /// read meanwhile, and they are tried again at each next.
+    events: Option<Box<Streaming<cluster_api::Event>>>,
     followed: FollowedAgain,
 }
 
@@ -337,7 +347,7 @@ impl Following {
         };
         Ok(Self {
             machine,
-            events: Box::new(events),
+            events: Some(Box::new(events)),
             followed: FollowedAgain::default(),
         })
     }
@@ -346,28 +356,46 @@ impl Following {
         self.machine = Some(machine);
     }
 
-    async fn reopen(&mut self, client: &Client) -> Result<(), Error> {
+    /// The events followed again from the position before the last one seen, a moment after they ended or broke, as
+    /// the Python and TypeScript SDKs do; when that fails the wait goes on by reading, and it is tried again at the next
+    /// [`Following::next`].
+    async fn again(&mut self, client: &Client) {
+        self.events = None;
+        tokio::time::sleep(FOLLOWED_AGAIN).await;
         let request = cluster_api::EventsRequest {
             after: self.followed.after(None),
             follow: Some(true),
             machine: self.machine.clone().map(String::from),
             node: None,
         };
-        let opened = client.services.cluster.clone().events(request).await?;
-        *self.events = opened.into_inner();
-        Ok(())
+        let mut cluster = client.services.cluster.clone();
+        self.events = match tokio::time::timeout(STARTED_WITHIN, cluster.events(request)).await {
+            Ok(Ok(opened)) => Some(Box::new(opened.into_inner())),
+            Ok(Err(_)) | Err(_) => None,
+        };
+    }
+
+    /// The next event about the machine, or [`Next::About`] once [`READ_EVERY`] has passed without one, so that the
+    /// machine is read again either way.
+    async fn next_or_read(&mut self, client: &Client) -> Next {
+        tokio::time::timeout(READ_EVERY, self.next(client))
+            .await
+            .unwrap_or(Next::About)
     }
 
     /// Waits for the next event about the machine. A stream that had to be followed again counts as one: the machine
     /// is read again after it, so nothing done in between is missed.
-    async fn next(&mut self, client: &Client) -> Result<Next, Error> {
-        let events = &mut self.events;
+    async fn next(&mut self, client: &Client) -> Next {
         loop {
+            let Some(events) = &mut self.events else {
+                self.again(client).await;
+                return Next::About;
+            };
             let event = match events.message().await {
                 Ok(Some(event)) => event,
                 Ok(None) | Err(_) => {
-                    self.reopen(client).await?;
-                    return Ok(Next::About);
+                    self.again(client).await;
+                    return Next::About;
                 }
             };
             if !self.followed.fresh(&event) {
@@ -378,18 +406,18 @@ impl Following {
             };
             match &event.what {
                 Some(What::MachineRemoved(removed)) if removed.machine == machine.as_str() => {
-                    return Ok(Next::Removed);
+                    return Next::Removed;
                 }
                 Some(What::Changed(changed)) if changed.id == machine.as_str() && changed.gone => {
-                    return Ok(Next::Removed);
+                    return Next::Removed;
                 }
                 Some(What::MachineMoved(moved)) if moved.machine == machine.as_str() => {
-                    return Ok(Next::Moved(moved.to.clone()));
+                    return Next::Moved(moved.to.clone());
                 }
                 Some(What::MachineCalledOff(off)) if off.machine == machine.as_str() => {
-                    return Ok(Next::CalledOff);
+                    return Next::CalledOff;
                 }
-                Some(what) if about(what, machine) => return Ok(Next::About),
+                Some(what) if about(what, machine) => return Next::About,
                 _ => {}
             }
         }
@@ -446,13 +474,14 @@ impl Watch {
                         return;
                     }
                 }
-                match events.next(&client).await {
-                    Ok(Next::About | Next::Moved(_) | Next::CalledOff) => {}
-                    Ok(Next::Removed) => return,
-                    Err(failed) => {
-                        let _ = tell.send(Err(failed)).await;
-                        return;
-                    }
+                // A watch dropped ends here, not only at its next change:
+                // it is read every READ_EVERY, which it never would be for.
+                let next = tokio::select! {
+                    () = tell.closed() => return,
+                    next = events.next_or_read(&client) => next,
+                };
+                if let Next::Removed = next {
+                    return;
                 }
             }
         });

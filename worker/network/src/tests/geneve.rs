@@ -268,6 +268,7 @@ fn a_public_port_named_over_the_real_tunnel_is_kept_for_the_flow_when_it_is_the_
         let mut network = with_the_machine_here(settings, &[INGRESS]);
         let ours = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 443);
         let call = inner_of(&tcp_frame((CALLER, 40010), (MACHINE, 80), 0x02));
+        super::in_the_view(&mut network, (MACHINE, 80), ours, Transport::Tcp);
         send(
             INGRESS,
             &geneve_public(maps::wrapped::PUBLIC, ours, 2, &call),
@@ -598,6 +599,7 @@ fn a_full_size_segment_without_the_option_arrives_whole_and_its_flow_still_answe
             .expect("an underlay of 1500 bytes");
         let ours = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 443);
         let call = inner_of(&tcp_frame((CALLER, 40020), (MACHINE, 80), 0x02));
+        super::in_the_view(&mut network, (MACHINE, 80), ours, Transport::Tcp);
         send(
             INGRESS,
             &geneve_public(maps::wrapped::PUBLIC, ours, 2, &call),

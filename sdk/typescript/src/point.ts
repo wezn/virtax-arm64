@@ -16,6 +16,8 @@ interface PointCommon extends Described {
   readonly needs: Needs;
   /** There when the point is pinned: how far the cluster has got with keeping it on every worker of its architecture. */
   readonly pinned?: Pinned;
+  /** When the point was taken. */
+  readonly made: Date;
 }
 
 export interface OciPoint extends PointCommon {

@@ -131,7 +131,7 @@ fn switched(coming: &Coming) {
 
 /// The machine's tap here.
 fn tap() -> String {
-    crate::vmm::tap_name("vx", "m", "eth0")
+    crate::taps::first("vx", "m", "eth0")
 }
 
 /// How the worker found what it found after it started again.

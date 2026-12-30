@@ -11,7 +11,9 @@
 # runs another kernel than the build's tree kernel, the module comes from the release's package: built in the
 # preflight (apt-get and dpkg stand-ins), refused there when dpkg fails or DKMS's module says another source, a .zst
 # module unpacked; a worker restarted onto such a kernel with no module loaded holds nothing and is rolled; and a
-# put-back there refuses a kept module built for another kernel.
+# put-back there refuses a kept module built for another kernel. The swap lays the build's guest tree whole (its one
+# init library, none kept beside; those before kept for a roll back), the preflight says so, and a drain onto a
+# worker that lacks a library its machines may run goes through a point only with --through-points.
 #
 # usage: rollout-module-test [ROLLOUT]     prints one line per case, then PASS or FAIL
 #
@@ -276,6 +278,40 @@ result "a .zst module from DKMS is unpacked into bin/ and loaded" '[ $status = 0
 package_case pkgsame; echo pkg-module > "$node/bin/virtax_host.ko"; echo sv-pkg-module > "$VIRTAX_MODULE_SYS/srcversion"
 ( worker_preflight worker-9 "$node" "$sha" module && worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
 result "a loaded module that says the package's source is not touched" '[ $status = 0 ] && ! grep -qE "^(dpkg|rmmod|insmod)" "$CALLS"'
+
+# The build's tree is laid whole, as the installer lays it: the worker's assets become the build's with its one init
+# library, none of the libraries before kept beside; those before are kept for a roll back; the preflight says so.
+EMPTY='{"abi":2,"in_memory":0,"put_away":0,"room":549755813888,"layers":0,"regions":0}'
+setup tree; look "$EMPTY" "$node/bin"
+mkdir -p "$new/assets/init/def456" "$node/bin/assets/init/0123ab" && echo new-init > "$new/assets/init/def456/init"
+( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "the preflight says the assets become the build's tree whole, its library alone" '[ $status = 0 ] && grep -q "its assets become ${sha:0:12}.s tree whole, init library def456 (no library kept beside: now 2 here)" "$root/out" && ! grep -q "libraries kept" "$root/out"'
+setup tree-swap; look "$EMPTY" "$new"
+mkdir -p "$new/assets/init/def456" "$node/bin/assets/init/0123ab" && echo new-init > "$new/assets/init/def456/init"
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "the swap lays the build's tree whole: its library alone, none kept beside" '[ $status = 0 ] && [ "$(ls "$node/bin/assets/init")" = def456 ] && [ "$(cat "$node/bin/assets/init/def456/init")" = new-init ]'
+result "the libraries before are kept for a roll back" '[ "$(ls "$(find "$node/bin" -maxdepth 1 -name "before-$sha-*" -type d | head -n 1)/assets/init" | tr "\n" " ")" = "0123ab abc123 " ]'
+
+# The drain of a worker whose machines may run a library another worker lacks: through a point with
+# --through-points, said; refused without it.
+eval "$(sed -n '/^uncovered() {/,/^}/p;/^drain_lacks() {/,/^}/p' "$tool")"
+# shellcheck disable=SC2317 # say and fail are called by the drain_lacks eval brought in
+drained() {
+    (
+        workers=(worker-0 worker-1); declare -A held_libraries=([worker-0]="def456 " [worker-1]="abc123 ")
+        through_points=$1
+        say() { echo "said: $*"; }
+        fail() { echo "failed: $*"; exit 1; }
+        drain_lacks worker-1
+    )
+}
+said=$(drained 1); status=$?
+result "a drain onto a worker that lacks the library goes through a point with --through-points, said" '[ $status = 0 ] && grep -q "^said: draining worker-1 moves its machines through a point: worker-0 lacks abc123" <<<"$said"'
+said=$(drained ""); status=$?
+result "it is refused without --through-points" '[ $status = 1 ] && grep -q "^failed: draining worker-1 would move machines through a point: worker-0 lacks abc123 .*roll with --through-points to go on" <<<"$said"'
+# shellcheck disable=SC2317 # as above
+said=$( ( workers=(worker-0 worker-1); declare -A held_libraries=([worker-0]="def456 " [worker-1]="def456 "); through_points=""; say() { echo "said: $*"; }; fail() { echo "failed: $*"; exit 1; }; drain_lacks worker-1 ) ); status=$?
+result "a drain onto a worker of the same library says nothing" '[ $status = 0 ] && [ -z "$said" ]'
 
 # Each architecture's source has its own identity: an arm64 worker compares package_source_arm64, an x86-64 one
 # package_source, so one manifest leaves the module in place on the one and replaces it on the other.

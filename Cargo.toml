@@ -28,6 +28,7 @@ members = [
     "worker/images",
     "worker/kernel",
     "worker/network",
+    "worker/network/forward",
     "worker/network/maps",
     "worker/network/try",
     "worker/storage",
@@ -40,6 +41,7 @@ members = [
     "worker/try/stand-in",
     "worker/vmm",
     "worker/vmm/try/channel-guest",
+    "worker/vmm/try/prefault",
 ]
 exclude = ["ingress/ebpf", "worker/ebpf"]
 
@@ -68,6 +70,7 @@ virtax-init-proto = { path = "guest/init/proto" }
 virtax-fabric = { path = "fabric" }
 virtax-fabric-maps = { path = "fabric/maps" }
 virtax-network = { path = "worker/network" }
+virtax-forward-path = { path = "worker/network/forward" }
 virtax-network-maps = { path = "worker/network/maps" }
 virtax-machine = { path = "machine" }
 virtax-bucket = { path = "worker/storage/bucket" }
@@ -122,12 +125,13 @@ protox = "0.10"
 pty-process = { version = "0.5", features = ["async"] }
 rcgen = "0.14"
 russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa"] }
-russh-sftp = "4"
+russh-sftp = { version = "4", features = ["raw-string"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls-no-provider"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 sha2 = "0.11"
+hmac = "0.13"
 socket2 = { version = "0.6", features = ["all"] }
 rpds = "1"
 smallvec = "1"
@@ -136,6 +140,7 @@ signal-hook = "0.3"
 tar = "0.4"
 tempfile = "3"
 terminal_size = "0.4"
+subtle = "2.6"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time", "process"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

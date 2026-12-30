@@ -75,7 +75,8 @@ impl VmmSink {
         }
     }
 
-    fn machine(&self) -> Option<String> {
+    /// The machine this vmm's telemetry is labelled with, if any.
+    pub fn machine(&self) -> Option<String> {
         self.machine.read().ok().and_then(|guard| guard.clone())
     }
 

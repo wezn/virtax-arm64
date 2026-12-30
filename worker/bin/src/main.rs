@@ -5,7 +5,9 @@ mod console;
 mod control;
 mod dns;
 mod ending;
+mod fits;
 mod gic;
+mod hibernated;
 mod inside;
 mod link;
 mod local;
@@ -17,6 +19,7 @@ mod memory;
 mod metered;
 mod names;
 mod net;
+mod oom;
 mod peers;
 mod pinned;
 mod progress;
@@ -25,9 +28,11 @@ mod real;
 mod reported;
 mod resolved;
 mod room;
+mod seen_kept;
 mod services;
 mod speaker;
 mod state;
+mod taps;
 mod triggers;
 mod vhost_net;
 mod vmm;
@@ -662,12 +667,12 @@ fn check_config(flags: &CheckConfigFlags) -> ExitCode {
 
 async fn typed(flags: TypeFlags) -> anyhow::Result<()> {
     let key = match &flags.config {
-        Some(config) => Configuration::load_worker(config)?.common.node_key,
+        Some(config) => Some(Configuration::load_worker(config)?.common.node_key),
         None => None,
     };
     let lines = console::typed(
         &flags.at,
-        virtax_cluster::proof::NodeProof::new(key.as_ref()).carry(),
+        virtax_cluster::proof::NodeProof::new(key.as_ref())?.carry(),
         &flags.machine,
         &flags.command.join(" "),
         std::time::Duration::from_secs(flags.seconds),
@@ -685,6 +690,9 @@ fn refused(error: impl std::fmt::Display) -> ExitCode {
 }
 
 async fn storage_server(flags: StorageFlags) -> ExitCode {
+    // What the storage server makes on the host's disk is root's alone,
+    // before it opens or makes anything.
+    virtax_storage::private::from_now_on();
     let config = match virtax_storage::Config::load(&flags.config) {
         Ok(config) => config,
         Err(error) => return refused(anyhow::Error::from(error)),
@@ -824,6 +832,8 @@ fn network(
         largest_segments: Vec::new(),
         endpoint: endpoint.map(fabric_endpoint).transpose()?,
         single_node: flags.single_node_pins.clone(),
+        owners: Some(flags.held.with_file_name("owners")),
+        single_node_ingress: false,
     })?)
 }
 
@@ -988,7 +998,10 @@ async fn run_loaded(
                 },
             )
             .await?;
-            real.overcommits(own.overcommit);
+            real.overcommits(own.overcommit());
+            if let Some(put_away) = own.put_away.as_ref() {
+                real.keeps(away::keep(put_away, measure::host_memory()));
+            }
             let network = match flags.network {
                 true => Some(Networked {
                     said: endpoint.as_ref().map(|configured| {
@@ -1046,7 +1059,7 @@ async fn serve<C: cluster::Cluster>(
         Some(Networked { network, said }) => (Some(network), said),
         None => (None, None),
     };
-    let proof = virtax_cluster::proof::NodeProof::new(nodes.common().node_key.as_ref());
+    let proof = virtax_cluster::proof::NodeProof::new(Some(&nodes.common().node_key))?;
     let sockets = work::Sockets::default();
     let landing = work::Landing::default();
     let runs = work::runs::Runs::default();
@@ -1183,8 +1196,16 @@ async fn serve<C: cluster::Cluster>(
         vmms: flags.vmms,
         blocks: flags.blocks,
         held: flags.held,
-        taps: flags.taps,
+        taps: flags.taps.into(),
     };
+    let (seen_cache, seen_guest) = (
+        flags
+            .vmm_assets
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(virtax_vmm::assets::CACHE)),
+        flags.assets.clone(),
+    );
+    let seen_vmms = paths.vmms.clone();
     let processes = Arc::new(vmm::Program {
         program: paths.vmm.clone(),
         blocks: paths.blocks.clone(),
@@ -1234,11 +1255,13 @@ async fn serve<C: cluster::Cluster>(
     let worker = work::Worker::new(work::Parts {
         cluster: cluster.clone(),
         link,
-        memory: Arc::new(memory::Module::new(
-            move_reader,
-            move_self_check,
-            putting_away,
-        )),
+        memory: Arc::new(
+            memory::Module::new(move_reader, move_self_check, putting_away).keeping(
+                own.put_away
+                    .as_ref()
+                    .map(|put_away| away::keep(put_away, measure::host_memory())),
+            ),
+        ),
         processes,
         paths,
         spare: usize::try_from(own.worker().spare)?,
@@ -1290,6 +1313,10 @@ async fn serve<C: cluster::Cluster>(
         async { measure::on_own_thread(cluster.clone(), stop.clone(), putting_away, heard).await },
         async {
             pinned::keep(&*cluster, &pinning, stop.clone()).await;
+            anyhow::Ok(())
+        },
+        async {
+            seen_kept::keep(seen_cache, seen_guest, seen_vmms, stop.clone()).await;
             anyhow::Ok(())
         },
         async {

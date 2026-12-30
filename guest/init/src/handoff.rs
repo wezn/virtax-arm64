@@ -1,4 +1,4 @@
-use virtax_init_proto::init::{BeginRequest, Line, Mount};
+use virtax_init_proto::init::{BeginRequest, Line, Mount, NetSettings, Written};
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Handoff {
@@ -43,6 +43,85 @@ pub struct Handoff {
     /// Whether the machine goes off after the last end.
     #[prost(bool, tag = "16")]
     pub last_end_goes_off: bool,
+    /// What the library knew of the machine's nets: none from a library
+    /// before it was handed.
+    #[prost(message, optional, tag = "17")]
+    pub nets: Option<Nets>,
+    /// The kept commands that have a name, running or ended and not yet
+    /// forgotten: none from a library before they were handed.
+    #[prost(message, repeated, tag = "18")]
+    pub execs: Vec<Exec>,
+}
+
+/// What init knows of the machine's nets (nets::Known).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Nets {
+    /// Which of the machine's interfaces each net is, by its index.
+    #[prost(message, repeated, tag = "1")]
+    pub interfaces: Vec<NetIndex>,
+    /// What each net was last set to.
+    #[prost(message, repeated, tag = "2")]
+    pub set: Vec<NetSettings>,
+    /// The machine's first net.
+    #[prost(string, optional, tag = "3")]
+    pub first: Option<String>,
+    /// The master of each net whose interface the machine made a port of
+    /// its own.
+    #[prost(message, repeated, tag = "4")]
+    pub masters: Vec<NetIndex>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct NetIndex {
+    #[prost(string, tag = "1")]
+    pub net: String,
+    #[prost(uint32, tag = "2")]
+    pub index: u32,
+}
+
+/// A kept command (exec), as the library that handed off had it.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Exec {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// The command's pid, for the signals a join sends it.
+    #[prost(int32, tag = "2")]
+    pub pid: i32,
+    /// The process between init and the command, which writes how it ended
+    /// to `report`: init's child, adopted by the next library.
+    #[prost(int32, tag = "3")]
+    pub reporter: i32,
+    /// The descriptors of a command that still runs: its input, output and
+    /// errors, or its terminal, and how it ends. None for one that ended.
+    #[prost(int32, optional, tag = "4")]
+    pub input: Option<i32>,
+    #[prost(int32, optional, tag = "5")]
+    pub output: Option<i32>,
+    #[prost(int32, optional, tag = "6")]
+    pub errors: Option<i32>,
+    #[prost(int32, optional, tag = "7")]
+    pub terminal: Option<i32>,
+    #[prost(int32, optional, tag = "8")]
+    pub report: Option<i32>,
+    /// The last of what it wrote, from byte `tail_from` of all it wrote.
+    #[prost(message, repeated, tag = "9")]
+    pub tail: Vec<Written>,
+    #[prost(uint64, tag = "10")]
+    pub tail_from: u64,
+    /// How many bytes it wrote, and how many of what was typed it read.
+    #[prost(uint64, tag = "11")]
+    pub wrote: u64,
+    #[prost(uint64, tag = "12")]
+    pub read: u64,
+    /// From which byte on nobody had what it wrote.
+    #[prost(uint64, optional, tag = "13")]
+    pub unheld_from: Option<u64>,
+    /// How it ended, when it has and nobody was told.
+    #[prost(message, optional, tag = "14")]
+    pub ended: Option<Written>,
+    /// What was left of its timeout, in seconds, when it had one.
+    #[prost(double, optional, tag = "15")]
+    pub timeout_left: Option<f64>,
 }
 
 /// What init knows of a disk it mounted (disks::Mark), by its path.
@@ -138,6 +217,44 @@ mod tests {
             unanswered_counted: true,
             heard: 2,
             last_end_goes_off: true,
+            nets: Some(Nets {
+                interfaces: vec![NetIndex {
+                    net: "eth0".into(),
+                    index: 2,
+                }],
+                set: vec![NetSettings {
+                    net: "eth0".into(),
+                    address: "10.64.0.3".into(),
+                    gateway: "10.64.0.1".into(),
+                    largest: 1500,
+                    name_servers: vec!["10.64.0.1".into()],
+                    routes: vec!["10.80.0.0/16".into()],
+                    former: "10.64.0.2".into(),
+                }],
+                first: Some("eth0".into()),
+                masters: Vec::new(),
+            }),
+            execs: vec![Exec {
+                name: "build".into(),
+                pid: 50,
+                reporter: 49,
+                input: Some(10),
+                output: Some(11),
+                errors: Some(12),
+                terminal: None,
+                report: Some(13),
+                tail: vec![Written {
+                    written: Some(virtax_init_proto::init::written::Written::Output(
+                        b"made".to_vec(),
+                    )),
+                }],
+                tail_from: 4,
+                wrote: 8,
+                read: 3,
+                unheld_from: Some(6),
+                ended: None,
+                timeout_left: Some(1.5),
+            }],
         };
         let bytes = handoff.encode_to_vec();
         assert_eq!(Handoff::decode(bytes.as_slice()).unwrap(), handoff);

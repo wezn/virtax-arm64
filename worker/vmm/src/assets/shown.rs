@@ -153,6 +153,11 @@ pub struct Shown {
     name: SeenName,
     file: PathBuf,
     gained: bool,
+    /// A page of the file the assets with what the machine gained were last
+    /// kept in, mapped for as long as this names it: the machine maps the
+    /// file it was shown first, and the worker keeps the assets seen here
+    /// that a process maps.
+    named: Option<Mapping>,
 }
 
 impl Shown {
@@ -165,6 +170,7 @@ impl Shown {
             name,
             file: path.to_path_buf(),
             gained: false,
+            named: None,
         })
     }
 
@@ -201,6 +207,13 @@ impl Shown {
             let read = move |at: u64, into: &mut [u8]| mapping.read_at(at, into);
             let (name, file) = seen::write(cache, &header, self.image.bytes(), &read)?;
             tracing::info!(assets = %name, from = %self.name, "the assets with what the machine gained are kept");
+            let named = File::open(&file)
+                .and_then(|kept| Mapping::private(&kept, 0, seen::PAGE))
+                .map_err(|error| Unseen::Write {
+                    path: file.clone(),
+                    error,
+                })?;
+            self.named = Some(named);
             self.name = name;
             self.file = file;
             self.gained = false;

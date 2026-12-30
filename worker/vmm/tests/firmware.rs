@@ -326,3 +326,95 @@ async fn a_machine_boots_by_firmware_and_carries_on_from_its_state() {
     assert_eq!(ending, Some(Ending::PowerOff));
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
 }
+
+/// An efi machine has nothing of ours inside to put its hour right, so a
+/// pause leaves its clocks running on: after a pause of VIRTAX_TRY_ASLEEP (10
+/// s), the time since it booted has moved by the pause, and its hour is the
+/// host's.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a cloud image by firmware: needs root, KVM and the files that VIRTAX_TRY_* name"]
+async fn an_efi_machine_s_clocks_run_on_through_a_pause() {
+    virtax_program::logs();
+    let asleep = Duration::from_secs(
+        optional("VIRTAX_TRY_ASLEEP").map_or(10, |seconds| seconds.parse().unwrap()),
+    );
+    let size: u64 = 2048 << 20;
+    let seed = optional("VIRTAX_TRY_SEED");
+    let user = optional("VIRTAX_TRY_USER").unwrap_or_else(|| "debian".to_owned());
+    let password = optional("VIRTAX_TRY_PASSWORD").unwrap_or_else(|| "virtax".to_owned());
+    let mut files = BTreeMap::from([(
+        BlockName::from("root"),
+        HostFile::from(wanted("VIRTAX_TRY_DISK")),
+    )]);
+    if let Some(seed) = &seed {
+        files.insert(BlockName::from("seed"), HostFile::from(seed.clone()));
+    }
+    let fittings = Fittings {
+        interrupt_controller: fitting::InterruptController::GicV3,
+        seen: None,
+        boot: fitting::Boot::Firmware {
+            firmware: HostFile::from(wanted("VIRTAX_TRY_FIRMWARE")),
+        },
+        taps: Default::default(),
+        memory: None,
+        files,
+        state: None,
+        assets: None,
+    };
+    let first = machine(2, size, seed.is_some(), None);
+    let backing = Backing::File(Arc::new(memory::plain(size).unwrap()));
+    let (mut console, out) = Console::open();
+    let (vm, _ended) =
+        tokio::task::spawn_blocking(move || start(&first, &fittings, &backing, out, None))
+            .await
+            .unwrap();
+    if seed.is_some() {
+        console.wait("virtax-try: cloud-init ran", BOOT).await;
+    }
+    console.prompt(LOGIN, BOOT).await;
+    type_line(&vm, &user).await;
+    console.prompt("assword:", ANSWER).await;
+    type_line(&vm, &password).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let number = |line: &str| -> f64 {
+        line.split_whitespace()
+            .nth(2)
+            .and_then(|number| number.parse().ok())
+            .unwrap_or_else(|| panic!("no number in {line:?}"))
+    };
+    let host = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_secs_f64()
+    };
+    // How far the machine's hour is from the host's: whatever the image keeps
+    // it at (its RTC, to the second), the pause must not move it.
+    let ahead = number(&console.run(&vm, "date +%s", "hour-before").await) - host();
+    let before = number(
+        &console
+            .run(&vm, "cut -d' ' -f1 /proc/uptime", "before")
+            .await,
+    );
+    let _ = vm.pause();
+    tokio::time::sleep(asleep).await;
+    vm.resume().expect("the machine resumes");
+    let after = number(
+        &console
+            .run(&vm, "cut -d' ' -f1 /proc/uptime", "after")
+            .await,
+    );
+    let ahead_after = number(&console.run(&vm, "date +%s", "hour-after").await) - host();
+    println!(
+        "virtax-try: an efi machine paused {asleep:?}: the time since boot went from {before} to {after}; its hour was {ahead:.1} s from the host's before, {ahead_after:.1} s after"
+    );
+    assert!(
+        after - before >= asleep.as_secs_f64(),
+        "an efi machine's clocks stood still through the pause"
+    );
+    assert!(
+        (ahead_after - ahead).abs() <= 2.0,
+        "an efi machine's hour moved against the host's through the pause"
+    );
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+}

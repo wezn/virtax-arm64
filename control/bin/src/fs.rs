@@ -70,6 +70,7 @@ impl Service for Api {
             size: start.size,
             bytes: None,
             user: start.user,
+            new: None,
         };
         let (rest, refusals) = crate::given::after_opening(incoming, |message: WriteRequest| {
             Ok(match crate::given::more(message.request)? {
@@ -80,6 +81,7 @@ impl Service for Api {
                         size: None,
                         bytes: Some(files::Chunk { bytes: chunk.bytes }),
                         user: None,
+                        new: None,
                     }))
                 }
                 write_request::Request::Start(_) => None,

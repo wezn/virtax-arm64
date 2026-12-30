@@ -7,13 +7,29 @@ bench=${VIRTAX_TRY_BENCH:-1}
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../../.." && pwd)
 work=/var/tmp/virtax-pool
-storage_2=91cfa70d-b9f2-45d5-8c87-26d8c80e4e54
+if [ -z "${VIRTAX_TRY_POOL_NGUID:-}" ]; then
+    echo "set VIRTAX_TRY_POOL_NGUID to the NGUID of the pool's volume this writes to" >&2
+    exit 2
+fi
+storage_2=$VIRTAX_TRY_POOL_NGUID
 
-case "$host" in
-worker-0) host_id=9927973b-576a-4b2a-a9dc-46476fbd21e1 ;;
-worker-1) host_id=419f308a-1a1b-424a-87bd-fec269a259ca ;;
-*) echo "no host id is known for $host" >&2; exit 1 ;;
-esac
+# The host's id is the installation's: it comes from the environment.
+host_id=${VIRTAX_POOL_HOST_ID:-}
+if [ -z "$host_id" ]; then
+    echo "set VIRTAX_POOL_HOST_ID to the host id of $host, as its storage server's configuration says" >&2
+    exit 2
+fi
+
+# What reaches the pool comes from the environment, and goes on to the
+# worker: none of a pool is named here. A run without it says what to set and
+# does nothing.
+for name in VIRTAX_TRY_POOL_ADDR VIRTAX_TRY_POOL_SUBSYSTEM VIRTAX_TRY_POOL_HOST_NQN; do
+    if [ -z "${!name:-}" ]; then
+        echo "set VIRTAX_TRY_POOL_ADDR (the pool's first address), VIRTAX_TRY_POOL_SUBSYSTEM and VIRTAX_TRY_POOL_HOST_NQN: $name is not set" >&2
+        exit 2
+    fi
+done
+pool="VIRTAX_TRY_POOL_ADDR='$VIRTAX_TRY_POOL_ADDR' VIRTAX_TRY_POOL_SUBSYSTEM='$VIRTAX_TRY_POOL_SUBSYSTEM' VIRTAX_TRY_POOL_HOST_NQN='$VIRTAX_TRY_POOL_HOST_NQN'"
 
 cd "$repository"
 cargo build --release --package virtax-pool-try
@@ -30,7 +46,7 @@ cleanup() {
 trap cleanup EXIT
 cd $work
 export VIRTAX_LOG=\${VIRTAX_LOG:-info}
-VIRTAX_POOL_HOST_ID=$host_id ./"\$1" --ignored --nocapture --test-threads 1 on_pool
+$pool VIRTAX_POOL_HOST_ID=$host_id ./"\$1" --ignored --nocapture --test-threads 1 on_pool
 ./virtax-pool-try --host-id $host_id identify --only 1
 for connections in \$(test "$bench" = 1 && echo 1 4 8); do
     depth=\$((connections * 64))

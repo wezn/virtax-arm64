@@ -9,9 +9,19 @@ is plugged into it in the middle of a move (refused for its phase while it moves
 move-flows removes what it made from its own list; this stage then removes, by id and by the run's label, anything
 left.
 
+Then worker/try/fork-flows: fork-src keeps four connections (through a public port where it speaks first, through
+one where the caller only listens, its own to the outside echo server, and its own to fork-peer across its network);
+a point is captured of it and a machine started from the point on each worker. Its check, "a fork takes no
+connection from its machine", fails if any of the four breaks or goes silent, a copy has fork-src's address, or
+anything a copy sent under fork-src's address left its worker. When fork-flows could not judge (it says BROKEN:
+an answer it could not read, a tap it could not watch), only "fork-flows judged the copies" fails, and the
+product's check is not made.
+
 Figures: connections_broken (kept connections that broke, all moves), held_ms_flows (the median of the moves'
 held_us, ms), longest_gap_ms (the longest any flow, the outside client's included, went without an answer within a
-move), moves, moves_called_off.
+move), moves, moves_called_off; fork_longest_gap_ms (the longest any of fork-src's four went without an answer from
+the capture on), fork_left_as_its_machine (what the copies sent under fork-src's address that their workers did
+not drop: 0 on a pass).
 
     flows --out DIR --budget SECONDS --run RUN
     flows --cleanup --run RUN
@@ -108,7 +118,59 @@ def body(stage):
                  "lower")
     stage.check("the flows were read on every move", bool(rows) and bool(flows),
                 f"{len(rows)} moves, flows: {' '.join(flows) or 'none'}")
+    forks(stage, environment)
     return None
+
+
+def forks(stage, environment):
+    """worker/try/fork-flows, after move-flows, in what is left of the budget."""
+    log = open(stage.out / "fork-flows.log", "w")
+    judge = subprocess.Popen(["worker/try/fork-flows", *nightly.WORKERS], stdout=log, stderr=subprocess.STDOUT,
+                             env=environment, start_new_session=True)
+    stage.say(f"fork-flows runs (pid {judge.pid}), {stage.left():.0f} s at most; its output in fork-flows.log")
+    in_time = True
+    try:
+        judge.wait(timeout=max(60, stage.left()))
+    except subprocess.TimeoutExpired:
+        in_time = False
+        stage.say("fork-flows did not end within the budget: it is stopped (its own cleanup runs)")
+        os.killpg(judge.pid, signal.SIGTERM)
+        try:
+            judge.wait(timeout=90)
+        except subprocess.TimeoutExpired:
+            os.killpg(judge.pid, signal.SIGKILL)
+            judge.wait()
+    log.close()
+    said = (stage.out / "fork-flows.log").read_text(errors="replace").splitlines()
+    state = next((Path(match.group(1)) for line in said
+                  for match in [re.search(r"notes in (/tmp/fork-flows\.\S+)", line)] if match), None)
+    if state:
+        for name in ("copies.tsv", "failures", "broken", "made"):
+            if (state / name).exists():
+                shutil.copy(state / name, stage.out / f"fork-{name}")
+        for line in (state / "made").read_text().splitlines() if (state / "made").exists() else []:
+            words = line.split()
+            if len(words) >= 2 and words[0] in nightly.KINDS:
+                stage.keep(words[0], words[1])
+    verdict = next((line.strip() for line in reversed(said) if line.strip() in ("PASS", "FAIL", "BROKEN")), None)
+    # A fault of the check's own (BROKEN, or no verdict at all) says nothing of the product: it is its own check,
+    # and the product's is judged only when the check could judge.
+    judged = in_time and verdict in ("PASS", "FAIL")
+    stage.check("fork-flows judged the copies (not BROKEN)", judged,
+                f"exit {judge.returncode}, last word {verdict or 'none'}"
+                + ("; " + "; ".join(line for line in said if "BROKEN:" in line)[-500:] if not judged else ""))
+    if judged:
+        stage.check("a fork takes no connection from its machine", verdict == "PASS",
+                    "; ".join(line for line in said if "FAILURE" in line)[-500:] if verdict != "PASS" else "")
+    gaps = [int(words[1]) for line in said for words in [line.split()]
+            if len(words) >= 4 and words[0] in ("speaks-first", "listens", "outbound", "east-west")
+            and words[1].isdigit()]
+    stage.figure("fork_longest_gap_ms", max(gaps) if gaps else None, "ms", "lower")
+    copies = [line.split("\t") for line in
+              ((state / "copies.tsv").read_text().splitlines() if state and (state / "copies.tsv").exists() else [])]
+    left = [max(0, int(words[3]) - int(words[4])) for words in copies
+            if len(words) >= 5 and words[3].isdigit() and words[4].isdigit()]
+    stage.figure("fork_left_as_its_machine", sum(left) if left else None, "packets", "lower")
 
 
 nightly.main("flows", 180, body)

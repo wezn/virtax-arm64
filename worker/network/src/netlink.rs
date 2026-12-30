@@ -24,7 +24,6 @@ use crate::Error;
 // iproute2's rt_protos gives it no name.
 const OURS: u8 = 157;
 const MAIN: u8 = 254;
-const LOCAL: u8 = 255;
 const HOST_PREFIX: u8 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +45,24 @@ pub(crate) struct Here {
 pub(crate) struct Range {
     pub(crate) first: Ipv4Addr,
     pub(crate) length: u8,
+}
+
+impl Range {
+    fn mask(self) -> u32 {
+        u32::MAX
+            .checked_shl(32 - u32::from(self.length))
+            .unwrap_or(0)
+    }
+
+    /// Whether `address` is one of the range's.
+    pub(crate) fn holds(self, address: Ipv4Addr) -> bool {
+        (u32::from(address) ^ u32::from(self.first)) & self.mask() == 0
+    }
+
+    /// Whether every address of `other` is one of the range's.
+    pub(crate) fn covers(self, other: Self) -> bool {
+        other.length >= self.length && self.holds(other.first)
+    }
 }
 
 impl std::fmt::Display for Range {
@@ -201,6 +218,11 @@ impl Netlink {
             link.attributes
                 .push(LinkAttribute::Address(hardware.to_vec()));
         }
+        let driver = match kind {
+            Kind::Tunnel { .. } => "geneve",
+            Kind::Fabric { .. } => "vxlan",
+            Kind::Dummy => "dummy",
+        };
         let info = match kind {
             Kind::Tunnel { port } => vec![
                 LinkInfo::Kind(InfoKind::Geneve),
@@ -228,6 +250,12 @@ impl Netlink {
         match made {
             Ok(_) => Ok(true),
             Err(error) if error.raw_os_error() == Some(libc::EEXIST) => Ok(false),
+            // The kernel loads a link's driver as it is asked for one; a
+            // kind it has no driver for, built in or as a module, it refuses.
+            Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => Err(Error::NoDriver {
+                device: name.to_owned(),
+                driver,
+            }),
             Err(source) => Err(Error::Netlink {
                 action: format!("making {name}"),
                 source,
@@ -409,11 +437,9 @@ impl Netlink {
             .collect())
     }
 
-    /// Every IPv4 address of every device of the host: each one's own
-    /// address and its broadcast address.
     /// Every IPv4 address the host takes for its own: each address of each
-    /// device with its broadcast address, and everything the kernel's local
-    /// table delivers here, as local or broadcast, but the blocks the
+    /// device with its broadcast address, and everything any of the kernel's
+    /// tables delivers here, as local or broadcast, but the blocks the
     /// programs take for the host's own whatever the tables say (0/8, 127/8,
     /// 224/4 and above).
     pub(crate) fn every_address(&mut self) -> Result<Here, Error> {
@@ -442,13 +468,12 @@ impl Netlink {
         let mut request = RouteMessage::default();
         request.header.address_family = AddressFamily::Inet;
         let answers = self.dump(
-            "reading the host's local table",
+            "reading the host's routes",
             RouteNetlinkMessage::GetRoute(request),
         )?;
         for route in answers.into_iter().filter_map(|answer| match answer {
             RouteNetlinkMessage::NewRoute(route)
-                if route.header.table == LOCAL
-                    && matches!(route.header.kind, RouteType::Local | RouteType::Broadcast) =>
+                if matches!(route.header.kind, RouteType::Local | RouteType::Broadcast) =>
             {
                 Some(route)
             }

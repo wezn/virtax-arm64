@@ -387,7 +387,8 @@ impl Catalog {
         if !path.exists() {
             let t = stage(&parent)?;
             let mut raw = File::create_new(t.path().join("base.ext4"))?;
-            let converted = virtax_images::convert(&image, &digest, None, &reach, &mut raw)?;
+            let converted =
+                virtax_images::convert(&image, &digest, None, &reach, t.path(), &mut raw)?;
             raw.sync_all()?;
             let says = converted.says;
             let meta = Image {

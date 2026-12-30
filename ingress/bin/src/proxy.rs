@@ -1,4 +1,5 @@
 mod asking;
+mod bounds;
 mod control;
 mod forward;
 mod hello;
@@ -22,7 +23,7 @@ use virtax_cluster::NodeName;
 use crate::state::{Learned, RangeUse};
 
 pub use asking::Asking;
-pub use control::Controls;
+pub use control::{Controls, Source};
 pub use wake::{Asked, Asker, Wakes};
 
 /// How much one direction of a connection passed through as it is carries
@@ -58,6 +59,8 @@ pub async fn serve(
     stop: CancellationToken,
 ) {
     let mut held: HashMap<IpAddr, CancellationToken> = HashMap::new();
+    // One bound for all the node's addresses and both ports.
+    let bounds = bounds::Bounds::of_this_host();
     loop {
         let wanted: HashSet<IpAddr> = learned
             .borrow_and_update()
@@ -80,6 +83,7 @@ pub async fn serve(
                     tokio::spawn(listen(
                         SocketAddr::new(address, port.number()),
                         port,
+                        bounds.clone(),
                         learned.clone(),
                         controls.clone(),
                         wakes.clone(),
@@ -104,6 +108,7 @@ pub async fn serve(
 async fn listen(
     at: SocketAddr,
     port: Port,
+    bounds: bounds::Bounds,
     learned: Learned,
     controls: Controls,
     wakes: Wakes,
@@ -129,7 +134,16 @@ async fn listen(
         };
         match accepted {
             Ok((stream, caller)) => {
+                // One more than the node holds, or than the caller's address
+                // may have, is closed at once.
+                let Some(admitted) = bounds.admit(caller.ip()) else {
+                    tracing::debug!(%caller, "a connection beyond what the node holds is closed");
+                    crate::metered::connection_refused_at_bounds();
+                    drop(stream);
+                    continue;
+                };
                 tokio::spawn(handle(
+                    admitted,
                     stream,
                     caller,
                     port,
@@ -147,6 +161,7 @@ async fn listen(
 }
 
 async fn handle(
+    admitted: bounds::Admitted,
     stream: TcpStream,
     caller: SocketAddr,
     port: Port,
@@ -163,8 +178,11 @@ async fn handle(
     };
     let ends = Ends { caller, local };
     match port {
-        Port::Https => secure::connection(stream, ends, learned, controls, wakes).await,
-        Port::Http => plain::connection(stream, ends, learned).await,
+        Port::Https => secure::connection(stream, ends, learned, controls, wakes, admitted).await,
+        Port::Http => {
+            plain::connection(stream, ends, learned).await;
+            drop(admitted);
+        }
     }
 }
 

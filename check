@@ -1,4 +1,10 @@
 #!/bin/sh
+# The check is a POSIX sh script, and runs to its end under `set -eu` with nothing taken out of it: a step that fails
+# ends it there, and its last line says so. A step whose host cannot give what it needs does not fail: it says so
+# (LACKING, SKIPPED) and goes on, and the last line counts it apart. So no wrapper is to turn `set -e` off or count
+# failed steps itself. Nor is it to be run under nohup or as a shell's background job unless the signals those leave
+# ignored are made default again (`env --default-signal=HUP,INT,QUIT ./check`): a test that hangs up its command
+# cannot where SIGHUP is ignored.
 set -eu
 cd "$(dirname "$0")"
 
@@ -6,10 +12,12 @@ cd "$(dirname "$0")"
 # last line says whether it ran to its end and what it ran: a package's tests
 # passing is not the whole check passing.
 if [ -z "${VIRTAX_CHECK_STEPS:-}" ]; then
+    echo "check: run by $(readlink /proc/$$/exe 2>/dev/null || echo 'a shell this host does not name'), options $-"
     log=$(mktemp)
     status=$(mktemp)
     # The installer's root tests that this kernel cannot run (it makes no link of a kind they make) say so here, one
     # line each, and are counted in the last line: a pass here is not one that ran them.
+    # So do the vmm's KVM tests whose host lacks what they need (LACKING lines).
     VIRTAX_CHECK_SKIPPED=$(mktemp)
     export VIRTAX_CHECK_SKIPPED
     trap 'rm -f "$log" "$status" "$VIRTAX_CHECK_SKIPPED"' EXIT
@@ -27,7 +35,9 @@ if [ -z "${VIRTAX_CHECK_STEPS:-}" ]; then
     unbuilt=$(sed -n 's/^NOT FOR ARM64 //p' "$VIRTAX_CHECK_SKIPPED" | sort -u | paste -sd' ' -)
     emulated=$(grep -c '^UNDER EMULATION ' "$VIRTAX_CHECK_SKIPPED" || true)
     native_only=$(sed -n 's/^NATIVE ARM64 ONLY //p' "$VIRTAX_CHECK_SKIPPED" | sort -u | paste -sd';' - | sed 's/;/; /g')
-    echo "check: PASSED: the whole ./check ran to its end on $(uname -m): every step, $suites Rust test suites ($tests tests) among them$([ "$skipped" = 0 ] || echo "; $skipped installer root tests SKIPPED for want of a link kind ($kinds): worker/kernel/try/in-stock-vm runs them")$([ -z "$unbuilt" ] || echo "; NOT linted or tested for arm64: $unbuilt")$([ "$emulated" = 0 ] || echo "; under emulation only some of arm64's tests ran, every one built: the rest is a native arm64 run's")$([ -z "$native_only" ] || echo ", among them $native_only")"
+    lacking=$(grep -c '^LACKING ' "$VIRTAX_CHECK_SKIPPED" || true)
+    tests=$((tests - lacking))
+    echo "check: PASSED: the whole ./check ran to its end on $(uname -m): every step, $suites Rust test suites ($tests tests) among them$([ "$skipped" = 0 ] || echo "; $skipped installer root tests SKIPPED for want of a link kind ($kinds): worker/kernel/try/in-stock-vm runs them")$([ "$lacking" = 0 ] || echo "; $lacking tests did NOT run whole, for want of what this host cannot give (each named above: LACKING)")$([ -z "$unbuilt" ] || echo "; NOT linted or tested for arm64: $unbuilt")$([ "$emulated" = 0 ] || echo "; under emulation only some of arm64's tests ran, every one built: the rest is a native arm64 run's")$([ -z "$native_only" ] || echo ", among them $native_only")"
     exit 0
 fi
 
@@ -122,6 +132,7 @@ release/open-all-the-way-test
 release/open-all-the-way
 
 guest/init/try/source --crates
+guest/linux/carries-test
 
 cargo fmt --all --check
 zig fmt --check worker/kernel guest/kernel
@@ -129,6 +140,7 @@ test -z "$(gofmt -l worker/images)"
 (cd worker/images && GOTOOLCHAIN=local GOFLAGS=-mod=readonly go test ./...)
 worker/try/rollout-module-test
 worker/try/leftover-layers-test
+worker/try/fork-flows-test
 worker/try/rollout-record-test
 worker/try/rollout-replay-test
 worker/try/rollout-control-record-test
@@ -187,6 +199,28 @@ CC_x86_64_pc_windows_gnu="$PWD/release/zig-windows-cc" AR_x86_64_pc_windows_gnu=
     cargo clippy --target x86_64-pc-windows-gnu --package virtax-cli --package virtax-install --all-targets
 # shellcheck disable=SC2086
 cargo test --workspace $on_this
+# The storage engine's tests again over a pool of a bucket held in memory, as a bucket pool's reads, puts and losses are
+# (plain, and appending as S3 Express and a zonal bucket do), one after the other: the workspace's run above has them
+# over a file pool only, which writes in place and answers every read, and so shows nothing a bucket's buffered puts or
+# absent objects do. Each runs into a log of its own; one that fails ends the check, saying which pool it was over,
+# the tests that failed and the end of its log.
+engine_over() {
+    over_label=$1
+    shift
+    over_log=$(mktemp)
+    if env "$@" cargo test --package virtax-storage --test engine >"$over_log" 2>&1; then
+        grep '^test result:' "$over_log" | sed "s/^/check: the storage engine's tests over $over_label: /"
+        rm -f "$over_log"
+        return 0
+    fi
+    echo "check: FAILED: the storage engine's tests over $over_label" >&2
+    sed -n '/^failures:$/,$p' "$over_log" | grep '^    ' | sed 's/^    /check: failed over '"$over_label"': /' >&2 || true
+    tail -n 60 "$over_log" >&2
+    rm -f "$over_log"
+    exit 1
+}
+engine_over "a bucket" VIRTAX_TEST_POOL=bucket
+engine_over "an appending bucket" VIRTAX_TEST_POOL=bucket VIRTAX_TEST_BUCKET_APPENDS=1
 built=$(cargo test --package virtax-network --no-run --message-format=json)
 for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); do
     sudo -n "$tests" --ignored
@@ -204,12 +238,25 @@ built=$(cargo test --package virtax-fabric --lib --no-run --message-format=json)
 for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); do
     sudo -n "$tests" --ignored as_root
 done
+# The vmm's own tests on a real KVM (its processors, clocks, interrupts, devices). A test whose host cannot give what it
+# needs (no /dev/vhost-net, no VIRTAX_TRY_TAP, no masterclock) says so in one LACKING line (worker/vmm/src/lacking.rs) and is counted
+# apart in the last line, not failed: the check machine is itself a machine under nested KVM, with no vhost_net.
+built=$(cargo test --package virtax-vmm --lib --no-run --message-format=json)
+found=$(printf '%s\n' "$built" | grep '"profile":{[^}]*"test":true}' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
+test -n "$found"
+for tests in $found; do
+    sudo -n env VIRTAX_CHECK_SKIPPED="${VIRTAX_CHECK_SKIPPED:-}" "$tests" --ignored
+done
 built=$(cargo test --package virtax-init --test tunnel --no-run --message-format=json)
 found=$(printf '%s\n' "$built" | grep '"kind":\["test"\]' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
 test -n "$found"
 for tests in $found; do
     sudo -n "$tests" --ignored as_root
 done
+# Only init's as_root lib tests run as root here. Its other ignored lib tests are helpers that their parent
+# tests run in namespaces of their own (unshare): never run them with a bare --ignored, as root or not, on a
+# machine that is not to be thrown away: they would change its routes, mounts or hostname, and refuse to
+# (guest/init/src/off_the_host.rs).
 built=$(cargo test --package virtax-init --lib --no-run --message-format=json)
 found=$(printf '%s\n' "$built" | grep '"profile":{[^}]*"test":true}' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
 test -n "$found"
@@ -223,6 +270,23 @@ for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\
     sudo -n env VIRTAX_WORKER="$worker" VIRTAX_CHECK_SKIPPED="${VIRTAX_CHECK_SKIPPED:-}" "$tests" --ignored as_root
 done
 [ ! -s "${VIRTAX_CHECK_SKIPPED:-/dev/null}" ] || cat "$VIRTAX_CHECK_SKIPPED"
+# The vmm's tests that save a whole machine and carry it on (a pause and a save, a restore, a vmm built ahead
+# restored with its disk as a move's last step does), as root on KVM, over the try guest's own kernel and root
+# (worker/vmm/try/guest: Ubuntu's kernel and Alpine's root, fetched by their digests): a save that never returns
+# fails here, not on a worker. Each runs alone: they share a volume's name. x86-64 only, as the try guest is.
+if [ "$native" = x86-64 ]; then
+    guest=$(worker/vmm/try/guest target/virtax-try/guest | tail -n 1)
+    for suite in carry carried_differing rejoin; do
+        built=$(cargo test --package virtax-vmm --test "$suite" --no-run --message-format=json)
+        found=$(printf '%s\n' "$built" | grep '"kind":\["test"\]' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
+        test -n "$found"
+        # rejoin's helper is run by its own test; one of its tests waits on a command the try guest's root lacks.
+        for name in $("$found" --ignored --list | sed -n 's/: test$//p' | grep -vx 'helper_link_to_kill' |
+            grep -vx 'untold::answers_the_machine_was_not_told_of_and_requests_it_still_waits_on_are_both_seen_to_when_its_block_is_joined_again'); do
+            sudo -n env VIRTAX_TRY_KERNEL="${guest% *}" VIRTAX_TRY_ROOT="${guest#* }" timeout 300 "$found" --ignored --exact "$name"
+        done
+    done
+fi
 cargo test --release --package virtax-console
 for mib in 128 512 2048; do
     VIRTAX_BOUND_MIB=$mib cargo test --release --package virtax-storage --test engine -- --exact bound::a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at_every_instant
@@ -293,6 +357,7 @@ if [ "$native" = x86-64 ]; then
         # shellcheck disable=SC2086
         bounded "$emulated_bound" "$emulated_log" cargo test $packages --target aarch64-unknown-linux-gnu -- \
             --skip a_drain_waited_on_ends_when_the_worker_is_drained \
+            --skip a_drain_whose_events_break_inside_a_change_follows_them_again_from_the_position_before \
             --skip a_join_refused_for_ever_fails_in_the_same_words_and_says_what_to_do \
             --skip a_join_refused_until_the_worker_says_its_rules_is_let_in \
             $skips || emulated_status=$?

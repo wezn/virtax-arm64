@@ -204,6 +204,7 @@ fn main() -> ExitCode {
         .iter()
         .take_while(|argument| *argument != "--")
         .any(|argument| argument == "--json");
+    out::problems_as_json(json);
     let (json, command) = match read(&words) {
         Read::Run(json, command) => (json, command),
         Read::Usage(usage) => {

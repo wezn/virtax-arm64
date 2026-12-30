@@ -323,6 +323,20 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
     }
 }
 
+/// Ends once this control node no longer leads the cluster (at once if it
+/// does not now): what it asks of an authority then is left to the leader.
+async fn led_no_more(api: &Api) {
+    let mut leading = api.cluster.leading();
+    let mut watched = true;
+    while api.cluster.is_leader() {
+        // With no watch to follow, it is looked at once a second.
+        if !watched || leading.changed().await.is_err() {
+            watched = false;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
 /// One pass over the certificates an issuer is asked for: each due is
 /// asked for, and what came of it is recorded.
 async fn pass(api: &Api, asking: &Arc<Mutex<Asking>>) {
@@ -406,9 +420,21 @@ async fn pass(api: &Api, asking: &Arc<Mutex<Asking>>) {
                                 issuer = acme.name.as_str(),
                                 "asking the ACME authority for a certificate"
                             );
-                            let change = match acme::obtain(&api, &acme, &id, &hostnames, challenge)
-                                .await
-                            {
+                            let obtained = tokio::select! {
+                                obtained = acme::obtain(&api, &acme, &id, &hostnames, challenge) => Some(obtained),
+                                () = led_no_more(&api) => None,
+                            };
+                            let leads = api.cluster.is_leader();
+                            let Some(obtained) = obtained.filter(|_| leads) else {
+                                tracing::info!(certificate = id, "this control node no longer leads: the certificate is left to the one that does");
+                                asking
+                                    .lock()
+                                    .expect("the certificates asked for are not poisoned")
+                                    .busy
+                                    .remove(&id);
+                                return;
+                            };
+                            let change = match obtained {
                                 Ok(got) => issued_change(&api, &id, got.chain, &got.key),
                                 Err(why) => {
                                     tracing::warn!(certificate = id, %why, "the ACME authority gave no certificate");

@@ -85,7 +85,7 @@ test("a drain waited on follows again when the events end under it", async () =>
 
 test("a disk waited for and given up is not answered as ready", async () => {
   const client = await serve({ "Disk.Ready": never });
-  const ended = await outcome(client.waitForReady({ id: "dsk_d1", size: 1, ready: false, frozen: false }, { signal: AbortSignal.timeout(300) }));
+  const ended = await outcome(client.waitForReady({ id: "dsk_d1", size: 1, ready: false, frozen: false, made: new Date(0) }, { signal: AbortSignal.timeout(300) }));
   expect("rejected" in ended).toBe(true);
 });
 

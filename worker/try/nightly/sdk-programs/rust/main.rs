@@ -2103,6 +2103,68 @@ async fn machine(
         }
         check("Fs::read of those 6 MiB, whole", got == big, &format!("{} bytes", got.len()), started);
     }
+    // A write from an input that can fail: whole when every piece is Ok; at the first Err the call is cut, never ended
+    // as if the input were whole, and the machine's file is as it was, or not there if it was not (Fs::try_write).
+    let tried = |pieces: Vec<Result<Vec<u8>, String>>| tokio_stream::iter(pieces);
+    let started = Instant::now();
+    let whole = tokio::time::timeout(
+        Duration::from_secs(60),
+        call!(fs => try_write("/tmp/nightly/tried", tried(vec![Ok(b"tried ".to_vec()), Ok(b"whole\n".to_vec())]), None, None)),
+    )
+    .await;
+    check(
+        "Fs::try_write from an input of Ok pieces writes them whole",
+        matches!(&whole, Ok(Ok(entry)) if entry.size == Bytes::new(12)),
+        &format!("{whole:?}"),
+        started,
+    );
+    let read_back = |path: &'static str| {
+        let fs = fs.clone();
+        async move {
+            let mut got = Vec::new();
+            if let Ok(mut read) = fs.read(path, None, None).await {
+                while let Ok(Some(Ok(item))) = tokio::time::timeout(Duration::from_secs(20), read.next()).await {
+                    match item {
+                        virtax::Read::Chunk(chunk) => got.extend(chunk),
+                        virtax::Read::End { .. } => break,
+                        _ => {}
+                    }
+                }
+            }
+            got
+        }
+    };
+    let started = Instant::now();
+    let got = read_back("/tmp/nightly/tried").await;
+    check("Fs::try_write's file reads back as written", got == b"tried whole\n", &format!("{:?}", String::from_utf8_lossy(&got)), started);
+    let started = Instant::now();
+    let broken = tokio::time::timeout(
+        Duration::from_secs(60),
+        call!(fs => try_write("/tmp/nightly/tried", tried(vec![Ok(b"half of it".to_vec()), Err("the input broke".to_owned())]), None, None)),
+    )
+    .await;
+    check(
+        "Fs::try_write whose input fails answers the input's failure",
+        matches!(&broken, Ok(Err(virtax::WriteFailed::Input(why))) if why == "the input broke"),
+        &format!("{broken:?}"),
+        started,
+    );
+    let started = Instant::now();
+    let got = read_back("/tmp/nightly/tried").await;
+    check("Fs::try_write whose input fails leaves the file as it was", got == b"tried whole\n", &format!("{:?}", String::from_utf8_lossy(&got)), started);
+    let started = Instant::now();
+    let never = tokio::time::timeout(
+        Duration::from_secs(60),
+        call!(fs => try_write("/tmp/nightly/never", tried(vec![Ok(b"half of it".to_vec()), Err("the input broke".to_owned())]), None, None)),
+    )
+    .await;
+    let there = fs.stat("/tmp/nightly/never").await;
+    check(
+        "Fs::try_write whose input fails leaves no file where there was none",
+        matches!(&never, Ok(Err(virtax::WriteFailed::Input(_)))) && matches!(&there, Err(Error::Missing(Missing::NotFound { .. }))),
+        &format!("{never:?} then {there:?}"),
+        started,
+    );
     step(
         "Fs::remove",
         60,

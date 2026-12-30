@@ -37,6 +37,11 @@ pub const KNOWS_RESUMES: u32 = 1;
 /// The guest module takes the slots' changes (arm64): it set this once its
 /// handler was in place, and clears it before it lets the line go.
 pub const KNOWS_SLOTS: u32 = 2;
+/// The guest module takes the new randomness of a carry on the processor it
+/// is told on, before that processor runs anything of the machine, and then
+/// says so by writing the generation's bit to the hotplug's EVENTS: until
+/// then the machine's other processors wait.
+pub const KNOWS_RESEEDS: u32 = 4;
 
 /// Where in the page an arm64 machine finds the processors it is given (256
 /// bits, four little-endian u64): right after the page's fields.

@@ -253,10 +253,15 @@ impl Applied {
     /// At rules 8: `machine` switched to worker-1 from worker-0, arriving there,
     /// running as it is wanted; this cluster seen from worker-0.
     fn switched(machine: &str) -> Self {
+        Self::switched_at(machine, 8)
+    }
+
+    /// As [`Applied::switched`], at `rules`.
+    fn switched_at(machine: &str, rules: u32) -> Self {
         let mut agreed = virtax_cluster::state::State::default();
         virtax_cluster::rules::fifth::raised(&mut agreed);
         let _ = agreed.take_touched();
-        let mut agreed = agreed.with_rules(8);
+        let mut agreed = agreed.with_rules(rules);
         let mut placed = virtax_cluster::proto::Placed {
             id: machine.into(),
             on: Some("worker-1".into()),
@@ -559,4 +564,214 @@ async fn a_switch_undone_gives_back_no_place_of_the_live_layer_it_writes_again()
     let handed = hand_over_ending(name, Some(built()), "worker-0").await;
     assert_eq!(asked_back(name), 1, "the machine is brought back");
     assert!(!handed.gave_back, "a place of the live layer is given back");
+}
+
+/// The worker a machine moved to lost what was sent of it, takes it again,
+/// and then reads nothing of its last, while its connection answers its
+/// pings: the machine is asked back within the bound its last was sent
+/// within, never held still here without an end, and runs on here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_send_again_stalls_is_asked_back_within_its_last_s_bound() {
+    let name = "prepared-again-lost-each-time-stalls-again-back";
+    let handed = hand_over_ending(name, Some(built()), "worker-0").await;
+    let back = super::handover::BROUGHT_BACK_AT
+        .lock()
+        .unwrap()
+        .get(name)
+        .copied()
+        .expect("the machine is brought back");
+    let stalled = STALLED_AT
+        .lock()
+        .unwrap()
+        .get(name)
+        .copied()
+        .expect("the last sent again stalled there");
+    assert!(
+        back.duration_since(stalled) < Duration::from_secs(3),
+        "brought back within the 1 s bound and the ask's own round trip: {:?} after the stall",
+        back.duration_since(stalled)
+    );
+    assert_eq!(asked_back(name), 1, "asked back once");
+    let sent = LASTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(machine, part, _)| machine == name && *part == 0)
+        .count();
+    assert_eq!(sent, 2, "its first last and the one sent again, no more");
+    assert_eq!(
+        handed.phases,
+        vec![i32::from(machine::Phase::Running)],
+        "it runs on here"
+    );
+}
+
+/// As above, and the worker it moved to then says nothing of whether it runs
+/// the machine: the machine is not brought back, it is held still here, and
+/// it says so while it waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_send_again_stalls_and_whose_other_worker_says_nothing_is_held_still_saying_so()
+ {
+    let name = "prepared-again-lost-each-time-stalls-again-silent";
+    let _handed = hand_over_ending(name, Some(built()), "worker-1").await;
+    let (waiting, held) = super::handover::SILENT
+        .lock()
+        .unwrap()
+        .get(name)
+        .cloned()
+        .expect("the machine was looked at while it waits");
+    assert_eq!(
+        asked_back(name),
+        0,
+        "not brought back without the other worker's word"
+    );
+    assert_eq!(
+        held,
+        vec![i32::from(machine::Phase::Paused)],
+        "held still here"
+    );
+    let told = crate::waiting::told(&MachineId::from(name));
+    assert!(
+        told.iter().flatten().any(|said| said
+            .starts_with("held still: it moved to worker-1, which has not run it; asked back ")
+            && said.contains("(worker-1 cannot say whether it runs the machine)")),
+        "while it is asked back it says so: {told:?}"
+    );
+    let waiting = waiting.expect("the machine says why it waits");
+    assert!(
+        waiting.starts_with(
+            "it moved to worker-1, which has not run it yet: this worker keeps it held still, with all of it, until worker-1 says it runs ("
+        ),
+        "{waiting}: past the move's end it is the still copy, saying it waits for the other worker"
+    );
+}
+
+/// What the worker a machine arrives from says of why the machine waits is
+/// refused below the fourteenth rules, by the cluster's own apply and by the
+/// stand-in alike, and taken from them on: the line a machine held still
+/// after its switch says reaches the record.
+#[tokio::test]
+async fn a_waiting_line_of_the_worker_a_machine_arrives_from_is_taken_from_the_fourteenth_rules() {
+    let line = super::super::switch::waits_to_ask_back(
+        &NodeName::from("worker-1"),
+        1,
+        "worker-1 cannot say whether it runs the machine",
+        Duration::from_secs(1),
+    );
+    let waits = Change::Waiting {
+        machine: MachineId::from("mch_back"),
+        why: Some(line.clone()),
+    };
+    let below = Applied::switched_at("mch_back", 13);
+    let refused = below
+        .report(&waits)
+        .expect_err("refused below the fourteenth");
+    assert!(refused.contains("worker"), "{refused}");
+    assert_eq!(below.placed("mch_back").waiting, None);
+    let from = Applied::switched_at("mch_back", 14);
+    from.report(&waits).expect("taken from the fourteenth");
+    assert_eq!(
+        from.placed("mch_back").waiting.as_deref(),
+        Some(line.as_str())
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let local = Local::open(
+        "worker-0".into(),
+        directory.path().join("record.json"),
+        || State::new(64 * MIB, Vec::new()),
+    )
+    .unwrap();
+    local
+        .change(|state| {
+            state.machines.insert(
+                MachineId::from("mch_back"),
+                crate::state::Machine {
+                    interrupt_controller: crate::state::InterruptController::GicV3,
+                    most: None,
+                    shape: Shape {
+                        cpus: 1,
+                        memory: MIB,
+                        boot: "root".into(),
+                        nets: Vec::new(),
+                    },
+                    boot: Boot::Kernel {
+                        kernel: "/kernel".into(),
+                        command_line: String::new(),
+                        assets: None,
+                    },
+                    disks: Vec::new(),
+                    on: Some("worker-1".into()),
+                    phase: Phase::Running,
+                    wanted: Phase::Running,
+                    from: None,
+                    regions: Vec::new(),
+                    moving: None,
+                    gently: None,
+                    held_still_at_most: None,
+                    ended: None,
+                    arriving: Some("worker-0".into()),
+                    begin: None,
+                },
+            );
+        })
+        .unwrap();
+    local.at_rules(13);
+    assert!(
+        local.decide(waits.clone()).await.is_err(),
+        "the stand-in refuses it below the fourteenth"
+    );
+    local.at_rules(14);
+    local
+        .decide(waits)
+        .await
+        .expect("the stand-in takes it from the fourteenth");
+}
+
+/// A machine whose move is undone is pointed back at the device this worker
+/// made for its net and gave it, the one its vmm opened: no other is made
+/// for it, and none is named for it but that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_move_is_undone_is_pointed_back_at_its_own_device() {
+    let name = "prepared-never-runs-forgot-always-back-net";
+    let handed = hand_over_ending(name, Some(built()), "worker-0").await;
+    assert_eq!(asked_back(name), 1, "brought back");
+    let (taps, made) = &handed.taps;
+    let own: Vec<&String> = taps.iter().filter(|tap| tap.starts_with("vx")).collect();
+    let [own] = own.as_slice() else {
+        panic!("one device of its own on worker-0: {taps:?}");
+    };
+    assert_eq!(*made, 1, "made once, at its start: {taps:?}");
+    let pointed = crate::work::redirect::flips::tapped("worker-0", name);
+    assert!(
+        !pointed.is_empty(),
+        "its address is pointed back here as it comes back"
+    );
+    assert!(
+        pointed.iter().all(|tap| tap == *own),
+        "and only ever at its own device {own}: {pointed:?}"
+    );
+}
+
+/// A worker that could not open the machine's disks at the switch, and so
+/// said it can never run it, is asked again at the next move: that cause
+/// may pass, and only an Expect's refusal is kept for the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_after_a_switch_whose_disks_could_not_be_opened_is_tried_again() {
+    let name = "prepared-never-runs-cannot-open-back-moved-again";
+    let handed = hand_over_ending(name, Some(built()), "worker-0").await;
+    let (pauses_before, _, _) = handed.twice.expect("moved twice");
+    assert!(
+        handed.pauses > pauses_before,
+        "the second move goes to the switch again: {} pauses, {pauses_before} before it",
+        handed.pauses
+    );
+    assert!(
+        !handed
+            .stayed
+            .iter()
+            .any(|why| why.contains("as it said before in this run of it")),
+        "never called off for an earlier word: {:?}",
+        handed.stayed
+    );
 }

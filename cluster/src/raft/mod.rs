@@ -109,6 +109,16 @@ openraft::declare_raft_types!(
 
 pub type Raft = openraft::Raft<Types, Machine>;
 
+/// The voters of `membership`, by their ids: the control nodes, as the
+/// cluster's raft has them. Its learners are the members, workers and ingress
+/// nodes, and stay learners after they leave whenever their removal from the
+/// raft failed: none of them is a control node.
+pub fn voters(
+    membership: &openraft::Membership<u64, openraft::BasicNode>,
+) -> std::collections::BTreeSet<u64> {
+    membership.voter_ids().collect()
+}
+
 pub fn id(name: &NodeName) -> u64 {
     name.as_str()
         .bytes()
@@ -354,6 +364,29 @@ pub(crate) fn lags(metrics: &openraft::RaftMetrics<Types>) -> Vec<(u64, u64)> {
 pub fn lag(raft: &Raft) -> Vec<(u64, u64)> {
     use openraft::async_runtime::watch::WatchReceiver;
     lags(&raft.metrics().borrow_watched())
+}
+
+/// How long the leader takes at most to be sure that it leads, for
+/// [`agreed_up_to`].
+pub const SURE_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How far the cluster has agreed while `raft` leads: its read index, once a
+/// quorum has confirmed within [`SURE_WITHIN`] that it still leads.
+/// [`crate::NotProposed::NoLeader`] when it does not lead or is not sure.
+pub async fn agreed_up_to(raft: &Raft) -> Result<crate::Position, tonic::Status> {
+    match tokio::time::timeout(
+        SURE_WITHIN,
+        raft.get_read_log_id(openraft::ReadPolicy::ReadIndex),
+    )
+    .await
+    {
+        Ok(Ok((read, _))) => Ok(crate::Position(read.index())),
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "the leader is not sure that it leads");
+            Err(crate::NotProposed::NoLeader.status())
+        }
+        Err(_) => Err(crate::NotProposed::NoLeader.status()),
+    }
 }
 
 pub(crate) fn io(error: impl std::error::Error + Send + Sync + 'static) -> std::io::Error {

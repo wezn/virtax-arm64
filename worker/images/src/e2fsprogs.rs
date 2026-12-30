@@ -31,7 +31,22 @@ impl Tool {
             .find(|candidate| candidate.is_file());
         let mut command = Command::new(found.unwrap_or_else(|| PathBuf::from(program)));
         command.env("LC_ALL", "C");
+        as_a_tool(&mut command);
         command
+    }
+}
+
+/// Runs `command` as a tool a disk is made with, which the kernel ends as any
+/// program of the host when the host runs out of memory, never kept from it
+/// as the worker that starts it is: its memory grows with the file system.
+fn as_a_tool(command: &mut Command) {
+    // SAFETY: virtax_program::oom::set_own is async-signal-safe and touches
+    // nothing of the parent's memory.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, || {
+            virtax_program::oom::set_own(virtax_program::oom::TOOL);
+            Ok(())
+        });
     }
 }
 
@@ -197,5 +212,21 @@ mod superblock_tests {
             found.expect("a size that fits").bytes,
             ((1 << 48) - 1) << 16
         );
+    }
+}
+
+#[cfg(test)]
+mod as_a_tool_tests {
+    /// A tool a disk is made with runs at 0, whatever the worker that starts it
+    /// runs at: this test's own process is raised first, so that the tool's 0
+    /// is the setting's doing and not what it inherited.
+    #[test]
+    fn a_tool_a_disk_is_made_with_is_ended_as_any_program_of_the_host() {
+        std::fs::write("/proc/self/oom_score_adj", "100").expect("a process may raise its own");
+        let mut command = std::process::Command::new("cat");
+        command.arg("/proc/self/oom_score_adj");
+        super::as_a_tool(&mut command);
+        let output = command.output().expect("cat runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "0");
     }
 }

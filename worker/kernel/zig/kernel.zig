@@ -9,6 +9,7 @@ pub const E = struct {
     pub const BUSY = 16;
     pub const INVAL = 22;
     pub const NOTTY = 25;
+    pub const FBIG = 27;
     pub const NOSPC = 28;
     pub const INTR = 4;
 };
@@ -25,6 +26,10 @@ pub const parallel = struct {
     extern fn virtax_parallel(work: Part, context: *anyopaque, parts: u32) void;
     pub const run = virtax_parallel;
 };
+
+extern fn virtax_random() u64;
+/// A random 64 bits, from the kernel's generator.
+pub const random = virtax_random;
 
 pub const heap = struct {
     extern fn virtax_alloc(size: usize) ?*anyopaque;
@@ -47,6 +52,10 @@ pub const heap = struct {
 };
 
 extern fn virtax_nap() void;
+extern fn virtax_full_barrier() void;
+/// smp_mb(): every access before it is ordered before every access after it,
+/// loads and stores alike, on every processor.
+pub const fullBarrier = virtax_full_barrier;
 /// Sleeps a millisecond or so.
 pub const nap = virtax_nap;
 
@@ -71,6 +80,7 @@ pub const store = struct {
     extern fn virtax_store_new() ?*Store;
     extern fn virtax_store_free(of: *Store) void;
     extern fn virtax_store_get(of: *Store, index: u64) ?*Page;
+    extern fn virtax_store_get_ref(of: *Store, index: u64) ?*Page;
     extern fn virtax_store_absent(of: *Store, index: u64) bool;
     extern fn virtax_store_offer(of: *Store, index: u64, offered: *Page, failed: *c_int) ?*Page;
     extern fn virtax_store_lay(of: *Store, first: u64, count: u64, pages: [*]*Page, fresh: [*]bool, offset: u64, bytes: u64, laid: *u64) c_int;
@@ -100,6 +110,7 @@ pub const store = struct {
     pub const new = virtax_store_new;
     pub const free = virtax_store_free;
     pub const get = virtax_store_get;
+    pub const getRef = virtax_store_get_ref;
     pub const isAbsent = virtax_store_absent;
     pub const offer = virtax_store_offer;
     pub const markAbsent = virtax_store_mark_absent;
@@ -152,14 +163,16 @@ pub const file = struct {
     extern fn virtax_file_open(path: [*:0]const u8, write: bool, size: *u64) ?*File;
     extern fn virtax_file_close(which: *File) void;
     extern fn virtax_file_page(from: *File, index: u64, into: *Page) c_int;
-    extern fn virtax_file_data(of: *File, from: u64, data: *u64, hole: *u64) bool;
+    extern fn virtax_file_data(of: *File, from: u64, data: *u64, hole: *u64) c_int;
     extern fn virtax_file_open_away(path: [*:0]const u8, size: *u64) ?*File;
+    extern fn virtax_file_in_memory(which: *File) bool;
     extern fn virtax_file_write_at(to: *File, index: u64, page: *Page) c_int;
     extern fn virtax_file_read_at(from: *File, index: u64, page: *Page) c_int;
     extern fn virtax_file_read_run(from: *File, first: u64, pages: [*]*Page, count: u32) c_int;
     extern fn virtax_file_write_run(to: *File, first: u64, pages: [*]*Page, count: u32) c_int;
     extern fn virtax_file_start(of: *File, first: u64, last: u64) c_int;
-    extern fn virtax_file_finish(of: *File, first: u64, last: u64) c_int;
+    extern fn virtax_file_finish(of: *File, first: u64, last: u64) void;
+    extern fn virtax_file_written_back(of: *File) c_int;
     extern fn virtax_file_open_direct(path: [*:0]const u8) ?*File;
     extern fn virtax_file_tidy(of: *File, listed: u64) void;
     extern fn virtax_file_cached(of: *File) u64;
@@ -168,6 +181,7 @@ pub const file = struct {
     pub const readPage = virtax_file_page;
     pub const data = virtax_file_data;
     pub const openAway = virtax_file_open_away;
+    pub const inMemory = virtax_file_in_memory;
     pub const writeAt = virtax_file_write_at;
     pub const readAt = virtax_file_read_at;
     pub const readRun = virtax_file_read_run;
@@ -175,6 +189,7 @@ pub const file = struct {
     pub const run_pages = 64;
     pub const start = virtax_file_start;
     pub const finish = virtax_file_finish;
+    pub const writtenBack = virtax_file_written_back;
     pub const openDirect = virtax_file_open_direct;
     pub const tidy = virtax_file_tidy;
     pub const cached = virtax_file_cached;
@@ -211,6 +226,11 @@ pub const fault = struct {
 /// The module's test hooks (VIRTAX_MODULE_TEST_HOOKS): each answers as a
 /// module without them would, unless a test set it.
 pub const hooks = struct {
+    extern fn virtax_names_as_loaded_anew() u64;
+    /// For the module's tests only (as_loaded_anew): N, the next region is
+    /// named as the N-th of a module loaded anew; 0, as ever. A module built
+    /// without the hooks has an inline function answering 0 here (c/hooks.h).
+    pub const asLoadedAnew = virtax_names_as_loaded_anew;
     extern fn virtax_refuse_runs_buffer() bool;
     pub const refuseRunsBuffer = virtax_refuse_runs_buffer;
     extern fn virtax_hold_written_taken() void;
@@ -235,6 +255,21 @@ pub const hooks = struct {
     /// here (c/hooks.h).
     pub const holdFreezeProtect = virtax_hold_freeze_protect;
     pub const holdCopied = virtax_hold_copied;
+    extern fn virtax_hold_freeze_faults() void;
+    /// For the module's tests only (hold_freeze_faults): holds a freeze once
+    /// its new chain is in place, before it waits for the faults on the chain
+    /// before. A module built without the hooks has an empty inline function
+    /// here (c/hooks.h).
+    pub const holdFreezeFaults = virtax_hold_freeze_faults;
+    extern fn virtax_hold_merge_gathering() void;
+    /// For the module's tests only (hold_merge_gathering): holds a merge once
+    /// it has brought its layers' pages back, before it gathers them.
+    pub const holdMergeGathering = virtax_hold_merge_gathering;
+    extern fn virtax_hold_merge_gathered() void;
+    /// For the module's tests only (hold_merge_gathered): holds a merge once
+    /// it has gathered its layers' pages with the module's lock not held,
+    /// before it takes that lock to put the merged layer in place.
+    pub const holdMergeGathered = virtax_hold_merge_gathered;
     extern fn virtax_hold_looked() void;
     /// For the module's tests only (hold_looked): holds a look for a layer's
     /// page that did not find it in memory, before it goes on. A module built
@@ -248,13 +283,15 @@ pub const away = struct {
     extern fn virtax_kept_take(slot: u64) ?*Page;
     extern fn virtax_kept_copy(slot: u64, into: *Page) bool;
     extern fn virtax_fail_writeback() bool;
+    extern fn virtax_fail_read() bool;
     extern fn virtax_hold_writeback() void;
-    extern fn virtax_away_report_failed(failure: c_int, pages: u64, restored: u64) void;
+    extern fn virtax_away_report_failed(failure: c_int, pages: u64, restored: u64, with_next: bool) void;
     pub const keptAdd = virtax_kept_add;
     pub const keptGet = virtax_kept_get;
     pub const keptTake = virtax_kept_take;
     pub const keptCopy = virtax_kept_copy;
     pub const failWriteback = virtax_fail_writeback;
+    pub const failRead = virtax_fail_read;
     pub const holdWriteback = virtax_hold_writeback;
     pub const reportFailed = virtax_away_report_failed;
     extern fn virtax_held_pages() u64;

@@ -53,6 +53,7 @@ impl Service for Api {
                 typed::Typed::Bytes(bytes) => init::typed::Typed::Chunk(init::Chunk {
                     bytes: bytes.clone(),
                     ended: false,
+                    cut: false,
                 }),
                 typed::Typed::Resize(resize) => init::typed::Typed::Resize(init::Resize {
                     columns: resize.columns,
@@ -107,6 +108,7 @@ impl Service for Api {
                 typed::Typed::Bytes(bytes) => init::typed::Typed::Chunk(init::Chunk {
                     bytes: bytes.clone(),
                     ended: false,
+                    cut: false,
                 }),
                 typed::Typed::Resize(resize) => init::typed::Typed::Resize(init::Resize {
                     columns: resize.columns,
@@ -169,6 +171,7 @@ impl Service for Api {
                         sent: Some(init::Chunk {
                             bytes: chunk.bytes,
                             ended: chunk.ended,
+                            cut: chunk.cut,
                         }),
                         ..Default::default()
                     }))
@@ -236,6 +239,7 @@ impl Service for Api {
                         said: Some(init::Chunk {
                             bytes: chunk.bytes,
                             ended: false,
+                            cut: false,
                         }),
                         ..Default::default()
                     }))

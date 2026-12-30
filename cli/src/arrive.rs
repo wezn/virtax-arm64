@@ -1,6 +1,7 @@
 use serde_json::json;
 use virtax::{Client, Doing, Machine, NodeName, Phase};
 use virtax_client::api::cluster::{self as cluster_api, event::What, machine_called_off};
+use virtax_client::api::followed_again::FollowedAgain;
 
 use crate::failure::{Class, Failure};
 use crate::json::Json;
@@ -26,8 +27,10 @@ pub struct Following {
     client: Client,
     cluster: Cluster,
     machine: String,
-    events: Box<tonic::Streaming<cluster_api::Event>>,
-    last: Option<u64>,
+    /// None while the events could not be followed again: the machine is read meanwhile, and they are tried again at
+    /// each next.
+    events: Option<Box<tonic::Streaming<cluster_api::Event>>>,
+    followed: FollowedAgain,
 }
 
 /// How long the operation waits for its stream of events to have started; it is asked for only once the stream has.
@@ -36,14 +39,19 @@ pub struct Following {
 /// cannot tell a call-off from the one before it. A stream that does not start in time fails the wait, nothing asked.
 const STARTED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How often a wait reads the machine although no event about it came, as the SDKs do: a read that answered from
+/// before the last event (one control node can tell of a change a moment before another, which the reads go to,
+/// shows it) or a stream lost unseen then holds the wait up only until the next read.
+const READ_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub async fn follow(client: &Client, machine: &str) -> Result<Following, Failure> {
     let cluster = client.services().cluster.clone();
     Ok(Following {
         client: client.clone(),
-        events: start(&cluster, Some(machine)).await?,
+        events: Some(start(&cluster, Some(machine)).await?),
         cluster,
         machine: machine.to_owned(),
-        last: None,
+        followed: FollowedAgain::default(),
     })
 }
 
@@ -52,10 +60,10 @@ pub async fn follow_all(client: &Client) -> Result<Following, Failure> {
     let cluster = client.services().cluster.clone();
     Ok(Following {
         client: client.clone(),
-        events: start(&cluster, None).await?,
+        events: Some(start(&cluster, None).await?),
         cluster,
         machine: String::new(),
-        last: None,
+        followed: FollowedAgain::default(),
     })
 }
 
@@ -78,18 +86,27 @@ async fn start(
     }
 }
 
+/// How long the events wait before they are followed again after they ended or broke, as in the SDKs.
+const FOLLOWED_AGAIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The events followed again a moment after they ended or broke, from `after`; none when that fails, and the wait
+/// goes on by reading, as the SDKs' waits do.
 async fn open(
     cluster: &mut Cluster,
     machine: Option<&str>,
     after: Option<u64>,
-) -> Result<tonic::Streaming<cluster_api::Event>, Failure> {
+) -> Option<Box<tonic::Streaming<cluster_api::Event>>> {
+    tokio::time::sleep(FOLLOWED_AGAIN).await;
     let request = cluster_api::EventsRequest {
         after,
         follow: Some(true),
         machine: machine.map(str::to_owned),
         node: None,
     };
-    Ok(cluster.events(request).await?.into_inner())
+    match tokio::time::timeout(STARTED_WITHIN, cluster.events(request)).await {
+        Ok(Ok(opened)) => Some(Box::new(opened.into_inner())),
+        Ok(Err(_)) | Err(_) => None,
+    }
 }
 
 /// A machine once it is where it was asked to be.
@@ -118,12 +135,15 @@ impl Arrived {
 }
 
 impl Until {
-    fn called_off_by(&self) -> Option<Doing> {
+    /// Whether a call-off of `doing` ends this wait: what it waits for,
+    /// and for running also the run of a machine whose vmm ended by a fault
+    /// before the wait saw it running.
+    fn called_off_by(&self, doing: Doing) -> bool {
         match self {
-            Self::Moved { .. } => Some(Doing::Move),
-            Self::Phase(Phase::Hibernated) => Some(Doing::Hibernation),
-            Self::Phase(Phase::Running) => Some(Doing::Start),
-            Self::Phase(_) => None,
+            Self::Moved { .. } => doing == Doing::Move,
+            Self::Phase(Phase::Hibernated) => doing == Doing::Hibernation,
+            Self::Phase(Phase::Running) => matches!(doing, Doing::Start | Doing::Run),
+            Self::Phase(_) => false,
         }
     }
 }
@@ -144,8 +164,9 @@ enum Next {
     About,
     /// It moved to this worker: put there at the switch of a move.
     Moved(String),
-    /// What was asked of it was called off.
-    CalledOff(Failure),
+    /// What was asked of it was called off: which of its operations, and
+    /// the failure that says so.
+    CalledOff(Doing, Failure),
 }
 
 /// Whether a read shows the move to `to` landed: the machine on `to` and no longer arriving there, so that the move
@@ -229,14 +250,14 @@ fn undone(machine: &str, from: &NodeName) -> Failure {
     )
 }
 
-fn called_off(machine: &str, off: &cluster_api::MachineCalledOff) -> Failure {
+fn called_off(machine: &str, off: &cluster_api::MachineCalledOff) -> (Doing, Failure) {
     let doing = match off.doing() {
         machine_called_off::Doing::Move => Doing::Move,
         machine_called_off::Doing::Hibernation => Doing::Hibernation,
         machine_called_off::Doing::Start => Doing::Start,
         machine_called_off::Doing::Run => Doing::Run,
     };
-    called_off_as(machine, doing, off.why.clone())
+    (doing, called_off_as(machine, doing, off.why.clone()))
 }
 
 fn called_off_as(machine: &str, doing: Doing, why: String) -> Failure {
@@ -267,7 +288,7 @@ impl Following {
 
     /// Waits until the machine is there, saying what is being done and, whenever it changes, what the machine waits
     /// for. The machine is read once at the start and again whenever an event about it arrives; a lost stream is
-    /// followed again from the last event seen.
+    /// followed again from the position before the last one seen, and while they cannot be, read every READ_EVERY.
     ///
     /// A move is over only by a read that shows it landed: the machine on the worker it was going to and no longer
     /// arriving there, or arriving elsewhere from there. The event that it moved there is
@@ -294,7 +315,7 @@ impl Following {
                 }
             } else {
                 if let Some(off) = &machine.called_off
-                    && until.called_off_by() == Some(off.doing)
+                    && until.called_off_by(off.doing)
                 {
                     return Err(called_off_as(&self.machine, off.doing, off.why.clone()));
                 }
@@ -308,13 +329,21 @@ impl Following {
                     out.status(Status::Doing, &format!("Waiting for: {waiting}"));
                 }
             }
-            match (self.next().await?, &until) {
+            let next = tokio::time::timeout(READ_EVERY, self.next())
+                .await
+                .unwrap_or(Next::About);
+            match (next, &until) {
                 (Next::Moved(moved), Until::Moved { to: Some(to), .. }) if moved == to.as_str() => {
                     seen.switched = true;
                     seen.current = true;
                 }
-                (Next::CalledOff(off), Until::Phase(_)) => return Err(off),
-                (Next::CalledOff(_), Until::Moved { .. }) => seen.current = true,
+                // Only a call-off of what the wait is for ends it, as a read
+                // judges it; one of another operation of the machine makes
+                // the wait read the machine again.
+                (Next::CalledOff(doing, off), Until::Phase(_)) if until.called_off_by(doing) => {
+                    return Err(off);
+                }
+                (Next::CalledOff(..), _) => seen.current = true,
                 _ => {}
             }
         }
@@ -322,25 +351,33 @@ impl Following {
 
     /// Waits for the next event about the machine: that it moved, and where to; that what was asked of it was called
     /// off; or anything else about it.
-    async fn next(&mut self) -> Result<Next, Failure> {
-        let events = &mut self.events;
+    async fn next(&mut self) -> Next {
         loop {
-            let event = match events.message().await {
+            let message = match &mut self.events {
+                Some(events) => events.message().await,
+                None => Ok(None),
+            };
+            let event = match message {
                 Ok(Some(event)) => event,
                 Ok(None) | Err(_) => {
-                    *self.events = open(&mut self.cluster, Some(&self.machine), self.last).await?;
-                    return Ok(Next::About);
+                    self.events = None;
+                    let after = self.followed.after(None);
+                    self.events = open(&mut self.cluster, Some(&self.machine), after).await;
+                    return Next::About;
                 }
             };
-            self.last = Some(event.at);
+            if !self.followed.fresh(&event) {
+                continue;
+            }
             match &event.what {
                 Some(What::MachineCalledOff(off)) if off.machine == self.machine => {
-                    return Ok(Next::CalledOff(called_off(&self.machine, off)));
+                    let (doing, off) = called_off(&self.machine, off);
+                    return Next::CalledOff(doing, off);
                 }
                 Some(What::MachineMoved(moved)) if moved.machine == self.machine => {
-                    return Ok(Next::Moved(moved.to.clone()));
+                    return Next::Moved(moved.to.clone());
                 }
-                Some(what) if about(what, &self.machine) => return Ok(Next::About),
+                Some(what) if about(what, &self.machine) => return Next::About,
                 _ => {}
             }
         }

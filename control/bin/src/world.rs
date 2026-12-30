@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use hickory_proto::op::{Message, Query, ResponseCode};
+use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
@@ -54,42 +54,110 @@ impl Looks {
 const PATIENCE: Duration = Duration::from_secs(3);
 const RESOLVERS: &str = "/etc/resolv.conf";
 
-fn resolvers() -> Vec<SocketAddr> {
-    std::fs::read_to_string(RESOLVERS)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("nameserver"))
-        .filter_map(|address| address.trim().parse::<IpAddr>().ok())
-        .map(|address| SocketAddr::new(address, 53))
+async fn resolvers() -> Vec<SocketAddr> {
+    let read = tokio::task::spawn_blocking(|| std::fs::read_to_string(RESOLVERS)).await;
+    resolvers_in(&read.ok().and_then(Result::ok).unwrap_or_default())
+}
+
+/// How many resolvers the C library asks at most (glibc's MAXNS).
+const MOST_RESOLVERS: usize = 3;
+
+/// The resolvers resolv.conf names, as the resolver of the C library reads
+/// them: a `nameserver` line's first word after it, what follows a `#` or a
+/// `;` a comment; an IPv6 address with its scope, `%` and an interface's
+/// name or number; the first three that read, the rest left.
+fn resolvers_in(text: &str) -> Vec<SocketAddr> {
+    text.lines()
+        .filter_map(|line| line.split(['#', ';']).next())
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some("nameserver"))
+                .then(|| words.next())
+                .flatten()
+        })
+        .filter_map(resolver)
+        .take(MOST_RESOLVERS)
         .collect()
+}
+
+/// A nameserver's address, on port 53: an IPv4 or IPv6 one, an IPv6 one
+/// with its scope too; none when its scope names no interface here.
+fn resolver(address: &str) -> Option<SocketAddr> {
+    let Some((address, scope)) = address.split_once('%') else {
+        return address
+            .parse::<IpAddr>()
+            .ok()
+            .map(|address| SocketAddr::new(address, 53));
+    };
+    let address: std::net::Ipv6Addr = address.parse().ok()?;
+    let scope = match scope.parse::<u32>() {
+        Ok(number) => number,
+        Err(_) => {
+            let name = std::ffi::CString::new(scope).ok()?;
+            // SAFETY: if_nametoindex reads a name that ends in a zero byte.
+            let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+            (index != 0).then_some(index)?
+        }
+    };
+    Some(SocketAddr::V6(std::net::SocketAddrV6::new(
+        address, 53, 0, scope,
+    )))
 }
 
 fn dns_name(name: &str) -> String {
     name.trim_end_matches('.').to_lowercase()
 }
 
-async fn asked(resolver: SocketAddr, question: &[u8]) -> Option<Message> {
+/// The answer of `resolver` to `query`: what the socket, connected to the
+/// resolver alone, hears that answers this query by its id and its
+/// question, within [`PATIENCE`]. Anything else heard is not an answer and
+/// is passed over; one truncated is no answer, as none is looked for over
+/// TCP.
+async fn asked(resolver: SocketAddr, query: &Message) -> Option<Message> {
+    let question = query.to_vec().ok()?;
     let bind: SocketAddr = match resolver {
         SocketAddr::V4(_) => "0.0.0.0:0".parse().ok()?,
         SocketAddr::V6(_) => "[::]:0".parse().ok()?,
     };
     let socket = UdpSocket::bind(bind).await.ok()?;
-    socket.send_to(question, resolver).await.ok()?;
+    socket.connect(resolver).await.ok()?;
+    socket.send(&question).await.ok()?;
     let mut buffer = vec![0; 4096];
-    let (length, _) = tokio::time::timeout(PATIENCE, socket.recv_from(&mut buffer))
-        .await
-        .ok()?
-        .ok()?;
-    Message::from_vec(&buffer[..length]).ok()
+    let answer = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let length = socket.recv(&mut buffer).await.ok()?;
+            let Ok(heard) = Message::from_vec(&buffer[..length]) else {
+                continue;
+            };
+            if answers(query, &heard) {
+                return Some(heard);
+            }
+        }
+    })
+    .await
+    .ok()??;
+    (!answer.metadata.truncation).then_some(answer)
 }
 
-async fn ask(name: &str, kind: RecordType) -> Option<Vec<RData>> {
+/// Whether `heard` is the answer to `query`: a response, of its id, to its
+/// question.
+fn answers(query: &Message, heard: &Message) -> bool {
+    heard.metadata.message_type == MessageType::Response
+        && heard.metadata.id == query.metadata.id
+        && heard.queries == query.queries
+}
+
+fn query_for(name: &str, kind: RecordType) -> Option<Message> {
     let mut query = Message::query();
     query.metadata.recursion_desired = true;
     query.add_query(Query::query(Name::from_ascii(name).ok()?, kind));
-    let question = query.to_vec().ok()?;
-    for resolver in resolvers() {
-        let Some(answer) = asked(resolver, &question).await else {
+    Some(query)
+}
+
+async fn ask(name: &str, kind: RecordType) -> Option<Vec<RData>> {
+    let query = query_for(name, kind)?;
+    for resolver in resolvers().await {
+        let Some(answer) = asked(resolver, &query).await else {
             continue;
         };
         match answer.metadata.response_code {
@@ -244,6 +312,9 @@ pub async fn watch(api: Api, stop: CancellationToken) {
         }
     }
 }
+
+#[cfg(test)]
+mod asked_tests;
 
 #[cfg(test)]
 mod tests {

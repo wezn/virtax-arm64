@@ -7,7 +7,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
 use virtax_cluster::apply::Named;
 use virtax_cluster::proto::{
-    Health, Ingress, Learner, Member, Membership, Placement, Worker, learner,
+    Health, Holding, Ingress, Learner, Member, Membership, Placed, Placement, Worker, learner,
 };
 use virtax_control_api::cluster::cluster_client::ClusterClient;
 use virtax_control_api::cluster::{
@@ -225,33 +225,33 @@ pub struct ControlSession {
 }
 
 impl ControlSession {
+    /// A session with the leader, as any control node of the cluster file
+    /// names it (see [`leader_among`]), within [`LEADER_BOUND`].
     pub async fn connect_leader(controls: &[ControlNode], api_key: &str) -> Result<Self> {
-        let first = controls
-            .first()
-            .context("cluster has no control nodes to connect to")?;
-        let tunnel = Tunnel::open(&first.ssh, &first.at, virtax_control_api::PORT).await?;
-
-        let leader_name = wait_for_leader(tunnel.local_port(), api_key).await?;
-        if leader_name == first.name {
-            return Ok(Self {
-                leader_name,
-                tunnel,
-                api_key: api_key.to_owned(),
-                applies: None,
-            });
-        }
-
-        tunnel.close().await;
-        let leader = controls
-            .iter()
-            .find(|node| node.name == leader_name)
-            .with_context(|| {
-                format!("cluster reported leader '{leader_name}', which is not in cluster.toml")
-            })?;
-        let leader_tunnel = Tunnel::open(&leader.ssh, &leader.at, virtax_control_api::PORT).await?;
+        let names: Vec<String> = controls.iter().map(|node| node.name.clone()).collect();
+        let (tunnel, leader_name) = leader_among(
+            &names,
+            |at| {
+                let node = controls[at].clone();
+                let api_key = api_key.to_owned();
+                async move { asked_of(&node, &api_key).await }
+            },
+            |leader| {
+                let node = controls.iter().find(|node| node.name == leader).cloned();
+                async move {
+                    let node = node.ok_or_else(|| String::from("it is not in cluster.toml"))?;
+                    Tunnel::open(&node.ssh, &node.at, virtax_control_api::PORT)
+                        .await
+                        .map_err(|error| format!("{error:#}"))
+                }
+            },
+            LEADER_BOUND,
+            Duration::from_secs(1),
+        )
+        .await?;
         Ok(Self {
             leader_name,
-            tunnel: leader_tunnel,
+            tunnel,
             api_key: api_key.to_owned(),
             applies: None,
         })
@@ -401,6 +401,45 @@ impl ControlSession {
         }
     }
 
+    /// The machines still arriving from `worker`, as the leader's state has
+    /// them (see [`arriving_said`]). The list is not filtered by `on`: a
+    /// machine arriving is `on` the worker it went to, while the worker it
+    /// came from, named by its `arriving`, still holds it still and whole.
+    pub async fn arriving_from(&self, worker: &str) -> Result<Vec<String>> {
+        let mut cluster = cluster_client_on_port(self.tunnel.local_port()).await?;
+        let rules = cluster
+            .version(authorized_request(VersionRequest {}, &self.api_key)?)
+            .await
+            .context("Cluster/Version RPC failed")?
+            .into_inner()
+            .rules;
+        let mut client = machine_client_on_port(self.tunnel.local_port()).await?;
+        let request = authorized_request(ListRequest::default(), &self.api_key)?;
+        let answer = client
+            .list(request)
+            .await
+            .with_context(|| {
+                format!("Machine/List failed asking which machines arrive from worker '{worker}'")
+            })?
+            .into_inner();
+        arriving_said(rules, worker, &answer.machines)
+    }
+
+    /// Every range of the cluster, with each address it holds and the node
+    /// that holds it.
+    pub async fn ranges(&self) -> Result<Vec<virtax_cluster::proto::Range>> {
+        let mut client = virtax_control_api::range::range_client::RangeClient::new(
+            channel_on_port(self.tunnel.local_port()).await?,
+        );
+        let request = authorized_request(virtax_control_api::range::ListRequest {}, &self.api_key)?;
+        Ok(client
+            .list(request)
+            .await
+            .context("Range/List RPC failed")?
+            .into_inner()
+            .ranges)
+    }
+
     pub async fn machines_on(&self, worker: &str) -> Result<Vec<String>> {
         let mut client = machine_client_on_port(self.tunnel.local_port()).await?;
         let request = authorized_request(
@@ -460,7 +499,7 @@ impl ControlSession {
         }
 
         let deadline = Instant::now() + timeout;
-        let mut last_reported: Option<usize> = Some(machines.len());
+        let mut last_seen: Option<(usize, Option<Holding>)> = Some((machines.len(), None));
         let mut last_log = Instant::now();
 
         loop {
@@ -489,10 +528,18 @@ impl ControlSession {
                 );
             }
 
-            if last_reported != Some(remaining.len())
-                || last_log.elapsed() >= Duration::from_secs(30)
-            {
-                if remaining.is_empty() {
+            let holding = member
+                .holding
+                .clone()
+                .filter(|holding| !(holding.disks.is_empty() && holding.arriving.is_empty()));
+            let seen = (remaining.len(), holding.clone());
+            if last_seen.as_ref() != Some(&seen) || last_log.elapsed() >= Duration::from_secs(30) {
+                if let (true, Some(holding)) = (remaining.is_empty(), &holding) {
+                    println!(
+                        "  waiting for worker '{name}' to let go of {}...",
+                        held_said(holding)
+                    );
+                } else if remaining.is_empty() {
                     println!("  waiting for worker '{name}' drain state to settle...");
                 } else {
                     println!(
@@ -501,10 +548,19 @@ impl ControlSession {
                         format_machine_list(&remaining)
                     );
                 }
-                last_reported = Some(remaining.len());
+                last_seen = Some(seen);
                 last_log = Instant::now();
             }
 
+            if Instant::now() >= deadline
+                && let (true, Some(holding)) = (remaining.is_empty(), &holding)
+            {
+                bail!(
+                    "timed out after {}s waiting for worker '{name}' to drain: it still holds, and has not let go of, {}; worker remains in draining state (run 'vx node undrain {name}' to restore placement)",
+                    timeout.as_secs(),
+                    held_said(holding)
+                );
+            }
             if Instant::now() >= deadline {
                 bail!(
                     "timed out after {}s waiting for worker '{name}' to drain ({} machine(s) remaining: {}); worker remains in draining state (run 'vx node undrain {name}' to restore placement)",
@@ -516,27 +572,41 @@ impl ControlSession {
         }
     }
 
-    /// Waits until `name` is registered, `Health::Alive`, and has reported capacity (`cpus`).
-    pub async fn wait_for_worker_ready(&self, name: &str, timeout: Duration) -> Result<()> {
+    /// Waits until the cluster records ingress `name` as holding each of its
+    /// `addresses` that a range has, as it does at the node's first report
+    /// after it joined: what it holds then, and what another node holds,
+    /// which it never takes.
+    pub async fn wait_for_ingress_holds(
+        &self,
+        name: &str,
+        addresses: &[String],
+        timeout: Duration,
+    ) -> Result<Holds> {
         let deadline = Instant::now() + timeout;
         loop {
-            let current = self.nodes().await?;
-            if let Some(member) = current
-                .members
-                .iter()
-                .find(|m| member_name_and_kind(m) == Some((name, MemberKind::Worker)))
-                && member.health() == Health::Alive
-                && member.cpus.is_some()
-            {
-                return Ok(());
+            let holds = holds_of(name, addresses, &self.ranges().await?);
+            if holds.waiting.is_empty() {
+                return Ok(holds);
             }
             if Instant::now() >= deadline {
                 bail!(
-                    "timed out waiting for worker '{name}' to report healthy capacity to cluster"
+                    "timed out after {}s waiting for the cluster to record ingress '{name}' holding {}: a node holds its addresses from its first report after it joined",
+                    timeout.as_secs(),
+                    holds.waiting.join(", ")
                 );
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+    }
+
+    /// Whether the worker `name` is a member, alive, that has said its capacity.
+    pub async fn worker_ready_now(&self, name: &str) -> Result<bool> {
+        let current = self.nodes().await?;
+        Ok(current
+            .members
+            .iter()
+            .find(|m| member_name_and_kind(m) == Some((name, MemberKind::Worker)))
+            .is_some_and(|member| member.health() == Health::Alive && member.cpus.is_some()))
     }
 
     /// Installs the license `text` in place of the cluster's: whose it is and
@@ -593,17 +663,41 @@ pub async fn agreed_rules(node: &ControlNode, api_key: &str) -> Result<u32> {
     asked
 }
 
-async fn wait_for_leader(local_port: u16, api_key: &str) -> Result<String> {
-    for _ in 0..60 {
-        if let Ok(answer) = nodes_on_port(local_port, api_key).await
-            && let Some(leader) = answer.leader
-            && !leader.is_empty()
+/// How long a run asks the control nodes which of them leads before it
+/// gives up, as it waited for an election before.
+pub(crate) const LEADER_BOUND: Duration = Duration::from_secs(60);
+
+/// What control node `node` answers when asked which node leads, through a
+/// tunnel of its own that is closed again.
+async fn asked_of(node: &ControlNode, api_key: &str) -> Asked {
+    let tunnel = match Tunnel::open(&node.ssh, &node.at, virtax_control_api::PORT).await {
+        Ok(tunnel) => tunnel,
+        Err(error) => return Asked::Unreached(format!("{error:#}")),
+    };
+    let answered = nodes_on_port(tunnel.local_port(), api_key).await;
+    tunnel.close().await;
+    classified(answered)
+}
+
+/// What an answer to Cluster/Nodes says of who leads: a key the node refuses
+/// (Unauthenticated, PermissionDenied) apart from every other failure.
+pub(crate) fn classified(answered: Result<NodesAnswer>) -> Asked {
+    match answered {
+        Ok(answer) => match answer.leader.filter(|leader| !leader.is_empty()) {
+            Some(leader) => Asked::Leader(leader),
+            None => Asked::NoLeaderYet,
+        },
+        Err(error) => match error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<Status>())
+            .map(Status::code)
         {
-            return Ok(leader);
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+            Some(Code::Unauthenticated | Code::PermissionDenied) => {
+                Asked::Refused(format!("{error:#}"))
+            }
+            _ => Asked::Unreached(format!("{error:#}")),
+        },
     }
-    bail!("timed out waiting for control plane leader election")
 }
 
 async fn nodes_on_port(local_port: u16, api_key: &str) -> Result<NodesAnswer> {
@@ -632,8 +726,14 @@ async fn cluster_client_on_port(local_port: u16) -> Result<ClusterClient<Channel
     Ok(ClusterClient::new(channel_on_port(local_port).await?))
 }
 
-async fn machine_client_on_port(local_port: u16) -> Result<MachineClient<Channel>> {
-    Ok(MachineClient::new(channel_on_port(local_port).await?))
+/// The most one answer of the Machine service may be: a List of every
+/// machine is one message, and a cluster of thousands of machines answers more
+/// than tonic's default 4 MiB.
+pub(crate) const MACHINES_MOST: usize = 1 << 30;
+
+pub(crate) async fn machine_client_on_port(local_port: u16) -> Result<MachineClient<Channel>> {
+    Ok(MachineClient::new(channel_on_port(local_port).await?)
+        .max_decoding_message_size(MACHINES_MOST))
 }
 
 fn authorized_request<T>(message: T, api_key: &str) -> Result<Request<T>> {
@@ -732,3 +832,225 @@ const fn rejection(why: virtax_control_api::license::Rejection) -> virtax_licens
         Wire::BadDates => Rejection::BadDates,
     }
 }
+
+/// The ids of `machines` arriving from `worker`, sorted, as a cluster that
+/// agreed `rules` answers them. A machine that moved is recorded arriving
+/// from the second rules on; this release's build applies none older than
+/// the fifth, so the cluster's own predicate for the fifth is asked: under
+/// older rules an answer with none says nothing of what the worker still
+/// holds, and it is refused, never read as none arriving.
+pub fn arriving_said(rules: u32, worker: &str, machines: &[Placed]) -> Result<Vec<String>> {
+    if !virtax_cluster::rules::fifth_number(rules) {
+        bail!(
+            "the cluster has agreed rules {rules}, older than the fifth rules, the oldest this release applies, and a machine that moved is recorded arriving from the worker it left only from the second: whether a machine still arrives from worker '{worker}' cannot be asked, so the run stops before it leaves; raise the cluster's rules (update every control node and worker) and run up again"
+        );
+    }
+    let mut ids: Vec<String> = machines
+        .iter()
+        .filter(|placed| {
+            placed
+                .arriving
+                .as_ref()
+                .is_some_and(|arriving| arriving.from == worker)
+        })
+        .map(|placed| placed.id.clone())
+        .collect();
+    ids.sort();
+    Ok(ids)
+}
+
+/// What one control node answered when asked which node leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// It named the leader.
+    Leader(String),
+    /// It answered and named none: an election is under way.
+    NoLeaderYet,
+    /// It refused the installer's API key: no other node takes it either.
+    Refused(String),
+    /// It could not be reached or asked, and why.
+    Unreached(String),
+}
+
+/// The leader as `controls` name it, reached: each asked in turn, the
+/// cluster file's order, round after round with `pause` between, until one
+/// names a leader that `reach` then reaches, or `bound` has passed. Each ask
+/// and each reach has only the time left of `bound`. A node that cannot be
+/// reached, names no leader yet, or names one that cannot be reached, is
+/// passed over for the next. A key one node refuses is asked of the next: a
+/// node still catching up may refuse a key the cluster has, so the key is
+/// given up only once a second node refuses it too, or none is left to ask.
+/// What `reach` gave, and the leader's name.
+pub(crate) async fn leader_among<Ask, Asking, Reach, Reaching, Reached>(
+    controls: &[String],
+    mut ask: Ask,
+    mut reach: Reach,
+    bound: Duration,
+    pause: Duration,
+) -> Result<(Reached, String)>
+where
+    Ask: FnMut(usize) -> Asking,
+    Asking: Future<Output = Asked>,
+    Reach: FnMut(String) -> Reaching,
+    Reaching: Future<Output = std::result::Result<Reached, String>>,
+{
+    if controls.is_empty() {
+        bail!("cluster has no control nodes to connect to");
+    }
+    let began = Instant::now();
+    let left = || bound.saturating_sub(began.elapsed());
+    let mut last: Vec<String> = vec![String::from("not asked"); controls.len()];
+    let mut refused: Vec<(usize, String)> = Vec::new();
+    loop {
+        for (at, said) in last.iter_mut().enumerate() {
+            let asked = match tokio::time::timeout(left(), ask(at)).await {
+                Ok(asked) => asked,
+                Err(_) => Asked::Unreached(String::from("no answer within the time left")),
+            };
+            match asked {
+                Asked::Leader(leader) => {
+                    match tokio::time::timeout(left(), reach(leader.clone())).await {
+                        Ok(Ok(reached)) => return Ok((reached, leader)),
+                        Ok(Err(why)) => {
+                            *said = format!(
+                                "it names {leader} as the leader, which cannot be reached: {why}"
+                            );
+                        }
+                        Err(_) => {
+                            *said = format!(
+                                "it names {leader} as the leader, which was not reached within the time left"
+                            );
+                        }
+                    }
+                }
+                Asked::Refused(why) => {
+                    if !refused.iter().any(|(seen, _)| *seen == at) {
+                        refused.push((at, why.clone()));
+                    }
+                    if let [(only, why)] = refused.as_slice()
+                        && controls.len() == 1
+                    {
+                        bail!(
+                            "control node '{}' refused the installer's API key ({why}), and the cluster file names no other control node to ask: the state's api-key is not one that node takes",
+                            controls[*only]
+                        );
+                    }
+                    if let [(first, first_why), (second, second_why), ..] = refused.as_slice() {
+                        bail!(
+                            "control nodes '{}' ({first_why}) and '{}' ({second_why}) both refused the installer's API key: the state's api-key is not one they take",
+                            controls[*first],
+                            controls[*second]
+                        );
+                    }
+                    *said = format!("it refused the installer's API key: {why}");
+                }
+                Asked::NoLeaderYet => *said = String::from("it answers and names no leader yet"),
+                Asked::Unreached(why) => *said = why,
+            }
+            if left().is_zero() {
+                break;
+            }
+        }
+        if left().is_zero() {
+            let said: Vec<String> = controls
+                .iter()
+                .zip(&last)
+                .map(|(name, why)| format!("{name}: {why}"))
+                .collect();
+            bail!(
+                "no control node named a leader that could be reached within {}s: {}",
+                bound.as_secs(),
+                said.join("; ")
+            );
+        }
+        tokio::time::sleep(pause.min(left())).await;
+    }
+}
+
+/// What a draining worker still holds, as its holding names it, in the
+/// words of its drain's wait: "2 disk(s) (dsk-a, dsk-b) and 1 machine(s)
+/// arriving from it (mch-1)", each half only when it has any.
+pub(crate) fn held_said(holding: &Holding) -> String {
+    let mut halves = Vec::new();
+    if !holding.disks.is_empty() {
+        halves.push(format!(
+            "{} disk(s) ({})",
+            holding.disks.len(),
+            holding.disks.join(", ")
+        ));
+    }
+    if !holding.arriving.is_empty() {
+        halves.push(format!(
+            "{} machine(s) arriving from it ({})",
+            holding.arriving.len(),
+            holding.arriving.join(", ")
+        ));
+    }
+    halves.join(" and ")
+}
+
+/// What the cluster's `ranges` say of ingress `node`'s `addresses`, each
+/// once for every range whose blocks have it, as the cluster takes a node's
+/// holds: those it holds, those it does not hold yet, and those another node
+/// holds (with that node), which it never takes.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Holds {
+    pub(crate) held: Vec<String>,
+    pub(crate) waiting: Vec<String>,
+    pub(crate) another: Vec<(String, String)>,
+}
+
+// The blocks are the control nodes' configuration's, as Range/List answers
+// them, and the holders the state's. While a range the file narrowed has not
+// reached the control nodes yet, an address the file no longer gives may be
+// waited for: the wait then fails after a minute naming it, never silently.
+pub(crate) fn holds_of(
+    node: &str,
+    addresses: &[String],
+    ranges: &[virtax_cluster::proto::Range],
+) -> Holds {
+    let mut holds = Holds::default();
+    let parsed = |text: &str| {
+        text.split_once('/')
+            .map_or(text, |(address, _)| address)
+            .parse::<std::net::IpAddr>()
+            .ok()
+    };
+    for address in addresses.iter().filter_map(|text| parsed(text)) {
+        for range in ranges {
+            let has = range
+                .blocks
+                .iter()
+                .filter_map(|block| crate::render::Block::parse(block).ok())
+                .any(|block| block.contains(address));
+            if !has {
+                continue;
+            }
+            let holders: Vec<&str> = range
+                .held
+                .iter()
+                .filter(|held| parsed(&held.address) == Some(address))
+                .map(|held| held.by.as_str())
+                .collect();
+            let said = address.to_string();
+            if holders.contains(&node) {
+                holds.held.push(said);
+            } else if let Some(by) = holders.first() {
+                holds.another.push((said, (*by).to_owned()));
+            } else {
+                holds.waiting.push(said);
+            }
+        }
+    }
+    for list in [&mut holds.held, &mut holds.waiting] {
+        list.sort();
+        list.dedup();
+    }
+    holds.another.sort();
+    holds.another.dedup();
+    holds
+}
+
+#[cfg(test)]
+#[path = "holds_tests.rs"]
+mod holds_tests;

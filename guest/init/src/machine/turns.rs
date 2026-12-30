@@ -25,7 +25,16 @@ fn passes_alone(test: &str, wrap: &[&str]) -> bool {
     let me = std::env::current_exe().expect("the test's own program");
     let mut command = match wrap.split_first() {
         Some((program, arguments)) => {
-            let mut command = Command::new(program);
+            let left: Vec<_> = [
+                ("--net", crate::off_the_host::Namespace::Net),
+                ("--uts", crate::off_the_host::Namespace::Uts),
+                ("--mount", crate::off_the_host::Namespace::Mount),
+            ]
+            .into_iter()
+            .filter(|(flag, _)| arguments.contains(flag))
+            .map(|(_, kind)| kind)
+            .collect();
+            let mut command = crate::off_the_host::command(program, &left);
             command.args(arguments).arg(me);
             command
         }
@@ -118,7 +127,7 @@ async fn ends_a_wait(machine: &Arc<Machine>, word: &str) {
     tokio::time::sleep(Duration::from_millis(200)).await;
     match word {
         "stop" => assert!(machine.stop(1.0).await.stopped),
-        _ => drop(machine.hand_off().await),
+        _ => drop(machine.hand_off(true).await),
     }
     assert_eq!(
         *seen.lock().unwrap(),
@@ -236,6 +245,10 @@ fn inside_make_given_up() {
     if !alone() {
         return;
     }
+    crate::off_the_host::refuse_on_this_host(&[
+        crate::off_the_host::Namespace::Uts,
+        crate::off_the_host::Namespace::Net,
+    ]);
     let before = hostname();
     let given_up = || {
         let mounts = Mounts {
@@ -260,6 +273,7 @@ fn inside_make_given_up() {
             largest: 1500,
             name_servers: Vec::new(),
             routes: Vec::new(),
+            former: String::new(),
         }];
         (mounts, files, nets)
     };

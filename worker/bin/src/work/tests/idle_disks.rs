@@ -564,6 +564,7 @@ fn a_disk_whose_storage_server_has_not_said_what_it_writes_is_never_asked_if_wri
         live: Some(LayerName::from("v-1")),
         open: None,
         held: None,
+        lost: None,
         left: None,
     };
     let has = |found: Option<&crate::state::Volume>, here: Option<&str>| {

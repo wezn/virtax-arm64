@@ -60,6 +60,15 @@ impl Resolved {
             .collect()
     }
 
+    /// The address `name` last resolved to, when it has: the first of them,
+    /// as a node is reached at one. It asks for nothing and changes nothing
+    /// of what is resolved ([`Resolved::addresses`] says which names are).
+    pub fn known(&self, name: &str) -> Option<Ipv4Addr> {
+        lock(&self.known)
+            .get(name)
+            .and_then(|addresses| addresses.first().copied())
+    }
+
     /// For tests: as if `name` had last resolved to `addresses`.
     #[cfg(test)]
     pub fn knowing(name: &str, addresses: &[Ipv4Addr]) -> Self {

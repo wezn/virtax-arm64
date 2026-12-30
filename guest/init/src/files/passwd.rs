@@ -2,7 +2,6 @@ use std::fs::File;
 use std::io::Read;
 use std::os::fd::BorrowedFd;
 
-use nix::errno::Errno;
 use nix::fcntl::OFlag;
 use nix::sys::stat::fstat;
 
@@ -16,12 +15,14 @@ const LARGEST: u64 = 64 << 20;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unresolved {
     NoSuchUser(String),
-    Unreadable { path: &'static str, errno: Errno },
 }
 
+/// The user `written` names, by the machine's tables of users and groups
+/// read byte for byte; a table that cannot be read at all is an empty one,
+/// as for every user named to init.
 pub(crate) fn resolve(root: BorrowedFd<'_>, written: &str) -> Result<User, Unresolved> {
-    let users = table(root, PASSWD)?;
-    let groups = table(root, GROUP)?;
+    let users = table(root, PASSWD);
+    let groups = table(root, GROUP);
     from_tables(&users, &groups, written).map_err(Unresolved::NoSuchUser)
 }
 
@@ -97,26 +98,30 @@ pub(crate) fn from_tables(users: &[u8], groups: &[u8], written: &str) -> Result<
     })
 }
 
-fn table(root: BorrowedFd<'_>, path: &'static str) -> Result<Vec<u8>, Unresolved> {
-    let unreadable = |errno| Unresolved::Unreadable { path, errno };
-    let opened = match open(
+/// The machine's tables of users and of groups, each read in `root` as
+/// [`table`] reads it.
+pub(crate) fn tables(root: BorrowedFd<'_>) -> (Vec<u8>, Vec<u8>) {
+    (table(root, PASSWD), table(root, GROUP))
+}
+
+/// The table at `path` in the machine, as bytes: empty when there is none,
+/// when it is no regular file, or when it cannot be read.
+fn table(root: BorrowedFd<'_>, path: &'static str) -> Vec<u8> {
+    let Ok(opened) = open(
         root,
         path.as_bytes(),
         OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOCTTY,
-    ) {
-        Ok(opened) => opened,
-        Err(Errno::ENOENT | Errno::ENOTDIR) => return Ok(Vec::new()),
-        Err(errno) => return Err(unreadable(errno)),
+    ) else {
+        return Vec::new();
     };
-    if Type::of(&fstat(&opened).map_err(unreadable)?) != Type::File {
-        return Ok(Vec::new());
+    if !fstat(&opened).is_ok_and(|stat| Type::of(&stat) == Type::File) {
+        return Vec::new();
     }
     let mut bytes = Vec::new();
-    File::from(opened)
-        .take(LARGEST)
-        .read_to_end(&mut bytes)
-        .map_err(|error| unreadable(error.raw_os_error().map_or(Errno::EIO, Errno::from_raw)))?;
-    Ok(bytes)
+    match File::from(opened).take(LARGEST).read_to_end(&mut bytes) {
+        Ok(_) => bytes,
+        Err(_) => Vec::new(),
+    }
 }
 
 fn lines(table: &[u8]) -> impl Iterator<Item = Vec<&[u8]>> {
@@ -166,6 +171,45 @@ fn membership(fields: &[&[u8]], wanted: &[u8]) -> Option<u32> {
     listed.then_some(*gid).and_then(number)
 }
 
+/// A table's id field: its digits only, as a number; a sign or anything
+/// else in it is no id.
 fn number(field: &[u8]) -> Option<u32> {
+    if field.is_empty() || !field.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
     std::str::from_utf8(field).ok()?.parse().ok()
+}
+
+#[cfg(test)]
+mod unreadable {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::resolve;
+
+    /// A table that cannot be read at all is an empty one, as for exec: a
+    /// group table this process may not read leaves the user found by the
+    /// user table, with no groups but its own.
+    #[test]
+    fn a_table_that_cannot_be_read_is_an_empty_one() {
+        let root = tempfile::tempdir().expect("a directory");
+        std::fs::create_dir_all(root.path().join("etc")).expect("etc");
+        std::fs::write(
+            root.path().join("etc/passwd"),
+            b"ada:x:1000:1000::/home/ada:/bin/sh\n",
+        )
+        .expect("passwd");
+        let group = root.path().join("etc/group");
+        std::fs::write(&group, b"docker:x:998:ada\n").expect("group");
+        std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o000))
+            .expect("unreadable");
+        if std::fs::read(&group).is_ok() {
+            // Run as root, every file is readable: nothing to see here.
+            return;
+        }
+        let opened = std::fs::File::open(root.path()).expect("the root");
+        let user = resolve(opened.as_fd(), "ada").expect("ada is found by the user table");
+        assert_eq!((user.uid, user.gid), (1000, 1000));
+        assert_eq!(user.groups, vec![1000]);
+    }
 }

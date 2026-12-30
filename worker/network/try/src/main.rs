@@ -145,6 +145,8 @@ struct Reply {
     protocol: Carried,
     port: u16,
     ingress: Ipv4Addr,
+    #[serde(default)]
+    public: Option<std::net::SocketAddrV4>,
 }
 
 fn settings(host: &Host) -> anyhow::Result<Settings> {
@@ -180,6 +182,8 @@ fn settings(host: &Host) -> anyhow::Result<Settings> {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: None,
+        owners: None,
+        single_node_ingress: false,
     })
 }
 
@@ -229,6 +233,7 @@ fn egress(leave: &Leave) -> anyhow::Result<Egress> {
 
 fn routes(host: &Host) -> anyhow::Result<Routes> {
     Ok(Routes {
+        held: Vec::new(),
         nets: host
             .nets
             .iter()
@@ -271,6 +276,7 @@ fn routes(host: &Host) -> anyhow::Result<Routes> {
                     protocol: transport(reply.protocol)?,
                     port: reply.port,
                     ingress: reply.ingress,
+                    public: reply.public,
                 })
             })
             .collect::<anyhow::Result<_>>()?,

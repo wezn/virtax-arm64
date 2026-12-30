@@ -59,6 +59,8 @@ pub(crate) struct Link {
     in_capsule: usize,
     nsid: u32,
     timeout: Duration,
+    #[cfg(test)]
+    after_a_failed_send: AfterAFailedSend,
 }
 
 impl Link {
@@ -70,7 +72,7 @@ impl Link {
         in_capsule: usize,
         shared: &Arc<Shared>,
     ) -> Result<Arc<Self>, Fault> {
-        let (stream, ic) = wire.into_parts()?;
+        let (stream, ic) = wire.into_parts(shared.timeout)?;
         let link = Arc::new(Self {
             session,
             lane,
@@ -86,6 +88,8 @@ impl Link {
             in_capsule,
             nsid: shared.namespace.nsid,
             timeout: shared.timeout,
+            #[cfg(test)]
+            after_a_failed_send: Arc::clone(&shared.after_a_failed_send),
         });
         let (transfers, jobs) = mpsc::channel();
         {
@@ -102,6 +106,14 @@ impl Link {
                 .spawn(move || link.receive(stream, &shared, &transfers))?;
         }
         Ok(link)
+    }
+
+    #[cfg(test)]
+    fn after_a_failed_send(&self) {
+        let pause = lock(&self.after_a_failed_send).take();
+        if let Some(pause) = pause {
+            pause();
+        }
     }
 
     pub fn is_broken(&self) -> bool {
@@ -142,10 +154,16 @@ impl Link {
                 received: 0,
             });
         }
-        let written = lock(&self.writer).write_all(&capsule);
-        if let Err(e) = written {
+        // A send cut short leaves part of a PDU on the stream: the socket is
+        // shut with the writer still held, so that no other PDU is ever sent
+        // after it, to be read by the target as its rest.
+        let mut writer = lock(&self.writer);
+        if let Err(e) = writer.write_all(&capsule) {
+            #[cfg(test)]
+            self.after_a_failed_send();
             self.kill(Fault::from(e));
         }
+        drop(writer);
         Ok(())
     }
 
@@ -346,6 +364,9 @@ impl Link {
         else {
             return Err(Protocol::R2tForNoWrite(data.cid));
         };
+        if data.len == 0 {
+            return Err(Protocol::EmptyR2t(data.cid));
+        }
         let fits = (data.offset as usize)
             .checked_add(data.len as usize)
             .is_some_and(|end| end <= *len)
@@ -385,8 +406,11 @@ impl Link {
                     .write_all(&head)
                     .and_then(|()| writer.write_all(&job.data[at..at + n as usize]));
                 if let Err(e) = written {
-                    drop(writer);
+                    // Shut with the writer held, as in try_send.
+                    #[cfg(test)]
+                    self.after_a_failed_send();
                     self.kill(Fault::from(e));
+                    drop(writer);
                     return;
                 }
                 sent += n;
@@ -394,3 +418,8 @@ impl Link {
         }
     }
 }
+
+/// Run once, by a test, between a send that failed and the shutting of its
+/// socket: one for each volume.
+#[cfg(test)]
+pub(crate) type AfterAFailedSend = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;

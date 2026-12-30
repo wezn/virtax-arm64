@@ -316,3 +316,45 @@ fn a_stale_let_go_after_the_machine_runs_again_there_leaves_its_hold() {
         );
     }
 }
+
+/// A disk plugged into a machine that runs, let go by its worker while it
+/// is still a block there and then unplugged: from the eleventh rules the
+/// let-go is left, so the disk stays its worker's after the unplug, goes to
+/// no machine and is not removed until the worker lets it go again, which
+/// is taken. Below the eleventh the first let-go is taken.
+#[test]
+fn a_disk_let_go_while_plugged_in_stays_held_after_its_unplug_until_let_go_again() {
+    for (rules, held_after) in [(10, None), (11, Some("w1"))] {
+        let mut state = running_at(rules);
+        disk(&mut state, "d2");
+        done::<proto::Placed>(apply(&mut state, block("m1", "d2")));
+        assert_eq!(
+            held(&state, "d2").as_deref(),
+            Some("w1"),
+            "at rules {rules}"
+        );
+        dropped(&mut state, "w1", "d2");
+        asked(
+            &mut state,
+            Change::UnplugDevice(proto::UnplugDevice {
+                machine: String::from("m1"),
+                name: String::from("data"),
+            }),
+        );
+        assert_eq!(
+            held(&state, "d2").as_deref(),
+            held_after,
+            "at rules {rules}"
+        );
+        if rules == 11 {
+            assert_eq!(
+                refused(apply(&mut state, block("m1", "d2"))),
+                not_let_go(),
+                "plugged in nowhere while w1 holds it"
+            );
+            dropped(&mut state, "w1", "d2");
+            assert_eq!(held(&state, "d2"), None, "the let-go again is taken");
+        }
+        done::<proto::Placed>(apply(&mut state, block("m1", "d2")));
+    }
+}

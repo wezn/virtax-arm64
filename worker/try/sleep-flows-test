@@ -1,0 +1,108 @@
+#!/bin/bash
+# worker/try/sleep-flows whole, against stand-ins made here, so that nothing reaches a cluster: vx answers as
+# staging's vx answers (its answer on stdout, its progress on stderr), and the machine's public port is an echo
+# server on this host's SLEEP_TEST_PORT (27101), started at the machine's create and ended at its remove.
+#
+# Cases, each with what sleep-flows must end with:
+#   pass       the echo server lives through the hibernation: PASS
+#   broke      the hibernation ends the echo server, and so the connection: FAIL
+#   elsewhere  the machine wakes on another worker: BROKEN, "woke on"
+#   unread     the create answers nothing readable on stdout (the machine is made, found by its name): PASS
+# Each case also checks that everything a run made is removed at its end.
+#
+# usage: sleep-flows-test [CASE...]       prints one line per case, then PASS or FAIL
+set -uo pipefail
+tool=$(cd "$(dirname "$0")" && pwd)
+here=$(mktemp -d)
+trap 'for p in "$here"/*/server.pid; do [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null; done; rm -rf "$here"' EXIT
+bin=$here/bin
+mkdir -p "$bin"
+port=${SLEEP_TEST_PORT:-27101}
+
+cat >"$bin/vx" <<'EOF'
+#!/bin/bash
+# vx as staging's answered, from the stand-ins' files.
+[ "$1" = --json ] && shift
+all="$*"
+case_=$(cat "$STAND/case")
+made() { echo "$1 $2" >>"$STAND/made"; }
+serve() {
+    python3 -I -c '
+import socket, sys, threading
+listener = socket.socket()
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("127.0.0.1", int(sys.argv[1])))
+listener.listen(8)
+def echo(connection):
+    with connection:
+        for line in connection.makefile("rb"):
+            connection.sendall(line)
+while True:
+    threading.Thread(target=echo, args=(listener.accept()[0],), daemon=True).start()
+' "$PORT" >/dev/null 2>&1 &
+    echo $! >"$STAND/server.pid"
+}
+case "$1 $2" in
+"network create") made network net_1; echo '{"id":"net_1"}' ;;
+"disk from-image") made disk dsk_1; echo '{"id":"dsk_1"}' ;;
+"disk wait") echo "│ Waiting for the disk $3…" >&2 ;;
+"machine create")
+    made machine mch_1
+    echo "$all" >"$STAND/create"
+    serve
+    echo "│ Creating machine mch_1" >&2
+    if [ "$case_" = unread ]; then echo "this is not an answer"; else printf '{\n  "id": "mch_1",\n  "phase": "running"\n}\n'; fi ;;
+"machine list") printf '{"machines":[{"id":"mch_1","name":"%s"}]}\n' "$(sed -n 's/.*--name \([^ ]*\).*/\1/p' "$STAND/create" 2>/dev/null)" ;;
+"machine get")
+    on=worker-0
+    [ "$case_" = elsewhere ] && [ -f "$STAND/woken" ] && on=worker-1
+    printf '{"id":"mch_1","phase":"running","on":"%s"}\n' "$on" ;;
+"port allocate") made port prt_1; printf '{"id":"prt_1","address":"127.0.0.1","port":%s}\n' "$PORT" ;;
+"machine hibernate")
+    echo "│ Waiting for mch_1 to hibernate…" >&2
+    if [ "$case_" = broke ]; then kill "$(cat "$STAND/server.pid")" 2>/dev/null; sleep 0.3; serve; fi ;;
+"machine wake") touch "$STAND/woken"; echo "│ Waiting for mch_1 to run…" >&2 ;;
+"machine stop") ;;
+"machine remove") echo "removed machine $3" >>"$STAND/gone"; kill "$(cat "$STAND/server.pid")" 2>/dev/null; true ;;
+"port release") echo "removed port $3" >>"$STAND/gone" ;;
+"disk remove") echo "removed disk $3" >>"$STAND/gone" ;;
+"network remove") echo "removed network $3" >>"$STAND/gone" ;;
+*) echo "vx stand-in: not known: $all" >&2; exit 9 ;;
+esac
+EOF
+chmod +x "$bin/vx"
+
+failures=0
+run() {
+    local stand=$here/$1
+    mkdir -p "$stand"
+    : >"$stand/made"
+    : >"$stand/gone"
+    echo "$1" >"$stand/case"
+    STAND=$stand PORT=$port VX="$bin/vx" SLEEP_FLOWS_ANSWER=3 timeout 180 "$tool/sleep-flows" >"$stand/out" 2>&1
+    echo $? >"$stand/status"
+}
+judge() {
+    local case=$1 word=$2 said=$3 stand=$here/$1 last left
+    last=$(tail -n 1 "$stand/out" | cut -d: -f1)
+    left=$(while read -r kind id; do grep -qx "removed $kind $id" "$stand/gone" || echo "$kind $id"; done <"$stand/made" | tr '\n' ' ')
+    if [ "$last" = "$word" ] && grep -q -- "$said" "$stand/out" && [ -z "$left" ]; then
+        echo "ok   $case: $word, says \"$said\", nothing left"
+    else
+        failures=$((failures + 1))
+        echo "FAIL $case: wanted $word saying \"$said\" with nothing left; it ended ${last:-without a word} (status $(cat "$stand/status")), left: ${left:-nothing}"
+        sed 's/^/     | /' "$stand/out" | tail -n 20
+    fi
+}
+
+cases=("${@:-pass broke elsewhere unread}")
+for case in ${cases[@]}; do
+    case $case in
+    pass) run pass; judge pass PASS "lived through the hibernation" ;;
+    broke) run broke; judge broke FAIL "did not live through the hibernation" ;;
+    elsewhere) run elsewhere; judge elsewhere BROKEN "woke on worker-1, not worker-0" ;;
+    unread) run unread; judge unread PASS "lived through the hibernation" ;;
+    *) echo "no such case: $case"; failures=$((failures + 1)) ;;
+    esac
+done
+[ "$failures" = 0 ] && echo PASS || { echo FAIL; exit 1; }

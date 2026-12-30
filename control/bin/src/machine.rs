@@ -279,14 +279,33 @@ pub(crate) async fn moved(agrees: &impl Agrees, request: MoveRequest) -> Result<
         return Err(refusal);
     }
     let held_still_at_most = held_still(request.held_still_at_most)?;
+    let to = request.to.unwrap_or_default();
+    let moving = request.machine.clone();
+    let target = to.clone();
     agrees
         .propose(Change::MoveMachine(MoveMachine {
             machine: request.machine,
-            to: request.to.unwrap_or_default(),
+            to,
             held_still_at_most,
             draining: String::new(),
         }))
         .await
+        .map_err(|status| {
+            let state = agrees.state();
+            let on = state
+                .table::<virtax_cluster::state::Machines>()
+                .get(&moving)
+                .and_then(|machine| machine.on.clone());
+            let asked = crate::no_room::Asked {
+                named: (!target.is_empty()).then_some(target.as_str()),
+                not: on.as_deref(),
+                ..crate::no_room::Asked::of_machine(&state, &moving)
+            };
+            match target.is_empty() {
+                true => crate::no_room::said_of(&state, status, asked),
+                false => crate::no_room::said_of_named(&state, status, asked),
+            }
+        })
 }
 
 /// A start as the cluster decides it, refused before anything is proposed
@@ -297,12 +316,22 @@ pub(crate) async fn started(agrees: &impl Agrees, machine: String) -> Result<Wan
     if let Some(refusal) = virtax_cluster::apply::start_secrets_refused(&agrees.state(), &machine) {
         return Err(failure::of_refusal(refusal));
     }
+    machine_not_lost(&agrees.state(), &machine)?;
+    let machine_id = machine.clone();
     agrees
         .propose(Change::StartMachine(StartMachine {
             machine,
             on: String::new(),
         }))
         .await
+        .map_err(|status| {
+            let state = agrees.state();
+            crate::no_room::said_of(
+                &state,
+                status,
+                crate::no_room::Asked::of_machine(&state, &machine_id),
+            )
+        })
 }
 
 /// A resize as the cluster decides it, refused before anything is proposed
@@ -314,6 +343,8 @@ pub(crate) async fn resized(
     if let Some(refusal) = arriving(&agrees.state(), &request.machine) {
         return Err(refusal);
     }
+    let resizing = request.machine.clone();
+    let (cpus, memory) = (request.cpus, request.memory);
     agrees
         .propose(Change::ResizeMachine(ResizeMachine {
             machine: request.machine,
@@ -321,6 +352,23 @@ pub(crate) async fn resized(
             memory: request.memory,
         }))
         .await
+        .map_err(|status| {
+            let state = agrees.state();
+            let machine = state
+                .table::<virtax_cluster::state::Machines>()
+                .get(&resizing)
+                .cloned()
+                .unwrap_or_default();
+            let shape = machine.shape.unwrap_or_default();
+            let asked = crate::no_room::Asked {
+                cpus: cpus.unwrap_or(shape.cpus),
+                more: memory.unwrap_or(shape.memory).saturating_sub(shape.memory),
+                named: machine.on.as_deref(),
+                not: None,
+                under: virtax_cluster::apply::Under::Nothing,
+            };
+            crate::no_room::said_of_named(&state, status, asked)
+        })
 }
 
 /// An unplug as the cluster decides it, refused before anything is
@@ -418,6 +466,7 @@ pub(crate) async fn captured(
     agrees: &impl Agrees,
     request: CaptureRequest,
 ) -> Result<Point, Status> {
+    machine_not_lost(&agrees.state(), &request.machine)?;
     loop {
         let state = agrees.state();
         let disks = state
@@ -488,6 +537,36 @@ fn kinds(devices: &[Device]) -> Vec<device::Kind> {
 
 /// A start whose size gives a most with a half left out, with that half the
 /// start's own value: that half does not grow.
+/// The most processors a machine has: the x86-64 guest's kernel takes no
+/// more, and nothing above it is tried anywhere.
+pub const MOST_PROCESSORS: u32 = 64;
+
+/// Refuses a machine asked with more than [`MOST_PROCESSORS`], to start with
+/// or as the most it may be grown to, before anything is proposed. One from a
+/// point takes the point's shape as the record has it.
+fn processors(start: Option<&Start>) -> Result<(), Status> {
+    let size = match start.and_then(|start| start.from.as_ref()) {
+        Some(start::From::Oci(oci)) => oci.size.as_ref(),
+        Some(start::From::Efi(efi)) => efi.size.as_ref(),
+        Some(start::From::Point(_)) | None => None,
+    };
+    let Some(size) = size else { return Ok(()) };
+    let asked = size
+        .most
+        .as_ref()
+        .and_then(|most| most.cpus)
+        .map_or(size.cpus, |most| most.max(size.cpus));
+    match asked > MOST_PROCESSORS {
+        true => Err(failure::failure(
+            tonic::Code::InvalidArgument,
+            "a machine has at most 64 processors",
+            "virtax.machine.TooManyProcessors",
+            &virtax_machine::proto::TooManyProcessors { cpus: asked },
+        )),
+        false => Ok(()),
+    }
+}
+
 fn most_filled(start: Option<Start>) -> Option<Start> {
     let fill = |size: &mut Option<Size>| {
         if let Some(size) = size
@@ -514,8 +593,9 @@ impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        processors(request.start.as_ref())?;
         let kinds = kinds(&request.devices);
-        let state = self.state();
+        let state = holding_the_point(self, request.start.as_ref()).await?;
         crate::limits::devices(&request.devices)?;
         if let Some(start::From::Oci(oci)) =
             request.start.as_ref().and_then(|start| start.from.as_ref())
@@ -542,7 +622,18 @@ impl Service for Api {
         {
             return Err(self.rules_not_agreed(&state, virtax_cluster::rules::EIGHTH));
         }
-        let devices = self.new_devices(&state, kinds)?;
+        let devices = at_the_point_s_places(
+            &state,
+            request.start.as_ref(),
+            self.new_devices(&state, kinds)?,
+        );
+        let named = request.on.clone().filter(|on| !on.is_empty());
+        if named.is_none() {
+            crate::no_room::before(&state)?;
+        }
+        let asked =
+            crate::no_room::Asked::of_start(&state, request.start.as_ref(), named.as_deref());
+        let (cpus, more, under) = (asked.cpus, asked.more, asked.under.clone());
         self.propose(Change::CreateMachine(CreateMachine {
             id: new_id(Kind::Machine)?,
             made: Some(now()),
@@ -553,6 +644,20 @@ impl Service for Api {
         }))
         .await
         .map(crate::answered::answer)
+        .map_err(|status| {
+            let state = self.state();
+            let asked = crate::no_room::Asked {
+                cpus,
+                more,
+                named: named.as_deref(),
+                not: None,
+                under,
+            };
+            match named.is_some() {
+                true => crate::no_room::said_of_named(&state, status, asked),
+                false => crate::no_room::said_of(&state, status, asked),
+            }
+        })
     }
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Placed>, Status> {
@@ -650,12 +755,22 @@ impl Service for Api {
     async fn wake(&self, request: Request<WakeRequest>) -> Result<Response<Wanted>, Status> {
         crate::given::Given::given(request.get_ref())?;
         let machine = request.into_inner().machine;
+        machine_not_lost(&self.state(), &machine)?;
+        let woken = machine.clone();
         self.propose(Change::WakeMachine(WakeMachine {
             machine,
             on: String::new(),
         }))
         .await
         .map(Response::new)
+        .map_err(|status| {
+            let state = self.state();
+            crate::no_room::said_of(
+                &state,
+                status,
+                crate::no_room::Asked::of_machine(&state, &woken),
+            )
+        })
     }
 
     async fn capture(&self, request: Request<CaptureRequest>) -> Result<Response<Point>, Status> {
@@ -986,9 +1101,23 @@ fn not_held_for_another(
     start: Option<&virtax_machine::proto::Start>,
     kinds: &[device::Kind],
 ) -> Result<(), Status> {
-    match disks_given(start, kinds)
+    if let Some(refusal) = disks_given(start, kinds)
         .find_map(|disk| virtax_cluster::apply::held_for_another(state, disk))
     {
+        return Err(crate::failure::refused(&refusal));
+    }
+    match disks_given(start, kinds).find_map(|disk| virtax_cluster::apply::lost::lost(state, disk))
+    {
+        Some(refusal) => Err(crate::failure::refused(&refusal)),
+        None => Ok(()),
+    }
+}
+
+/// A machine one of whose disks its worker said is lost, refused before
+/// anything is proposed as the change refuses it from the twelfth rules: it
+/// is not started, woken or captured.
+fn machine_not_lost(state: &virtax_cluster::state::State, machine: &str) -> Result<(), Status> {
+    match virtax_cluster::apply::lost::of_machine(state, machine) {
         Some(refusal) => Err(crate::failure::refused(&refusal)),
         None => Ok(()),
     }
@@ -1024,6 +1153,71 @@ fn own_disks(
 #[cfg(test)]
 mod own_disks_tests;
 
+/// This node's copy of the state, to make a machine from: when it is made
+/// from a point the copy does not hold, the copy once it holds every change
+/// agreed before the create came, so that a point captured through another
+/// control node a moment before gives its blocks' places. A point still not
+/// held then is one the cluster answers as no such point.
+pub(crate) async fn holding_the_point(
+    agrees: &impl Agrees,
+    start: Option<&Start>,
+) -> Result<std::sync::Arc<virtax_cluster::state::State>, Status> {
+    let state = agrees.state();
+    let Some(start::From::Point(from)) = start.and_then(|start| start.from.as_ref()) else {
+        return Ok(state);
+    };
+    if state
+        .table::<virtax_cluster::state::Points>()
+        .get(&from.point)
+        .is_some()
+    {
+        return Ok(state);
+    }
+    agrees.caught_up().await?;
+    Ok(agrees.state())
+}
+
+/// The devices of a machine made from a point, each block given without a
+/// place at the place the point's block of that name had. A block given with
+/// a place, an empty one too, keeps it; so does every device of a machine
+/// not made from a point.
+fn at_the_point_s_places(
+    state: &virtax_cluster::state::State,
+    start: Option<&Start>,
+    mut devices: Vec<NewDevice>,
+) -> Vec<NewDevice> {
+    let Some(start::From::Point(from)) = start.and_then(|start| start.from.as_ref()) else {
+        return devices;
+    };
+    let Some(point) = state
+        .table::<virtax_cluster::state::Points>()
+        .get(&from.point)
+    else {
+        return devices;
+    };
+    let place_of = |name: &str| {
+        point
+            .shape
+            .iter()
+            .flat_map(|shape| &shape.devices)
+            .find_map(|device| match &device.kind {
+                Some(device::Kind::Block(theirs)) if theirs.name == name => theirs.mount_at.clone(),
+                _ => None,
+            })
+    };
+    for device in &mut devices {
+        if let Some(new_device::Kind::Block(block)) = &mut device.kind
+            && block.mount_at.is_none()
+        {
+            block.mount_at = place_of(&block.name);
+        }
+    }
+    devices
+}
+
+#[cfg(test)]
+mod point_places_tests;
+
 /// A machine to be made from a point whose environment names a secret or a
 /// store that is gone, refused as the request comes in, as one that names
 /// it itself is ([`virtax_cluster::apply::point_secrets_refused`]): below
@@ -1042,6 +1236,8 @@ fn point_secrets(
     }
 }
 
+#[cfg(test)]
+mod lost_tests;
 #[cfg(test)]
 mod point_secrets_tests;
 #[cfg(test)]

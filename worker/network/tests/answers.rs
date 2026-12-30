@@ -14,8 +14,8 @@ use bench::{
     port_key, wrapped_call,
 };
 use virtax_network_maps::{
-    Address, Back, Block, Blocks, FlowKey, MOST_BLOCKS, PortKey, names, option, protocol, reason,
-    wrapped,
+    Address, Back, Block, Blocks, FlowKey, MOST_BLOCKS, Pointed, PortKey, Public, names, option,
+    protocol, reason, wrapped,
 };
 
 const REDIRECTED: i32 = 7;
@@ -90,6 +90,32 @@ impl Bench {
         array(&mut self.worker, names::ANSWERED_FROM)
             .set(0, &blocks, 0)
             .expect("answered from");
+        self.pointed_as_the_edge_has_them();
+    }
+
+    /// Has the worker's view of the ports be the ingress node's own: each
+    /// public port pointing at the machine's port the edge sends it to.
+    fn pointed_as_the_edge_has_them(&mut self) {
+        let ports: Vec<(PortKey, Public)> = hash::<PortKey, Public>(&mut self.edge, names::PUBLIC)
+            .iter()
+            .collect::<Result<_, _>>()
+            .expect("the public ports");
+        let mut view = hash::<Pointed, u8>(&mut self.worker, names::POINTED);
+        for (port, to) in ports {
+            view.insert(
+                &Pointed {
+                    machine: to.address,
+                    public: port.address,
+                    machine_port: to.port,
+                    public_port: port.port,
+                    protocol: port.protocol,
+                    _pad: [0; 3],
+                },
+                &1,
+                0,
+            )
+            .expect("a port in the worker's view");
+        }
     }
 
     fn option(&mut self) -> Option<PublicOption> {
@@ -232,6 +258,51 @@ fn an_answer_leaves_from_the_worker_under_the_public_port_its_call_came_to() {
         assert_delivered(&bench.wrapped_naming(transport, caller, (PUBLIC, GUARDED_PORT)));
         let run = bench.sent_by_the_machine(&answer(transport, MACHINE_PORT, caller));
         assert_left_from_the_worker(&run, transport, GUARDED_PORT, caller);
+    }
+}
+
+/// A call wrapped under a public port the worker's view does not have
+/// pointing at the machine, as an ingress node that has not heard yet
+/// still sends it, keeps nothing to answer under: the answer goes back
+/// through the ingress node, and a flow answered from the worker before
+/// goes back that way too once the port is out of the view.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_call_under_a_port_the_workers_view_does_not_have_gives_nothing_to_answer_under() {
+    outside_network();
+    let mut bench = Bench::new();
+    bench.answered_from(&[block(PUBLIC, 32)]);
+    let kept = (CALLER, 40000);
+    assert_delivered(&bench.wrapped_naming(Transport::Tcp, kept, (PUBLIC, GUARDED_PORT)));
+    assert!(bench.answer_kept(&flow(Transport::Tcp, kept)).is_some());
+    for protocol in [protocol::TCP, protocol::UDP] {
+        hash::<Pointed, u8>(&mut bench.worker, names::POINTED)
+            .remove(&Pointed {
+                machine: MACHINE,
+                public: PUBLIC,
+                machine_port: MACHINE_PORT.to_be_bytes(),
+                public_port: GUARDED_PORT.to_be_bytes(),
+                protocol,
+                _pad: [0; 3],
+            })
+            .expect("the port out of the view");
+    }
+    hash::<FlowKey, Back>(&mut bench.worker, names::ANSWERS)
+        .remove(&flow(Transport::Tcp, kept))
+        .expect("forgotten, as the worker's apply does");
+    for (transport, caller) in [
+        (Transport::Tcp, kept),
+        (Transport::Tcp, (CALLER, 40001)),
+        (UDP, (CALLER, 40002)),
+    ] {
+        assert_delivered(&bench.wrapped_naming(transport, caller, (PUBLIC, GUARDED_PORT)));
+        assert_eq!(
+            bench.answer_kept(&flow(transport, caller)),
+            None,
+            "{caller:?}"
+        );
+        let sent = answer(transport, MACHINE_PORT, caller);
+        assert_through_the_ingress_node(&bench.sent_by_the_machine(&sent), &sent);
     }
 }
 
@@ -562,4 +633,37 @@ fn a_coalesced_answer_leaves_from_the_worker_under_the_public_port() {
         u32::try_from(segment).expect("a segment size"),
     );
     assert_left_from_the_worker(&run, Transport::Tcp, GUARDED_PORT, caller);
+}
+
+/// What a call wrapped by the ingress node naming a public port whose
+/// answers leave from the worker costs the worker's program, in
+/// nanoseconds, the kernel's mean of RUNS runs, ROUNDS rounds: on a flow
+/// whose answers are kept already, as every packet but a flow's first is;
+/// and under a port the worker's view does not have, where nothing is ever
+/// kept and each packet looks at the view. Printed, for the figures before
+/// and after a change.
+#[test]
+#[ignore = "a measure, needs CAP_BPF: run by hand with sudo"]
+fn what_a_call_naming_a_port_whose_answers_leave_from_the_worker_costs() {
+    const RUNS: u32 = 1_000_000;
+    const ROUNDS: usize = 5;
+    outside_network();
+    let mut bench = Bench::new();
+    bench.answered_from(&[block(PUBLIC, 32)]);
+    let kept = wrapped_call(Transport::Tcp, (CALLER, 40000));
+    let _ = bench.wrapped_naming(Transport::Tcp, (CALLER, 40000), (PUBLIC, GUARDED_PORT));
+    let unpointed = wrapped_call(Transport::Tcp, (CALLER, 40001));
+    for round in 0..ROUNDS {
+        for (what, packet, public) in [
+            ("a flow kept already", &kept, (PUBLIC, GUARDED_PORT)),
+            ("under a port not in the view", &unpointed, (PUBLIC, 9999)),
+        ] {
+            let (run, mean) =
+                bench.timed_to_the_worker(packet, INGRESS, wrapped::PUBLIC, public, RUNS);
+            eprintln!(
+                "COSTS {round} {what}: {mean} ns (action {} reason {})",
+                run.action, run.trace.reason
+            );
+        }
+    }
 }

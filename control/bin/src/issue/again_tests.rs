@@ -125,3 +125,33 @@ async fn a_certificate_past_its_date_with_no_new_one_is_shown_expired() {
     assert_eq!(kept.state(), certificate::State::Expired);
     cluster.stop().await;
 }
+
+/// What a control node asks of an authority goes on only while it leads:
+/// the wait for it to lead no more lasts while it leads, and ends at once on
+/// a node that does not lead.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ask_of_an_authority_goes_on_only_while_its_node_leads() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let leading = Api::new(control_node(keep.path()).await);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), led_no_more(&leading))
+            .await
+            .is_err(),
+        "a node that leads goes on"
+    );
+    let common: virtax_cluster::Common = toml::from_str(
+        "controls = [{ name = \"ctl-0\", at = \"127.0.0.1\" }]\nkek = \"kek\"\nnode_key = \"node\"",
+    )
+    .expect("the configuration reads");
+    let learner =
+        virtax_cluster::Node::Learner(virtax_cluster::Learner::Worker(virtax_cluster::Worker {
+            name: virtax_cluster::NodeName::from(String::from("worker-0")),
+            at: String::from("127.0.0.2").into(),
+        }));
+    let following = Api::new(Arc::new(
+        virtax_cluster::Cluster::new(learner, common).expect("a node that does not lead"),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), led_no_more(&following))
+        .await
+        .expect("a node that does not lead stops at once");
+}

@@ -447,6 +447,7 @@ fn sent_along(rules: u32) {
     let mut state = crate::state::State::default();
     let raise = proto::Change {
         change: Some(proto::change::Change::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: rules,
             judged: Vec::new(),
         })),
@@ -583,6 +584,7 @@ fn raised_to_the_tenth(seed: u64) -> (Vec<proto::Change>, usize) {
                 build: String::from("build10"),
                 applies: Some(proto::Applies { from: 1, to: 10 }),
                 size: None,
+                of_itself: false,
             }),
         ] {
             changes.push(proto::Change {
@@ -593,6 +595,7 @@ fn raised_to_the_tenth(seed: u64) -> (Vec<proto::Change>, usize) {
     let raised = changes.len();
     changes.push(proto::Change {
         change: Some(C::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 10,
             judged: Vec::new(),
         })),

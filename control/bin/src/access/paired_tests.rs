@@ -6,7 +6,7 @@ use std::time::Duration;
 use tonic::Status;
 use virtax_cluster::proto::{ApprovedPairing, WaitingPairing};
 
-use super::{UNSEEN_AT_ONCE, no_such_pairing, taken_once_approved};
+use super::{PairedWaits, UNSEEN_AT_ONCE, no_such_pairing, taken_once_approved};
 
 /// Where a pairing stands: not there, waiting, or approved.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -201,4 +201,50 @@ async fn a_wait_for_a_pairing_that_never_comes_is_let_go_when_it_ends() {
     .expect_err("there is none");
     same(&refused, &no_such_pairing());
     assert_eq!(waiting.load(Ordering::Acquire), 0);
+}
+
+fn too_many(refused: Result<impl Sized, Status>) {
+    let Err(status) = refused else {
+        panic!("not refused")
+    };
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+    assert!(status.message().contains("too many"), "{status:?}");
+}
+
+/// A pairing is waited on by one call at a time: a second is refused as too
+/// many waiting, and once the first is over another may wait.
+#[test]
+fn a_pairing_is_waited_on_by_one_call_at_a_time() {
+    let waits = PairedWaits::new(4);
+    let first = waits.hold("prg_a").expect("the first wait");
+    too_many(waits.hold("prg_a"));
+    drop(first);
+    waits
+        .hold("prg_a")
+        .expect("another, once the first is over");
+}
+
+/// Calls without proof wait on no more pairings at once than may wait: one
+/// more is refused as too many waiting.
+#[test]
+fn no_more_pairings_are_waited_on_than_may_wait() {
+    let waits = PairedWaits::new(3);
+    let held: Vec<_> = ["prg_a", "prg_b", "prg_c"]
+        .into_iter()
+        .map(|id| waits.hold(id).expect("a wait"))
+        .collect();
+    too_many(waits.hold("prg_d"));
+    drop(held);
+    waits.hold("prg_d").expect("one, once the others are over");
+}
+
+/// An approved pairing still answers its one waiter.
+#[tokio::test]
+async fn an_approved_pairing_answers_its_one_waiter() {
+    let waits = PairedWaits::new(1);
+    let _waiting = waits.hold("prg_p").expect("its one wait");
+    let follower = Follower::new(Stands::Approved, Stands::Approved);
+    let taken = follower.paired().await.expect("answered");
+    assert_eq!(taken.id, "prg_p");
+    too_many(waits.hold("prg_p"));
 }

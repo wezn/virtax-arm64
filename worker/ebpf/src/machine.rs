@@ -217,13 +217,48 @@ fn route(
         return Decision::Drop(Reason::Egress);
     }
     if let Some(flow) = &flow {
-        if let Some(worker) = maps::left_behind(flow, packet.tcp_flags()) {
+        let flags = packet.tcp_flags();
+        if let Some(worker) = maps::left_behind(flow, flags) {
             return Decision::Wrap {
                 remote: worker,
                 wrapped: wrapped::LEFT,
             };
         }
-        maps::opened(flow);
+        let is_tcp = packet.ip.protocol == protocol::TCP;
+        if !maps::sent_on_opened(flow) {
+            if is_tcp && maps::published(flow) {
+                if packet.opens() {
+                    maps::opened_own(flow);
+                } else if !maps::own_opened(flow) {
+                    // A segment that opens nothing, from a port a public port
+                    // points at, on a flow the machine did not open and that
+                    // is not known here, as after a hibernation forgot its
+                    // connections: an answer to a caller of that port, never
+                    // the machine's own to send out under the worker's
+                    // address. The caller's next segment through the port
+                    // finds the connection again. A machine refused a noting
+                    // of its own openings lately is never so judged: one of
+                    // its own may be among those not noted.
+                    if !maps::refused_lately(flow) {
+                        return Decision::Drop(Reason::NotOpened);
+                    }
+                } else {
+                    maps::own_told(flow, flags);
+                }
+            }
+            maps::opened(flow);
+        } else if is_tcp
+            && flags & (packet::tcp::SYN | packet::tcp::FIN | packet::tcp::RST) != 0
+            && maps::published(flow)
+        {
+            // The same addresses and ports opened again by the machine, or
+            // its close or reset of one it opened.
+            if packet.opens() {
+                maps::opened_own(flow);
+            } else {
+                maps::own_told(flow, flags);
+            }
+        }
     }
     deliver::to_the_host(frame, config)
 }

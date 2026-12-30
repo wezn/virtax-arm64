@@ -285,8 +285,21 @@ pub(crate) fn browse(
     .at(path)?;
     let seen = fstat(&opened).at(path)?;
     let link = linked(place.root(), &absolute);
-    // A directory, opened as one: said so, as Stat says it.
-    let mut itself = described(&seen, path.to_vec(), given.name(), link);
+    // A directory, opened as one: said so, as Stat says it. By a symlink's
+    // path, that is the link's own mode, owner and times, and the size of
+    // what it points at.
+    let own = link
+        .as_ref()
+        .and_then(|_| open(place.root(), &absolute, OFlag::O_PATH | OFlag::O_NOFOLLOW).ok())
+        .and_then(|own| fstat(&own).ok())
+        .filter(|own| Type::of(own) == Type::Symlink);
+    let mut itself = described(
+        own.as_ref().unwrap_or(&seen),
+        path.to_vec(),
+        given.name(),
+        link,
+    );
+    itself.size = u64::try_from(seen.st_size).unwrap_or(0);
     itself.target = Some(EntryType::Directory.into());
     if itself.symlink.is_none() {
         itself.r#type = EntryType::Directory.into();
@@ -467,27 +480,98 @@ fn in_the_way(errno: Errno, last: Last, index: usize, parts: &[Vec<u8>], path: &
     Failure::At(kind, path.to_vec())
 }
 
+/// Gives `file` the owner and group `(uid, gid)`.
+fn give(file: &File, (uid, gid): (u32, u32)) -> nix::Result<()> {
+    fchown(file, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
+}
+
+/// Whether this thread may give a file any owner: CAP_CHOWN in its effective
+/// set, which root has and a thread whose fsuid is another user's has not.
+fn may_chown() -> bool {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const VERSION_3: u32 = 0x2008_0522;
+    const CAP_CHOWN: u32 = 0;
+    let mut header = Header {
+        version: VERSION_3,
+        pid: 0,
+    };
+    let mut data = [Data::default(); 2];
+    // SAFETY: capget reads into a header and two data structs that live across the call.
+    let asked = unsafe { libc::syscall(libc::SYS_capget, &raw mut header, data.as_mut_ptr()) };
+    asked == 0 && data[0].effective & (1 << CAP_CHOWN) != 0
+}
+
 pub(crate) fn write(
     place: &Place,
     given: &Given,
     mode: Option<u32>,
     size: Option<u64>,
+    new: bool,
     mut arrivals: mpsc::Receiver<Arrived>,
 ) -> Result<Entry, Status> {
     let path = given.bytes();
     let absolute = given.absolute(place.home());
-    let mut parts = resolve(place.root(), &absolute).at(path)?;
-    let Some(name) = parts.pop() else {
-        return Err(Failure::At(Kind::IsDirectory, path.to_vec()).into());
+    // A new file's own name is taken as given, its directory as resolved: a
+    // link at the path, dangling or not, is something there, never followed
+    // to a name of its target's.
+    let (parts, name) = match new {
+        true => {
+            let Some(Leaf { parent, name }) = leaf(&absolute) else {
+                return Err(Failure::At(Kind::IsDirectory, path.to_vec()).into());
+            };
+            (resolve(place.root(), &parent).at(path)?, name)
+        }
+        false => {
+            let mut parts = resolve(place.root(), &absolute).at(path)?;
+            let Some(name) = parts.pop() else {
+                return Err(Failure::At(Kind::IsDirectory, path.to_vec()).into());
+            };
+            (parts, name)
+        }
     };
     let directory = directories(place.root(), &parts, NEW_DIRECTORY, Last::OnTheWay, path)?;
-    let existing = match fstatat(&directory, name.as_slice(), AtFlags::AT_SYMLINK_NOFOLLOW) {
-        Ok(found) => Some(regular(&found, path)?),
+    let found = match fstatat(&directory, name.as_slice(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(found) => Some(found),
         Err(Errno::ENOENT) => None,
         Err(errno) => return Err(Failure::At(Kind::of(errno), path.to_vec()).into()),
     };
+    if new && found.is_some() {
+        return Err(Failure::At(Kind::Exists, path.to_vec()).into());
+    }
+    let existing = match found {
+        Some(found) => Some(regular(&found, path)?),
+        None => None,
+    };
     let temporary = Temporary::make(&directory, path)?;
     let mut file = File::from(temporary.opened.try_clone().at(path)?);
+    // The old file's owner, when the new one is not already its.
+    let made = fstat(&file).at(path)?;
+    let owner = existing
+        .as_ref()
+        .map(|existing| (existing.st_uid, existing.st_gid))
+        .filter(|owner| *owner != (made.st_uid, made.st_gid));
+    let gives_any_owner = may_chown();
+    // A writer who may not give any owner gives it while the new file is
+    // empty, before anything is sent: one who may not give it this owner is
+    // refused at once, as the kernel says it, not once every byte has come.
+    // One who may (root) gives it after the bytes, so that the old owner
+    // never has the part that has come.
+    if let Some(owner) = owner
+        && !gives_any_owner
+    {
+        give(&file, owner).at(path)?;
+    }
     let mut arrived = 0u64;
     loop {
         match arrivals.blocking_recv() {
@@ -510,28 +594,36 @@ pub(crate) fn write(
     {
         return Err(Failure::SizeMismatch { said, arrived }.into());
     }
-    let made = fstat(&file).at(path)?;
-    if let Some(existing) = existing
-        && (existing.st_uid, existing.st_gid) != (made.st_uid, made.st_gid)
+    if let Some(owner) = owner
+        && gives_any_owner
     {
-        fchown(
-            &file,
-            Some(Uid::from_raw(existing.st_uid)),
-            Some(Gid::from_raw(existing.st_gid)),
-        )
-        .at(path)?;
+        give(&file, owner).at(path)?;
     }
     let mode = mode.unwrap_or_else(|| existing.as_ref().map_or(NEW_FILE, permissions));
     fchmod(&file, Mode::from_bits_truncate(mode)).at(path)?;
     file.sync_all().at(path)?;
-    renameat2(
+    // A new file is put only where nothing is, the kernel's own test at the
+    // rename: what came there meanwhile refuses it; a file system that
+    // cannot test so refuses it too, never replacing what is there.
+    let flags = match new {
+        true => RenameFlags::RENAME_NOREPLACE,
+        false => RenameFlags::empty(),
+    };
+    match renameat2(
         &directory,
         temporary.name.as_slice(),
         &directory,
         name.as_slice(),
-        RenameFlags::empty(),
-    )
-    .at(path)?;
+        flags,
+    ) {
+        Ok(()) => {}
+        Err(Errno::EINVAL) if new => {
+            return Err(Status::failed_precondition(
+                "this file system cannot put a file only where nothing is: the new file is not written",
+            ));
+        }
+        Err(errno) => return Err(Failure::At(Kind::of(errno), path.to_vec()).into()),
+    }
     temporary.kept();
     Ok(stat(place, given)?)
 }
@@ -604,10 +696,49 @@ pub(crate) struct Settings {
     pub(crate) gid: Option<u32>,
 }
 
+/// One change [`set`] makes of a file's owner and permission bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    Mode(u32),
+    Owner,
+}
+
+/// The changes of owner and mode a set makes, in order, given whether an
+/// owner is asked, the mode asked, and, when both are, the file's own mode
+/// now (its type among it). Asked both, the file is first left only the
+/// permission bits it has now and is asked too, with the bits that hold
+/// something back kept as they are: the sticky bit, and a directory's
+/// set-group-id (what is made in it meanwhile keeps the directory's group);
+/// then given its owner; then the mode asked. At no moment may anyone do
+/// more with it than both the old owner and mode and the new ones let them
+/// (a new group never meets the old bits), and the change of owner, which
+/// clears the set-id bits of what is not a directory, clears none of the
+/// mode asked. A file's set-id bits are left out of the first step, which
+/// the change of owner would clear anyway.
+pub(crate) fn steps(owned: bool, mode: Option<u32>, now: Option<u32>) -> Vec<Step> {
+    // The bits of a mode that hold something back, which a narrowing keeps.
+    let held = |now: u32| match now & libc::S_IFMT == libc::S_IFDIR {
+        true => 0o3000,
+        false => 0o1000,
+    };
+    match (owned, mode, now) {
+        (true, Some(mode), Some(now)) => vec![
+            Step::Mode(now & mode & 0o777 | now & held(now)),
+            Step::Owner,
+            Step::Mode(mode & 0o7777),
+        ],
+        (true, Some(mode), None) => vec![Step::Owner, Step::Mode(mode & 0o7777)],
+        (true, None, _) => vec![Step::Owner],
+        (false, Some(mode), _) => vec![Step::Mode(mode & 0o7777)],
+        (false, None, _) => Vec::new(),
+    }
+}
+
 /// Changes what is at the path, a symlink followed, as the user this runs as
-/// may: its size (a regular file only), its permission bits, its owner and
-/// its times, in that order (so that a mode taking away the user's own
-/// write does not refuse the size asked with it), each only when given; then its entry as it is.
+/// may: its size (a regular file only), its owner and its permission bits
+/// ([`Step`]), and its times, in that order (so that a mode taking away the
+/// user's own write does not refuse the size asked with it), each only when
+/// given; then its entry as it is.
 /// The file is found once, inside the root, and every change is made to that
 /// one file: what is renamed over the path meanwhile is not touched. The
 /// kernel says what the user may not do (EPERM, EACCES).
@@ -633,22 +764,41 @@ pub(crate) fn set(place: &Place, given: &Given, settings: Settings) -> Result<En
         let written = File::options().write(true).open(&itself).at(path)?;
         written.set_len(size).at(path)?;
     }
-    if let Some(mode) = settings.mode {
-        std::fs::set_permissions(
-            &itself,
-            std::os::unix::fs::PermissionsExt::from_mode(mode & 0o7777),
-        )
-        .at(path)?;
-    }
-    if settings.uid.is_some() || settings.gid.is_some() {
-        nix::unistd::fchownat(
-            &file,
-            "",
-            settings.uid.map(Uid::from_raw),
-            settings.gid.map(Gid::from_raw),
-            AtFlags::AT_EMPTY_PATH,
-        )
-        .at(path)?;
+    let owned = settings.uid.is_some() || settings.gid.is_some();
+    let now = match (owned, settings.mode) {
+        (true, Some(_)) => Some(fstat(&file).at(path)?.st_mode),
+        _ => None,
+    };
+    let moded = |mode: u32| {
+        std::fs::set_permissions(&itself, std::os::unix::fs::PermissionsExt::from_mode(mode))
+            .at(path)
+    };
+    for step in steps(owned, settings.mode, now) {
+        match step {
+            Step::Mode(mode) => moded(mode)?,
+            Step::Owner => {
+                let owner = nix::unistd::fchownat(
+                    &file,
+                    "",
+                    settings.uid.map(Uid::from_raw),
+                    settings.gid.map(Gid::from_raw),
+                    AtFlags::AT_EMPTY_PATH,
+                )
+                .at(path);
+                if let Err(refused) = owner {
+                    // Refused: the file is left as it was, its mode among it.
+                    if let Some(now) = now
+                        && let Err(error) = moded(now & 0o7777)
+                    {
+                        tracing::warn!(
+                            ?error,
+                            "a set whose owner was refused cannot put the file's mode back"
+                        );
+                    }
+                    return Err(refused);
+                }
+            }
+        }
     }
     if settings.accessed.is_some() || settings.modified.is_some() {
         let omitted = libc::timespec {
@@ -669,6 +819,16 @@ pub(crate) fn set(place: &Place, given: &Given, settings: Settings) -> Result<En
     stat(place, given)
 }
 
+/// Why rmdir did not remove a directory: POSIX lets it answer EEXIST for
+/// one that is not empty, as ENOTEMPTY, and some file systems do (NFS
+/// servers among them), so that is NotEmpty too, never Exists.
+pub(crate) fn not_removed(errno: Errno) -> Kind {
+    match errno {
+        Errno::EEXIST => Kind::NotEmpty,
+        other => Kind::of(other),
+    }
+}
+
 pub(crate) fn remove(place: &Place, given: &Given, recursive: bool) -> Result<Vec<u8>, Failure> {
     let path = given.bytes();
     let Leaf { parent, name } = leaf(&given.absolute(place.home()))
@@ -676,7 +836,12 @@ pub(crate) fn remove(place: &Place, given: &Given, recursive: bool) -> Result<Ve
     let parent = open(place.root(), &parent, OFlag::O_PATH | OFlag::O_DIRECTORY).at(path)?;
     let found = fstatat(&parent, name.as_slice(), AtFlags::AT_SYMLINK_NOFOLLOW).at(path)?;
     match (Type::of(&found), recursive) {
-        (Type::Directory, false) => return Err(Failure::At(Kind::IsDirectory, path.to_vec())),
+        // Without recursive, an empty directory alone: one with anything in
+        // it is refused as NotEmpty, as rmdir refuses it.
+        (Type::Directory, false) => {
+            unlinkat(&parent, name.as_slice(), UnlinkatFlags::RemoveDir)
+                .map_err(|errno| Failure::At(not_removed(errno), path.to_vec()))?;
+        }
         (Type::Directory, true) => {
             empty(&parent, &name, given)?;
             unlinkat(&parent, name.as_slice(), UnlinkatFlags::RemoveDir).at(path)?;

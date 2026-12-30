@@ -56,6 +56,32 @@ pub(super) struct KeptRoom {
     /// The disk as the watcher saw it last: a turn wants what the disk
     /// lacks when it runs, not what it lacked when it was asked for.
     seen: std::sync::Mutex<Option<SeenDisk>>,
+    /// What a test runs during this keeper's next turn.
+    #[cfg(feature = "testing")]
+    during: DuringTurn,
+}
+
+/// What a test runs during a room keeper's next turn, on a thread of its
+/// own, before the turn lets anything go.
+#[cfg(feature = "testing")]
+#[derive(Default)]
+struct DuringTurn(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(feature = "testing")]
+impl std::fmt::Debug for DuringTurn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DuringTurn")
+    }
+}
+
+#[cfg(feature = "testing")]
+impl DuringTurn {
+    fn run(&self) {
+        let then = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(then) = then {
+            let _ = std::thread::spawn(then).join();
+        }
+    }
 }
 
 /// The worker's disk as the watcher saw it: what is free of `total`, and the
@@ -204,6 +230,10 @@ impl Engine {
                     return None;
                 }
                 let path = entry.path();
+                // Nothing is dropped of a dir whose links cannot be read.
+                if self.shared.followers.unread_why(&path).is_some() {
+                    return None;
+                }
                 let state = LayerState::decode(&fs::read(path.join("layer")).ok()?).ok()?;
                 (state.local_from == u64::MAX || self.shared.told_whole(&name))
                     .then(|| (newest(&path), name, path))
@@ -238,6 +268,29 @@ impl Engine {
         deleted(&[away])
     }
 
+    /// Sets the dir of `layer`, given up here, aside among those dropped,
+    /// to be deleted once nothing of the layer runs: none when it cannot be
+    /// set aside (it is then removed where it is).
+    pub(super) fn set_dir_aside(&self, layer: &Layer) -> Option<PathBuf> {
+        static ASIDE: AtomicU64 = AtomicU64::new(0);
+        let path = layer.store.dir();
+        let away = self.dropped_dir().join(format!(
+            "given-up-{}-{}",
+            ASIDE.fetch_add(1, Ordering::Relaxed),
+            path.file_name()
+                .and_then(|file| file.to_str())
+                .unwrap_or("layer")
+        ));
+        match fs::create_dir_all(self.dropped_dir()).and_then(|()| fs::rename(path, &away)) {
+            Ok(()) => Some(away),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !path.exists() => None,
+            Err(error) => {
+                tracing::warn!(layer = %layer.name, %error, "a given-up layer's dir was not set aside; it is removed where it is");
+                None
+            }
+        }
+    }
+
     fn drop_open(layer: &Arc<Layer>) -> u64 {
         let Some(to) = layer.droppable_to() else {
             return 0;
@@ -261,6 +314,8 @@ impl Engine {
         // The pins' copies from before the start that no pin claimed yet go
         // first: room that is no one's.
         let mut freed = self.free_unclaimed();
+        // Parts set aside past a log's end go before anything served.
+        freed += super::store::free_set_aside(&self.shared.layers_root);
         for (_, name, path) in self.closed_and_whole() {
             if freed >= want {
                 return freed;
@@ -320,6 +375,9 @@ impl Engine {
                             .0;
                     }
                     *asked = 0;
+                }
+                if let Some(engine) = weak.upgrade() {
+                    engine.seen_packed.let_go_idle();
                 }
                 let Some(disk) = *kept.seen.lock().unwrap_or_else(PoisonError::into_inner)
                 else {
@@ -410,6 +468,8 @@ impl Engine {
                     return;
                 };
                 let seen = shared.droppable_count();
+                #[cfg(feature = "testing")]
+                kept.during.run();
                 let freed = engine.make_room(want);
                 drop(engine);
                 ended_at_look = kept
@@ -461,6 +521,32 @@ impl Engine {
                 let line = disk.reserve.saturating_add(2 * (disk.total / 64));
                 disk.free >= line.saturating_add(bytes)
             })
+    }
+
+    /// For a test: runs `then` on a thread of its own during the room
+    /// keeper's next turn, before it lets anything go.
+    #[cfg(feature = "testing")]
+    pub fn during_next_turn(&self, then: impl FnOnce() + Send + 'static) {
+        *self
+            .kept_room
+            .during
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(then));
+    }
+
+    /// For a test: says that a local copy may have become droppable, as a
+    /// push that crossed a segment does.
+    #[cfg(feature = "testing")]
+    pub fn say_droppable(&self) {
+        self.shared.may_drop();
+    }
+
+    /// For a test: how many times a local copy may have become droppable so
+    /// far, which ends a back-off by itself.
+    #[cfg(feature = "testing")]
+    pub fn droppable_said(&self) -> u64 {
+        self.shared.droppable_count()
     }
 
     /// What the room keeper has done so far.

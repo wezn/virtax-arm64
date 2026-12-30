@@ -119,12 +119,7 @@ impl Service for Api {
     async fn grow(&self, request: Request<GrowRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        let disk: Disk = self
-            .propose(Change::GrowDisk(GrowDisk {
-                disk: request.disk,
-                size: request.size,
-            }))
-            .await?;
+        let disk = grown(self, request).await?;
         Ok(Response::new(crate::pinned::disk(&self.state(), disk)))
     }
 
@@ -247,11 +242,42 @@ fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Di
 #[cfg(test)]
 mod listed_tests;
 
+/// The disk `request` grows, grown: refused while it is not ready yet.
+pub(crate) async fn grown(agrees: &impl Agrees, request: GrowRequest) -> Result<Disk, Status> {
+    let state = agrees.state();
+    if let Some(refusal) = virtax_cluster::apply::lost::lost(&state, &request.disk) {
+        return Err(crate::failure::refused(&refusal));
+    }
+    // A disk still being made takes the size of what it is made from once it
+    // is made: it is grown once it is ready, as it is copied.
+    if state
+        .table::<Disks>()
+        .get(&request.disk)
+        .is_some_and(|disk| !disk.ready)
+    {
+        return Err(crate::failure::refused(&virtax_machine::proto::NotReady {
+            what: Some(virtax_machine::proto::not_ready::What::Disk(request.disk)),
+        }));
+    }
+    agrees
+        .propose(Change::GrowDisk(GrowDisk {
+            disk: request.disk,
+            size: request.size,
+        }))
+        .await
+}
+
+#[cfg(test)]
+mod grow_tests;
+
 /// A copy as the cluster decides it. Under the fourth rules applying the copy
 /// refuses a disk not let go or not made whole, so this node's copy of the
 /// state, which may be behind, is not asked; before them it is the only one
 /// that refuses.
 pub(crate) async fn copied(agrees: &impl Agrees, request: CopyRequest) -> Result<Disk, Status> {
+    if let Some(refusal) = virtax_cluster::apply::lost::lost(&agrees.state(), &request.disk) {
+        return Err(crate::failure::refused(&refusal));
+    }
     agrees
         .propose(Change::CopyDisk(CopyDisk {
             id: new_id(Kind::Disk)?,

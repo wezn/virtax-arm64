@@ -219,7 +219,7 @@ static ssize_t virtax_storage_write(struct file *file, const char __user *from, 
 						  &ready);
 
 		if (answer) {
-			failed = answer == -ENOSPC ? -EFBIG : answer;
+			failed = answer;
 			break;
 		}
 		bytes = min_t(u64, count - done, ready * PAGE_SIZE - offset);

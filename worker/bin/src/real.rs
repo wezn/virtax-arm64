@@ -147,6 +147,8 @@ pub struct Real {
     granted: Mutex<Granted>,
     usage: Mutex<BTreeMap<String, Nodes>>,
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
+    /// On a worker that puts memory away, what it lets its machines hold.
+    kept: std::sync::OnceLock<u64>,
     /// What the host's speaker says, and the endpoint as configured, on a
     /// worker whose host has one.
     speaks: std::sync::OnceLock<(
@@ -181,6 +183,89 @@ pub struct Real {
     /// every answer to its proposals was lost.
     #[cfg(test)]
     unsure_once: std::sync::atomic::AtomicBool,
+    /// For tests: where the loop of this worker's reports stands.
+    #[cfg(test)]
+    reports_seen: ReportsSeen,
+}
+
+/// For tests: where this worker's loop of reports stands, and the batch it
+/// proposes, so that a test whose wait on a report runs out can say why.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct ReportsAt {
+    stage: &'static str,
+    since: Option<std::time::Instant>,
+    pending: usize,
+    batch: Vec<String>,
+    sequences: Option<(u64, u64)>,
+    attempts: u32,
+    to: Option<String>,
+    last_error: Option<String>,
+}
+
+/// For tests: the loop's [`ReportsAt`], with the cluster it asks for the
+/// control node it takes to lead, as its proposer does.
+#[cfg(test)]
+#[derive(Clone)]
+struct ReportsSeen {
+    at: Arc<Mutex<ReportsAt>>,
+    cluster: Arc<virtax_cluster::Cluster>,
+}
+
+#[cfg(test)]
+impl ReportsSeen {
+    fn at(&self) -> std::sync::MutexGuard<'_, ReportsAt> {
+        self.at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The loop is at `stage` from now, unless it was already, with
+    /// `pending` reports waiting.
+    fn stage(&self, stage: &'static str, pending: usize) {
+        let mut at = self.at();
+        if at.stage != stage {
+            at.stage = stage;
+            at.since = Some(std::time::Instant::now());
+        }
+        at.pending = pending;
+    }
+
+    fn leader(&self) -> Option<String> {
+        self.cluster
+            .leader()
+            .map(|control| format!("{:?}", control.name))
+    }
+
+    fn proposes(&self, pending: usize, batch: &[cluster::Reported]) {
+        let to = self.leader();
+        let mut at = self.at();
+        at.stage = "proposing a batch";
+        at.since = Some(std::time::Instant::now());
+        at.pending = pending;
+        at.batch = batch
+            .iter()
+            .map(|reported| {
+                let said = format!("{:?}", reported.reported);
+                said.chars().take(120).collect()
+            })
+            .collect();
+        at.sequences = batch
+            .first()
+            .zip(batch.last())
+            .map(|(first, last)| (first.sequence, last.sequence));
+        at.attempts = 1;
+        at.to = to;
+        at.last_error = None;
+    }
+
+    fn again(&self, error: &virtax_cluster::NotProposed) {
+        let to = self.leader();
+        let mut at = self.at();
+        at.attempts += 1;
+        at.to = to;
+        at.last_error = Some(error.to_string());
+    }
 }
 
 /// A grant being made: its place is among [`Granted::making`] until this is
@@ -402,6 +487,7 @@ fn usage_request(
             overcommit: Some(overcommit.proto()),
             memory_put_away: usage.memory_put_away,
             put_away_room: usage.put_away_room,
+            memory_kept: None,
             pool: stretches
                 .iter()
                 .map(|stretch| cluster::PoolStretch {
@@ -443,6 +529,13 @@ impl Real {
 
     /// How far this worker lets placement promise its memory, which it says
     /// with every usage report; set once, from its own configuration.
+    /// What this worker, putting memory away, lets its machines hold: told
+    /// to the control nodes beside its usage, from the fourteenth rules what
+    /// it is placed by.
+    pub fn keeps(&self, kept: u64) {
+        let _ = self.kept.set(kept);
+    }
+
     pub fn overcommits(&self, overcommit: virtax_cluster::Overcommit) {
         let _ = self.overcommit.set(overcommit);
     }
@@ -495,7 +588,7 @@ impl Real {
         fitted: Fitted,
     ) -> anyhow::Result<Arc<Self>> {
         let name = NodeName::from(node.name().as_str());
-        let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
+        let proof = virtax_cluster::proof::NodeProof::new(Some(&common.node_key))?;
         if common.controls.is_empty() {
             anyhow::bail!("the configuration names no control node");
         }
@@ -526,6 +619,11 @@ impl Real {
         }
         let outrun_said = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let in_order = InOrder::default();
+        #[cfg(test)]
+        let reports_seen = ReportsSeen {
+            at: Arc::default(),
+            cluster: Arc::clone(&cluster),
+        };
         tokio::spawn(report_in_order(
             Arc::clone(&cluster),
             name.clone(),
@@ -537,6 +635,8 @@ impl Real {
             Arc::clone(&switching),
             Arc::clone(&proposing),
             Arc::clone(&in_order),
+            #[cfg(test)]
+            reports_seen.clone(),
         ));
         let real = Arc::new(Self {
             node: name,
@@ -555,6 +655,7 @@ impl Real {
             granted: Mutex::new(Granted::default()),
             usage: Mutex::new(BTreeMap::new()),
             overcommit: std::sync::OnceLock::new(),
+            kept: std::sync::OnceLock::new(),
             speaks: std::sync::OnceLock::new(),
             flag_ignored: std::sync::atomic::AtomicBool::new(false),
             sizes: Mutex::new(BTreeMap::new()),
@@ -572,6 +673,8 @@ impl Real {
             answers_held: Mutex::new(None),
             #[cfg(test)]
             unsure_once: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            reports_seen,
             proof: proof.clone(),
             triggers,
             resolved: Arc::default(),
@@ -666,6 +769,31 @@ impl Real {
     pub fn leave_the_next_grant_unsure(&self) {
         self.unsure_once
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// For tests: where the loop of this worker's reports stands and since
+    /// when, the batch it proposes (each report's start, its sequences, how
+    /// many tries, to which control node, the last error), how many wait
+    /// behind it, the control node this worker takes to lead now, and what
+    /// the last change it sent on to a control node came to there: that
+    /// node's name and address, and its answer's code and words, whether it
+    /// was the node's own no, whether it was never sent, and its source.
+    #[cfg(test)]
+    pub fn reports_said(&self) -> String {
+        let leads = self.reports_seen.leader();
+        let answered = self.cluster.proposer().last_said();
+        let at = self.reports_seen.at();
+        format!(
+            "the loop of reports is at {:?} for {:?}, {} reports waiting; the last batch proposed, sequences {:?}, try {} to {:?}, last error {:?}: {:?}; the control node it takes to lead now: {leads:?}; what the last change sent on came to: {answered:?}",
+            at.stage,
+            at.since.map(|since| since.elapsed()),
+            at.pending,
+            at.sequences,
+            at.attempts,
+            at.to,
+            at.last_error,
+            at.batch,
+        )
     }
 
     /// Holds this worker's reports back from the cluster, as when agreement
@@ -852,9 +980,13 @@ struct Queued {
     trace: Option<virtax_program::TraceContext>,
 }
 
-/// How a report someone waits for was decided, and the cluster's own answer
-/// to it when it gave one.
-type Decided = (Result<(), String>, Option<virtax_cluster::apply::Outcome>);
+/// How a report someone waits for was decided, the cluster's own answer to
+/// it when it gave one, and where the record took it.
+type Decided = (
+    Result<(), String>,
+    Option<virtax_cluster::apply::Outcome>,
+    Option<virtax_cluster::Position>,
+);
 
 fn stamped(
     reported: &cluster::Reported,
@@ -989,10 +1121,12 @@ async fn propose_in_order(
     repository: &virtax_cluster::repository::Repository,
     stamped: Vec<cluster::Reported>,
     trace: Option<virtax_program::TraceContext>,
+    #[cfg(test)] seen: &ReportsSeen,
 ) -> Result<
     (
         Vec<Option<virtax_cluster::apply::Outcome>>,
         Option<virtax_cluster::Held>,
+        virtax_cluster::Position,
     ),
     TooLarge,
 > {
@@ -1030,6 +1164,8 @@ async fn propose_in_order(
             }
             Err(error) => {
                 tracing::debug!(%error, count, "proposing again");
+                #[cfg(test)]
+                seen.again(&error);
                 tokio::time::sleep(AGAIN).await;
             }
         }
@@ -1051,7 +1187,7 @@ async fn propose_in_order(
         );
         held = held_until_reached(repository, at).await;
     }
-    Ok((outcomes, held))
+    Ok((outcomes, held, at))
 }
 
 /// Waits until this worker's view shows `at`, however long its view is held
@@ -1194,7 +1330,7 @@ fn smaller(mut batch: Vec<Queued>, refused: TooLarge) -> Vec<Queued> {
         _ => {
             tracing::error!(report = ?report.reported, refused = %refused.0, "the cluster refused a report, and it cannot be said in parts: it is dropped");
             if let Some(done) = report.done {
-                let _ = done.send((Err(refused.0.to_string()), None));
+                let _ = done.send((Err(refused.0.to_string()), None, None));
             }
             Vec::new()
         }
@@ -1290,6 +1426,7 @@ async fn report_in_order(
     switching: Arc<std::sync::atomic::AtomicBool>,
     proposing: Arc<std::sync::atomic::AtomicBool>,
     in_order: InOrder,
+    #[cfg(test)] seen: ReportsSeen,
 ) {
     let mut sequence: u64 = 0;
     let repository = Arc::clone(cluster.repository());
@@ -1308,6 +1445,8 @@ async fn report_in_order(
                     switching.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
             }
+            #[cfg(test)]
+            seen.stage("waiting for a report", 0);
             match queued.recv().await {
                 Some(Queue::Report(first)) => {
                     coalesce(&mut pending, *first, &|change| repository.forget(change));
@@ -1336,9 +1475,13 @@ async fn report_in_order(
         while held_back.load(std::sync::atomic::Ordering::Relaxed)
             || switching.load(std::sync::atomic::Ordering::SeqCst)
         {
+            #[cfg(test)]
+            seen.stage("held back, or behind a switch", pending.len());
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         while outrun(&repository.agreed().1, &by, incarnation, &outrun_said).is_some() {
+            #[cfg(test)]
+            seen.stage("outrun by a later start of this worker", pending.len());
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         let batch = batch_of(&mut pending);
@@ -1353,10 +1496,22 @@ async fn report_in_order(
             })
             .collect();
         let trace = batch.first().and_then(|report| report.trace.clone());
+        #[cfg(test)]
+        seen.proposes(pending.len(), &stamped);
         proposing.store(true, std::sync::atomic::Ordering::SeqCst);
-        let proposed = propose_in_order(&proposer, &repository, stamped, trace).await;
+        let proposed = propose_in_order(
+            &proposer,
+            &repository,
+            stamped,
+            trace,
+            #[cfg(test)]
+            &seen,
+        )
+        .await;
+        #[cfg(test)]
+        seen.stage("answered, its outcomes being taken", pending.len());
         proposing.store(false, std::sync::atomic::Ordering::SeqCst);
-        let (outcomes, held) = match proposed {
+        let (outcomes, held, at) = match proposed {
             Ok(proposed) => proposed,
             Err(refused) => {
                 for again in smaller(batch, refused).into_iter().rev() {
@@ -1420,7 +1575,7 @@ async fn report_in_order(
                         Err(format!("{AGREED_WHILE_HELD}: {held}"))
                     }
                 };
-                let _ = done.send((decided, outcome));
+                let _ = done.send((decided, outcome, Some(at)));
             }
         }
         for follow in follows.into_iter().rev() {
@@ -1945,7 +2100,7 @@ impl Real {
             })))
             .map_err(|_| String::from("the worker's reports are no longer proposed"));
         if let Err(error) = sent {
-            return (Err(error), None);
+            return (Err(error), None, None);
         }
         decided.await.unwrap_or_else(|_| {
             (
@@ -1953,9 +2108,89 @@ impl Real {
                     "the worker's reports stopped before this one was decided",
                 )),
                 None,
+                None,
             )
         })
     }
+}
+
+/// What the storage keeps, said as changed with nothing it no longer keeps:
+/// the cluster lets nothing go of it, and the record takes it in order with
+/// this worker's other reports, as a marker. Never `said`, which would name
+/// every layer held here as no longer kept.
+fn nothing_kept_anew() -> cluster::Reported {
+    cluster::Reported {
+        reported: Some(cluster::reported::Reported::Local(
+            cluster::reported::Local {
+                changed: true,
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    }
+}
+
+/// The points captured by changes agreed after `at`, up to `upto`, as
+/// `changes` tells them: none when it fell behind or ended before `upto`,
+/// as then some may be missed. `upto` may be an entry that is no change (an
+/// election's, or a membership's): the wait ends once every change applied
+/// up to it is told, not at a change told at or past it.
+async fn captures_agreed_after(
+    changes: &mut virtax_cluster::repository::Changes,
+    at: virtax_cluster::Position,
+    upto: virtax_cluster::Position,
+) -> Option<std::collections::BTreeSet<PointId>> {
+    let mut after = std::collections::BTreeSet::new();
+    if upto <= at {
+        return Some(after);
+    }
+    let heard = tokio::time::timeout(HEARD_AFTER_THE_MARKER, changes.reached(upto)).await;
+    if !matches!(heard, Ok(Some(()))) {
+        return None;
+    }
+    // Every change up to `upto` is told: each is heard now, without waiting.
+    while let Some(next) = changes.told_now() {
+        let agreed = next?.ok()?;
+        if agreed.at > at
+            && let Some(cluster::change::Change::CaptureMachine(capture)) = &agreed.change.change
+        {
+            after.insert(PointId::from(capture.point.as_str()));
+        }
+        if agreed.at >= upto {
+            break;
+        }
+    }
+    Some(after)
+}
+
+/// How long a cut waits to hear the changes its view already holds: they
+/// are told as soon as they are applied.
+const HEARD_AFTER_THE_MARKER: Duration = Duration::from_secs(5);
+
+/// A pause of the cuts one worker's view makes, between the marker's return
+/// and the view read: for a test that holds that window open.
+#[cfg(test)]
+pub(crate) struct CutPaused {
+    pub(crate) reached: std::sync::atomic::AtomicBool,
+    pub(crate) go: tokio::sync::Semaphore,
+}
+
+#[cfg(test)]
+static CUT_PAUSES: std::sync::Mutex<Vec<(usize, Arc<CutPaused>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Pauses every cut `real` makes until the pause's `go` gives a permit.
+#[cfg(test)]
+pub(crate) fn pause_cuts_of(real: &Arc<Real>) -> Arc<CutPaused> {
+    let paused = Arc::new(CutPaused {
+        reached: std::sync::atomic::AtomicBool::new(false),
+        go: tokio::sync::Semaphore::new(0),
+    });
+    CUT_PAUSES
+        .lock()
+        .unwrap()
+        .push((Arc::as_ptr(real) as usize, Arc::clone(&paused)));
+    paused
 }
 
 /// Where the cluster has `machine` as its answer to a change about it says:
@@ -2127,6 +2362,58 @@ impl Cluster for Real {
         self.report_and_wait(self.said(reported)).await
     }
 
+    async fn seen_agreed(&self) -> bool {
+        // Seen only when decided well: one the cluster took while this
+        // worker's view is held up is not in its view.
+        let (decided, outcome, _) = self.report_and_wait_answered(nothing_kept_anew()).await;
+        outcome.is_some() && decided.is_ok()
+    }
+
+    async fn cut_at_marker(&self) -> Option<crate::cluster::Cut> {
+        // Followed from before the marker is proposed: every change agreed
+        // after it is heard.
+        let mut changes = self.cluster.repository().changes();
+        let installed = self.cluster.repository().snapshots_installed();
+        let (decided, outcome, at) = self.report_and_wait_answered(nothing_kept_anew()).await;
+        if outcome.is_none() || decided.is_err() {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            let me = std::ptr::from_ref(self) as usize;
+            let paused = CUT_PAUSES
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(of, _)| *of == me)
+                .map(|(_, paused)| Arc::clone(paused));
+            if let Some(paused) = paused {
+                paused
+                    .reached
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = paused.go.acquire().await;
+            }
+        }
+        // The view, then how far the record it shows has come: the view
+        // holds nothing agreed past `upto`.
+        let view = crate::cluster::Cluster::state(self);
+        let upto = self.cluster.repository().agreed().0;
+        let after = match at {
+            Some(at) => captures_agreed_after(&mut changes, at, upto).await,
+            None => None,
+        };
+        // A snapshot installed since the marker replaced the state whole, and
+        // told none of the changes it covers.
+        let after = after.filter(|_| self.cluster.repository().snapshots_installed() == installed);
+        let after = after.unwrap_or_else(|| {
+            tracing::warn!(
+                "this worker did not hear every change agreed after its marker: the captures its view holds by then are cut with those agreed before it"
+            );
+            std::collections::BTreeSet::new()
+        });
+        Some(crate::cluster::Cut { view, after })
+    }
+
     fn pinned_here(&self) -> std::collections::BTreeSet<AnyLayer> {
         let (_, agreed) = self.cluster.repository().agreed();
         let Some(member) = agreed
@@ -2163,7 +2450,7 @@ impl Cluster for Real {
                 None,
             );
         };
-        let (decided, outcome) = self.report_and_wait_answered(self.said(reported)).await;
+        let (decided, outcome, _) = self.report_and_wait_answered(self.said(reported)).await;
         let decided = match decided {
             Err(why) if why.starts_with(AGREED_WHILE_HELD) => Ok(()),
             decided => decided,
@@ -2474,6 +2761,26 @@ impl Cluster for Real {
                 .is_some_and(|found| found.failed.is_some());
             if failed || !agreed.refers_to_layer(layer) {
                 ended.insert(PointId::from(point.as_str()));
+            }
+        }
+        ended.into_iter().collect()
+    }
+
+    fn memory_ended_here(&self) -> Vec<MemoryLayerName> {
+        let (_, agreed) = self.cluster.repository().agreed();
+        let mut ended: BTreeSet<MemoryLayerName> = BTreeSet::new();
+        for (_, segment) in agreed.segments().held_by_holder(&self.node.0) {
+            let Some(segment::Use::Held(held)) = &segment.r#use else {
+                continue;
+            };
+            let Some(layer) = &held.layer else {
+                continue;
+            };
+            let Some(stored_layer_name::Name::Memory(name)) = &layer.name else {
+                continue;
+            };
+            if !agreed.refers_to_layer(layer) {
+                ended.insert(MemoryLayerName::from(name.as_str()));
             }
         }
         ended.into_iter().collect()
@@ -2811,7 +3118,7 @@ impl Cluster for Real {
         let (at, agreed) = self.cluster.repository().agreed();
         let _ = agreed;
         let state = self.cluster.repository().merged();
-        let mut routes = crate::net::routes(&state, at.0, &self.node, tap);
+        let mut routes = crate::net::routes(&state, at.0, &self.node, tap, &self.resolved);
         let common = self.cluster.common();
         routes.services = common
             .host_services
@@ -2868,6 +3175,9 @@ impl Cluster for Real {
             &self.stretches,
             &sizes,
         );
+        if let Some(told) = request.usage.as_mut() {
+            told.memory_kept = self.kept.get().copied();
+        }
         request.held = self
             .cluster
             .repository()
@@ -3202,6 +3512,7 @@ fn volume_of(volume: &cluster::Volume) -> Volume {
         live,
         open: volume.open.as_deref().map(NodeName::from),
         held: volume.held.as_deref().map(NodeName::from),
+        lost: volume.lost.as_deref().map(NodeName::from),
         left: volume.left.as_ref().map(|left| crate::state::LiveLeft {
             layer: LayerName::from(left.layer.as_str()),
             end: left.end,
@@ -3319,8 +3630,9 @@ fn interrupt_controller(placed: &cluster::Placed) -> InterruptController {
     }
 }
 
-fn made_of(found: &cluster::Taken) -> Taken {
+fn made_of(found: &cluster::Taken, of: &str) -> Taken {
     Taken {
+        of: (!of.is_empty()).then(|| MachineId::from(of)),
         on: NodeName::from(""),
         state: state::Saved(Vec::new()),
         memory: found.memory.iter().map(region).collect(),
@@ -3360,7 +3672,12 @@ fn listed_point(agreed: &Agreed, point: &model::Point, fitted: &Fitted) -> Point
         kept: Kept::ForCallers,
         shape,
         boot: fitted.boot(point.shape.as_ref().map_or(0, |shape| shape.kind)),
-        taken: found.and_then(|found| found.taken.as_ref()).map(made_of),
+        taken: found.and_then(|found| {
+            found
+                .taken
+                .as_ref()
+                .map(|taken| made_of(taken, taken_of(found)))
+        }),
         kept_in_pool: found.is_some_and(|found| found.kept),
         blocks,
         segments: Vec::new(),
@@ -3413,7 +3730,10 @@ fn taken_point(
         kept,
         shape,
         boot: fitted.boot(placed.shape.as_ref().map_or(0, |shape| shape.kind)),
-        taken: found.taken.as_ref().map(made_of),
+        taken: found
+            .taken
+            .as_ref()
+            .map(|taken| made_of(taken, taken_of(found))),
         kept_in_pool: found.kept,
         blocks: Vec::new(),
         segments: Vec::new(),
@@ -3703,6 +4023,10 @@ mod held_tests;
 #[cfg(test)]
 #[path = "real_resolved_tests.rs"]
 mod resolved_tests;
+
+#[cfg(test)]
+#[path = "real_begin_tests.rs"]
+mod begin_tests;
 
 #[cfg(test)]
 #[allow(deprecated, reason = "tests build and read agreed states whole")]
@@ -4229,6 +4553,7 @@ mod tests {
                 })),
             }]),
             vec![cluster::Volume {
+                lost: None,
                 captures: Vec::new(),
                 name: "dsk_a".into(),
                 size: 64 << 20,
@@ -4486,6 +4811,7 @@ mod tests {
 
     fn image_volume(name: &str, layer: &str) -> cluster::Volume {
         cluster::Volume {
+            lost: None,
             captures: Vec::new(),
             name: name.into(),
             size: 0,
@@ -5002,6 +5328,7 @@ mod tests {
 
     fn only_live(name: &str) -> cluster::Volume {
         cluster::Volume {
+            lost: None,
             captures: Vec::new(),
             name: name.into(),
             size: 0,
@@ -5318,7 +5645,8 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_says_the_overcommit_ratio_its_own_configuration_gives_and_two_unless_given() {
+    fn a_worker_says_the_overcommit_ratio_its_own_configuration_gives_and_by_its_put_away_unless_given()
+     {
         let own = |line: &str| -> anyhow::Result<virtax_cluster::Overcommit> {
             let configuration: virtax_cluster::Configuration = toml::from_str(&format!(
                 r#"
@@ -5333,7 +5661,7 @@ mod tests {
                 {line}
                 "#
             ))?;
-            Ok(configuration.own.overcommit)
+            Ok(configuration.own.overcommit())
         };
         let said = |overcommit| {
             usage_request(
@@ -5368,7 +5696,22 @@ mod tests {
             Some(Most::Times(4.0))
         );
         assert_eq!(said(own("overcommit = 4").unwrap()), Some(Most::Times(4.0)));
-        assert_eq!(said(own("").unwrap()), Some(Most::Times(2.0)));
+        const AWAY: &str = r#"put_away = { file = "/var/lib/virtax/away", size = 1073741824 }"#;
+        assert_eq!(
+            said(own("").unwrap()),
+            Some(Most::Times(1.0)),
+            "a worker that puts nothing away promises no more than its memory"
+        );
+        assert_eq!(said(own(AWAY).unwrap()), Some(Most::Times(2.0)));
+        assert_eq!(
+            said(own(&format!("overcommit = 3\n{AWAY}")).unwrap()),
+            Some(Most::Times(3.0))
+        );
+        assert_eq!(
+            said(own("overcommit = 2.5").unwrap()),
+            Some(Most::Times(2.5)),
+            "a ratio given is kept, put_away or not"
+        );
         assert_eq!(
             said(own("overcommit = \"disabled\"").unwrap()),
             Some(Most::Disabled(true))

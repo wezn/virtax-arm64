@@ -156,6 +156,7 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
         &[api::Chunk {
             bytes: b"HTTP/1.1 200".to_vec(),
             ended: false,
+            cut: false,
         }],
     );
     let back: Vec<Vec<u8>> = machine
@@ -199,10 +200,12 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
             Some(Tunnel::Chunk(api::Chunk {
                 bytes: b"GET /".to_vec(),
                 ended: false,
+                cut: false
             })),
             Some(Tunnel::Chunk(api::Chunk {
                 bytes: Vec::new(),
                 ended: true,
+                cut: false
             })),
             Some(Tunnel::Start(api::TunnelStart {
                 machine: "mch_1".into(),
@@ -212,6 +215,7 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
             Some(Tunnel::Chunk(api::Chunk {
                 bytes: Vec::new(),
                 ended: true,
+                cut: false
             })),
         ]
     );
@@ -221,6 +225,7 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
         &[api::Chunk {
             bytes: vec![1, 2],
             ended: false,
+            cut: false,
         }],
     );
     let answered: Vec<Vec<u8>> = machine
@@ -251,7 +256,8 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
             })),
             Some(Call::Chunk(api::Chunk {
                 bytes: vec![9],
-                ended: false
+                ended: false,
+                cut: false
             })),
         ]
     );
@@ -852,5 +858,183 @@ async fn join_again_goes_on_after_what_was_had_and_types_again_what_the_command_
         String::from_utf8_lossy(&typed),
         "two\nthree\n",
         "what the command had not read, then what is typed now"
+    );
+}
+
+/// A tunnel whose answer is dropped before its end is cut: the machine's end
+/// is told a cut, never an end, though what is sent has not ended.
+#[tokio::test]
+async fn a_tunnel_given_up_before_its_end_says_a_cut() {
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    let (send, sent) = tokio::sync::mpsc::channel(4);
+    let back = machine
+        .tunnel(
+            TunnelTo::Port {
+                port: 9001,
+                address: None,
+            },
+            tokio_stream::wrappers::ReceiverStream::new(sent),
+        )
+        .await
+        .unwrap();
+    send.send(b"some".to_vec()).await.unwrap();
+    use api::tunnel_request::Request as Tunnel;
+    let pieces = |fake: &Fake| -> Vec<api::Chunk> {
+        fake.asked::<api::TunnelRequest>("Inside.Tunnel")
+            .into_iter()
+            .filter_map(|message| match message.request {
+                Some(Tunnel::Chunk(piece)) => Some(piece),
+                _ => None,
+            })
+            .collect()
+    };
+    fake.seen(|fake| !pieces(fake).is_empty()).await;
+    drop(back);
+    let started = std::time::Instant::now();
+    while !pieces(&fake).iter().any(|piece| piece.cut) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a cut is said: {:?}",
+            pieces(&fake)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let told = pieces(&fake);
+    assert_eq!(
+        told.first().map(|piece| piece.bytes.as_slice()),
+        Some(b"some".as_slice())
+    );
+    assert!(
+        !told.iter().any(|piece| piece.ended),
+        "no end is said: {told:?}"
+    );
+    drop(send);
+}
+
+/// A tunnel whose answer is dropped while pieces wait unread to be taken is
+/// cut as well: the machine's end is told a cut, never an end.
+#[tokio::test]
+async fn a_tunnel_given_up_with_pieces_unread_says_a_cut() {
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    let (send, sent) = tokio::sync::mpsc::channel(4);
+    let back = machine
+        .tunnel(
+            TunnelTo::Port {
+                port: 9002,
+                address: None,
+            },
+            tokio_stream::wrappers::ReceiverStream::new(sent),
+        )
+        .await
+        .unwrap();
+    send.send(b"some".to_vec()).await.unwrap();
+    use api::tunnel_request::Request as Tunnel;
+    let pieces = |fake: &Fake| -> Vec<api::Chunk> {
+        fake.asked::<api::TunnelRequest>("Inside.Tunnel")
+            .into_iter()
+            .filter_map(|message| match message.request {
+                Some(Tunnel::Chunk(piece)) => Some(piece),
+                _ => None,
+            })
+            .collect()
+    };
+    fake.seen(|fake| !pieces(fake).is_empty()).await;
+    // The answer's 64 pieces are more than are taken in unread: the SDK's
+    // task waits to hand over the next when the answer is dropped.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(back);
+    let started = std::time::Instant::now();
+    while !pieces(&fake).iter().any(|piece| piece.cut) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a cut is said: {:?}",
+            pieces(&fake)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        !pieces(&fake).iter().any(|piece| piece.ended),
+        "no end is said"
+    );
+    drop(send);
+}
+
+/// What is typed to a join again after an exec whose input `typed` ended, when the join says the command read `read`
+/// bytes: each piece a byte string, or "<end>".
+async fn typed_again(kept: virtax::KeptInput, typed: &[u8], read: u64) -> Vec<String> {
+    use api::join_request::Request;
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    let _ = machine
+        .exec(
+            Exec::new(["wc", "-c"]).name("count").keep(),
+            kept.keep(tokio_stream::iter([
+                Typed::Chunk(typed.to_vec()),
+                Typed::End,
+            ])),
+        )
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    fake.stream(
+        "Inside.Join",
+        &[api::Written {
+            written: Some(api::written::Written::Joined(api::Joined { read })),
+        }],
+    );
+    fake.hold_open("Inside.Join");
+    let joined = machine
+        .join_again("count", 0, &kept, tokio_stream::pending())
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    drop(joined);
+    fake.asked::<api::JoinRequest>("Inside.Join")
+        .into_iter()
+        .skip(1)
+        .filter_map(|message| match message.request {
+            Some(Request::Typed(api::Typed {
+                typed: Some(api::typed::Typed::Bytes(bytes)),
+            })) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Some(Request::Typed(api::Typed {
+                typed: Some(api::typed::Typed::End(true)),
+            })) => Some("<end>".to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An end still on its way when the call broke is lost, and the command would wait for it: a join again types it again
+/// after what the command had not read. A keeper made for an exec without a terminal does so always, for an end the
+/// command already has is let fall.
+#[tokio::test]
+async fn join_again_types_the_end_of_the_input_again_when_it_was_typed() {
+    use virtax::KeptInput;
+    let pipe = || KeptInput::for_exec(&Exec::new(["wc", "-c"]));
+    assert_eq!(typed_again(pipe(), b"12345678", 8).await, ["<end>"]);
+    assert_eq!(typed_again(pipe(), b"12345678", 5).await, ["678", "<end>"]);
+}
+
+/// On a terminal an end is a key a shell takes for exit: a keeper made for an exec with a terminal, or one made not
+/// knowing (new), types it again only when the command had not read all that was typed, so that the end cannot have
+/// reached it; never a second end when it read all.
+#[tokio::test]
+async fn on_a_terminal_join_again_types_the_end_again_only_when_something_was_not_read() {
+    use virtax::KeptInput;
+    let terminal = || KeptInput::for_exec(&Exec::new(["sh"]).terminal(Terminal::new(80, 24)));
+    assert_eq!(typed_again(terminal(), b"ls\n", 1).await, ["s\n", "<end>"]);
+    assert!(typed_again(terminal(), b"ls\n", 3).await.is_empty());
+    assert_eq!(
+        typed_again(KeptInput::new(), b"ls\n", 1).await,
+        ["s\n", "<end>"]
+    );
+    assert!(typed_again(KeptInput::new(), b"ls\n", 3).await.is_empty());
+    assert!(
+        typed_again(KeptInput::default(), b"ls\n", 3)
+            .await
+            .is_empty()
     );
 }

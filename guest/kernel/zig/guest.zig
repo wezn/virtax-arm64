@@ -20,6 +20,11 @@ const knows_resumes: u32 = 1;
 // "virtax,slots"): the vmm plugs into or unplugs from a running machine only
 // while this is set (its comeback.rs, KNOWS_SLOTS).
 const knows_slots: u32 = 2;
+// The module takes a carry's new randomness on the processor it is told on,
+// before that processor runs anything else of the machine, and then says so:
+// the vmm holds the machine's other processors until it has (its
+// comeback.rs, KNOWS_RESEEDS).
+const knows_reseeds: u32 = 4;
 
 const Taken = extern struct {
     sequence: u64,
@@ -53,6 +58,20 @@ export fn virtax_guest_resumes(page: *const volatile Page) callconv(.c) u64 {
 
 export fn virtax_guest_know_resumes(page: *volatile Page) callconv(.c) void {
     page.knows |= knows_resumes;
+}
+
+export fn virtax_guest_know_reseeds(page: *volatile Page) callconv(.c) void {
+    page.knows |= knows_reseeds;
+}
+
+export fn virtax_guest_forget_reseeds(page: *volatile Page) callconv(.c) void {
+    page.knows &= ~knows_reseeds;
+}
+
+// The new randomness of a carry, read and left in the page: the restore that
+// follows takes it as before.
+export fn virtax_guest_random(page: *const volatile Page, random: *[random_length]u8) callconv(.c) void {
+    for (random, 0..) |*byte, at| byte.* = page.random[at];
 }
 
 export fn virtax_guest_take(page: *volatile Page, taken: *Taken) callconv(.c) void {

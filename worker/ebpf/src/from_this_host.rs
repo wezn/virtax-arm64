@@ -31,7 +31,7 @@ fn decide(ctx: &TcContext, config: &Config) -> Decision {
     {
         match packet.ip.protocol {
             protocol::TCP => maps::node_sent(&flow, packet.tcp_flags()),
-            protocol::UDP => maps::node_opened(&flow, 0),
+            protocol::UDP => maps::node_sent_datagram(&flow),
             _ => {}
         }
     }

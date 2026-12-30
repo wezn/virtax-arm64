@@ -109,3 +109,42 @@ pub struct Member<At = Membership> {
     pub node: Learner,
     pub membership: At,
 }
+
+/// The address a node at `at` is known by, which it connects to the
+/// control nodes from: `at` itself when it is an address, or the lowest
+/// IPv4 address the name resolves to now. None when a name resolves to no
+/// IPv4 address.
+pub async fn known_by(at: &str) -> Option<std::net::IpAddr> {
+    if let Ok(address) = at.parse::<std::net::IpAddr>() {
+        return Some(address.to_canonical());
+    }
+    tokio::net::lookup_host((at, 0))
+        .await
+        .ok()?
+        .filter_map(|found| match found.ip().to_canonical() {
+            std::net::IpAddr::V4(address) => Some(address),
+            std::net::IpAddr::V6(_) => None,
+        })
+        .min()
+        .map(std::net::IpAddr::V4)
+}
+
+#[cfg(test)]
+mod known_by_tests {
+    #[tokio::test]
+    async fn an_address_is_itself_and_a_name_its_lowest_ipv4_address() {
+        assert_eq!(
+            super::known_by("10.0.0.2").await,
+            Some("10.0.0.2".parse().unwrap())
+        );
+        assert_eq!(
+            super::known_by("::ffff:10.0.0.2").await,
+            Some("10.0.0.2".parse().unwrap())
+        );
+        assert_eq!(
+            super::known_by("localhost").await,
+            Some("127.0.0.1".parse().unwrap())
+        );
+        assert_eq!(super::known_by("no-such-name.invalid").await, None);
+    }
+}

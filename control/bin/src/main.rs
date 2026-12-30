@@ -13,7 +13,9 @@ mod access;
 mod acme;
 mod answered;
 mod api;
+mod borrowed;
 mod build;
+mod by_address;
 mod certificate;
 mod channels;
 mod cluster;
@@ -38,6 +40,7 @@ mod machine;
 #[cfg(test)]
 mod machines_held;
 mod network;
+mod no_room;
 mod operator;
 mod own;
 mod pinned;
@@ -234,6 +237,7 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
             signing::ISSUER_NOT_HTTPS
         );
     }
+    let vouch = virtax_cluster::proof::Vouch::new(&common.node_key);
     let cluster = Cluster::start(node, common, &own.keep.join("control")).await?;
     let replica = cluster.replica();
     let nodes = cluster.nodes();
@@ -264,6 +268,14 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
             streams.cancel();
         });
     }
+    tokio::spawn({
+        let api = api.clone();
+        crate::by_address::follow_names(
+            api.cluster.common().controls.clone(),
+            move || api.state(),
+            stop.clone(),
+        )
+    });
     tokio::spawn(health::check(api.clone(), stop.clone()));
     tokio::spawn(issue::obtain(api.clone(), stop.clone()));
     tokio::spawn(drain::drain(api.clone(), stop.clone()));
@@ -332,14 +344,40 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     };
     let api_at = SocketAddr::new(own.listen, virtax_control_api::PORT);
     let api_also = own.api_listen.filter(|at| *at != api_at);
+    // A connection an ingress node carries names its caller in a header,
+    // believed only from a control or an ingress node, with what a node of
+    // the cluster says of that very connection.
+    let believe: virtax_program::carried::Believe = {
+        let api = api.clone();
+        Arc::new(
+            move |named: &virtax_program::carried::Named, said: Option<&[u8]>| {
+                let state = api.state();
+                let common = api.cluster.common();
+                let nodes = crate::by_address::Nodes {
+                    controls: &common.controls,
+                    state: &state,
+                };
+                crate::by_address::judge_carried(&nodes, &vouch, named, said)
+            },
+        )
+    };
     let served = tokio::try_join!(
-        virtax_program::serve_tcp_within(api_server(), api_at, stop.clone(), STOPPING),
+        virtax_program::carried::serve_carried_within(
+            api_server(),
+            api_at,
+            believe.clone(),
+            stop.clone(),
+            STOPPING
+        ),
         {
             let (also, stop) = (api_also.map(|at| (api_server(), at)), stop.clone());
             async move {
                 match also {
                     Some((server, at)) => {
-                        virtax_program::serve_tcp_within(server, at, stop, STOPPING).await
+                        virtax_program::carried::serve_carried_within(
+                            server, at, believe, stop, STOPPING,
+                        )
+                        .await
                     }
                     None => Ok(()),
                 }

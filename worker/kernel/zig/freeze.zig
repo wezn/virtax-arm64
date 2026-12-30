@@ -18,8 +18,18 @@ pub fn region(frozen: *Region, name: abi.Name) Error!void {
     chain.layers[chain.depth] = own;
     chain.depth += 1;
     old.top().is = .shared;
+    // A copy-up of a fault on the old chain, held across what follows, would
+    // clear the bit of a page that is then below and mapped: it sees
+    // `freezing` and sets the bit again (Region.clearMappedBelow).
+    @atomicStore(u32, &frozen.freezing, 1, .monotonic);
+    kernel.fullBarrier();
+    frozen.markAllMappedBelow();
     @atomicStore(*Chain, &frozen.chain, chain, .release);
+    kernel.hooks.holdFreezeFaults();
     waitForFaults(frozen);
+    // Every fault from here on takes its bucket after waitForFaults let it
+    // go, so loads the new chain: its copy-ups clear bits rightly.
+    @atomicStore(u32, &frozen.freezing, 0, .release);
     retire(old);
     kernel.hooks.holdFreezeProtect();
     protectAll(frozen);

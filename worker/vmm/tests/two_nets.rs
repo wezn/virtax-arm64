@@ -142,7 +142,7 @@ async fn start(
 
 /// Init's channel, once its root answers.
 async fn reached(vm: &Vm) -> Channel {
-    let channel = virtax_vmm::call::channel(vm.connector());
+    let channel = virtax_vmm::call::channel(vm.connector(), vm.paused()).channel();
     let asked = Instant::now();
     loop {
         match tokio::time::timeout(
@@ -231,6 +231,8 @@ fn settings(nets: &[(&str, &str)]) -> Vec<virtax_init_proto::init::NetSettings> 
             largest: 1500,
             name_servers: Vec::new(),
             routes: Vec::new(),
+            // Never carried: it had no address before.
+            former: String::new(),
         })
         .collect()
 }

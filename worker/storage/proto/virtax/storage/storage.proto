@@ -287,6 +287,12 @@ message TellFailed {
   // (a GiveUp of a layer resumed meanwhile). False for any other failure, and
   // from a storage server of a build before.
   bool takes_writes = 3;
+  // The order was a bring of memory the host module cannot take however long
+  // it is waited for: it has no room to hand it in, nor any to put memory away
+  // to make some. Only a change on the host (room freed, a keep raised) lets
+  // it be brought; ordered again before that, it is refused again. False for
+  // any other failure, and from a storage server of a build before.
+  bool no_room = 4;
 }
 
 message PoolSize {
@@ -394,6 +400,10 @@ message TellDeleted {
 message TellBehind {
   string volume = 1;
   string live = 2;
+  // Why the volume is not served, where it is not that the live layer is
+  // not in the storage server's store, which is new to it: empty for that,
+  // and from a storage server of a build before this field.
+  string why = 3;
 }
 
 // A volume let go as it is, for the switch of the machine that has it: its

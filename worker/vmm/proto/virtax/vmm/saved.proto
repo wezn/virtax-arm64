@@ -3,6 +3,10 @@ syntax = "proto3";
 package virtax.vmm.saved;
 
 message State {
+  // The worker appends these to a hibernation's own state, past every field
+  // of the vmm's: the machine's connections, and when they were read
+  // (worker/bin/src/hibernated.rs). No field of the vmm's takes them.
+  reserved 1000, 1001;
   Architecture architecture = 1;
   uint32 cpus = 2;
   uint64 memory = 3;
@@ -101,6 +105,14 @@ message Legacy {
   Serial serial = 1;
   uint32 clock_index = 2;
   uint32 pci_address = 3;
+  // What the machine set its real-time clock to, as seconds it reads ahead
+  // of the host's UTC (an arm64 PL031's LOAD); 0 where it set nothing, and
+  // in a state of a build before.
+  int64 clock_setting = 4;
+  // What the machine's power-management timer had counted when the state was
+  // taken (x86-64's ACPI timer, an efi machine's); it counts on from there.
+  // 0 in a state of a build before, which counted again from nothing.
+  uint32 timer = 5;
 }
 
 enum Kind {

@@ -61,10 +61,6 @@ const JOURNAL_FILE: u64 = 64 << 20;
 const JOURNAL_WAIT: Duration = Duration::from_secs(10);
 
 impl Opened {
-    fn open(at: &Path) -> io::Result<Self> {
-        Self::open_with(at, JOURNAL)
-    }
-
     fn open_with(at: &Path, journal: u64) -> io::Result<Self> {
         super::made::whole(at, |making| Self::found(making, journal).map(drop))?;
         Self::found(at, journal)
@@ -140,6 +136,27 @@ pub struct Log {
     rules: Arc<AtomicU32>,
     /// Whether this run of the node has said that it writes entries compact.
     compact_said: Arc<AtomicBool>,
+    /// The journal its store keeps ([`JOURNAL`] but in a measurement), for
+    /// an open again.
+    journal: u64,
+    /// When the store, not open, is tried next, and the pause after.
+    trying: Arc<tokio::sync::Mutex<Trying>>,
+}
+
+/// When a log's store that is not open is tried next, and the pause after
+/// that try if it fails.
+struct Trying {
+    next: std::time::Instant,
+    pause: Duration,
+}
+
+impl Default for Trying {
+    fn default() -> Self {
+        Self {
+            next: std::time::Instant::now(),
+            pause: REOPENING,
+        }
+    }
 }
 
 fn after(index: u64) -> u64 {
@@ -167,6 +184,8 @@ impl Log {
             kept: Arc::new(AtomicU64::new(0)),
             rules: Arc::new(AtomicU32::new(0)),
             compact_said: Arc::new(AtomicBool::new(false)),
+            journal,
+            trying: Arc::new(tokio::sync::Mutex::new(Trying::default())),
         })
     }
 
@@ -189,29 +208,111 @@ impl Log {
         self.waiting.load(Ordering::Relaxed)
     }
 
+    /// The log's store, opened again here while it is not open: a reopen
+    /// that failed, its disk still full, left none, and nothing else opens
+    /// it. One try is made a pause, whoever waits: each that fails makes
+    /// the next pause twice as long, up to [`LONGEST_PAUSE`].
     async fn current(&self) -> Opened {
         loop {
-            let opened = self
-                .opened
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            if let Some(opened) = opened {
+            if let Some(opened) = self.open_now() {
                 return opened;
             }
-            tokio::time::sleep(REOPENING).await;
+            let trying = self.trying.lock().await;
+            if self.open_now().is_some() {
+                continue;
+            }
+            let wait = trying
+                .next
+                .saturating_duration_since(std::time::Instant::now());
+            if !wait.is_zero() {
+                drop(trying);
+                tokio::time::sleep(wait.min(REOPENING)).await;
+                continue;
+            }
+            let mut trying = trying;
+            match self.opened_anew().await {
+                Ok(()) => {
+                    tracing::info!(at = %self.at.display(), "the cluster's log is open again");
+                    *trying = Trying::default();
+                }
+                Err(error) => {
+                    tracing::warn!(at = %self.at.display(), %error, seconds = trying.pause.as_secs_f64(), "the cluster's log does not open yet: it is opened again once it can be");
+                    trying.next = std::time::Instant::now() + trying.pause;
+                    trying.pause = (trying.pause * 2).min(LONGEST_PAUSE);
+                }
+            }
         }
     }
 
-    fn reopen(&self) -> Result<(), String> {
-        let mut opened = self
+    /// The log's store, if it is open.
+    fn open_now(&self) -> Option<Opened> {
+        self.opened
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Opens the log's store again, its own, the very one it had: only a
+    /// whole store at its place, never one made anew, which would forget a
+    /// vote and entries the node has said it keeps. The open replays the
+    /// journal, so it runs where blocking is allowed.
+    async fn opened_anew(&self) -> Result<(), String> {
+        let (at, journal) = (self.at.clone(), self.journal);
+        let reopened = tokio::task::spawn_blocking(move || {
+            if !super::made::finished(&at).map_err(|error| error.to_string())? {
+                return Err(String::from("the cluster's log is not at its place"));
+            }
+            Opened::found(&at, journal).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        self.holds_what_was_flushed(&reopened)?;
+        *self
             .opened
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *opened = None;
-        let reopened = Opened::open(&self.at).map_err(|error| error.to_string())?;
-        *opened = Some(reopened);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reopened);
         Ok(())
+    }
+
+    /// Lets the log's store go and opens it again, as [`Log::opened_anew`]
+    /// does: after a write that failed, so that what fjall could not write
+    /// is not held against the next one.
+    async fn reopen(&self) -> Result<(), String> {
+        let _trying = self.trying.lock().await;
+        *self
+            .opened
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.opened_anew().await
+    }
+
+    /// Whether a store opened anew holds what this log flushed: its last
+    /// entry, or the last it purged when it holds none, reads, and is not
+    /// before the last entry written to disk. One that does not is not taken.
+    fn holds_what_was_flushed(&self, reopened: &Opened) -> Result<(), String> {
+        let last = last_in(reopened).map_err(|error| {
+            format!("the log opened anew, and its last entry does not read: {error}")
+        })?;
+        let purged = match reopened
+            .meta
+            .get(PURGED)
+            .map_err(|error| error.to_string())?
+        {
+            Some(bytes) => Some(serde_json::from_slice::<LogIdOf<Types>>(&bytes).map_err(
+                |error| {
+                    format!("the log opened anew, and what it last purged does not read: {error}")
+                },
+            )?),
+            None => None,
+        };
+        let holds = last.or(purged).map_or(0, |id| after(id.index));
+        let flushed = *self.flushed.borrow();
+        match holds >= flushed {
+            true => Ok(()),
+            false => Err(format!(
+                "the log opened anew holds entries up to {holds} and {flushed} were written to disk: it is not taken"
+            )),
+        }
     }
 
     async fn written(&self, what: &'static str, changes: &[Change]) -> io::Result<()> {
@@ -249,7 +350,7 @@ impl Log {
             }
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(LONGEST_PAUSE);
-            if let Err(error) = self.reopen() {
+            if let Err(error) = self.reopen().await {
                 tracing::warn!(at = %self.at.display(), %error, "the cluster's log does not open yet");
             }
         }
@@ -514,6 +615,9 @@ mod kept_tests;
 
 #[cfg(test)]
 mod journal_tests;
+
+#[cfg(test)]
+mod reopen_tests;
 
 #[cfg(test)]
 mod tests {

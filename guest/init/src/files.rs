@@ -25,7 +25,7 @@ use user::{answer, as_user};
 use walk::Given;
 
 pub use passwd::Unresolved;
-pub(crate) use passwd::from_tables;
+pub(crate) use passwd::{from_tables, tables};
 pub use served::Served;
 pub use user::{Place, User};
 pub(crate) use walk::in_root;
@@ -101,6 +101,7 @@ impl Drop for Holding {
 fn taken_while_asked<T: Send + 'static>(
     mut stream: BoxStream<T>,
     holding: Holding,
+    what: &'static str,
 ) -> BoxStream<T> {
     let (answers, answered) = mpsc::channel(1);
     let (fail, failed) = tokio::sync::oneshot::channel();
@@ -111,10 +112,13 @@ fn taken_while_asked<T: Send + 'static>(
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => return,
                 Err(_) => {
-                    tracing::debug!("a listing whose caller took nothing for so long is let go");
-                    let _ = fail.send(Status::aborted(
-                        "the listing was let go: nothing was taken from it for so long",
-                    ));
+                    tracing::debug!(
+                        what,
+                        "a stream whose caller took nothing for so long is let go"
+                    );
+                    let _ = fail.send(Status::aborted(format!(
+                        "the {what} was let go: nothing was taken from it for so long"
+                    )));
                     return;
                 }
             }
@@ -153,6 +157,23 @@ impl<T> tokio_stream::Stream for EndedOrFailed<T> {
                 Poll::Ready(said.ok().map(Err))
             }
             Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// The next message of a write, or a failure once nothing has arrived for
+/// IDLE: a write whose caller sends nothing is let go, as an opened file
+/// is. A slow caller is not idle while its bytes arrive.
+async fn arrived_in_time(
+    incoming: &mut Streaming<WriteRequest>,
+) -> Result<Option<WriteRequest>, Status> {
+    match tokio::time::timeout(IDLE, incoming.message()).await {
+        Ok(message) => message,
+        Err(_) => {
+            tracing::debug!("a write whose caller sent nothing for so long is let go");
+            Err(Status::aborted(
+                "the write was let go: nothing arrived for so long",
+            ))
         }
     }
 }
@@ -425,10 +446,20 @@ impl virtax_init_proto::files::files_server::Files for Files {
         } = request.into_inner();
         let given = Given::parse(path)?;
         let offset = offset.unwrap_or(0);
-        streamed(self.place()?, user, move |place, items| {
+        // A file being read is held open in the machine as an opened file
+        // is: counted with them, and let go when no one takes from it.
+        let holding = Holding::take(&self.held).ok_or_else(|| {
+            Status::resource_exhausted("too many files are held open in the machine")
+        })?;
+        let read = streamed(self.place()?, user, move |place, items| {
             ops::read(place, &given, offset, length, items)
         })
-        .await
+        .await?;
+        Ok(Response::new(taken_while_asked(
+            read.into_inner(),
+            holding,
+            "read",
+        )))
     }
 
     async fn write(
@@ -436,18 +467,27 @@ impl virtax_init_proto::files::files_server::Files for Files {
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<Entry>, Status> {
         let mut incoming = request.into_inner();
+        // A file being written is held in the machine as an opened file is:
+        // counted with them while the write lasts, and let go, written
+        // nowhere, when nothing arrives for so long.
+        let _holding = Holding::take(&self.held).ok_or_else(|| {
+            Status::resource_exhausted("too many files are held open in the machine")
+        })?;
         let WriteRequest {
             path,
             mode,
             size,
             bytes,
             user,
-        } = incoming.message().await?.ok_or(Failure::BadPath)?;
+            new,
+        } = arrived_in_time(&mut incoming)
+            .await?
+            .ok_or(Failure::BadPath)?;
         let given = Given::parse(path)?;
         let place = self.place()?;
         let (arrivals, arrived) = mpsc::channel(8);
         let answered = as_user(place, user, move |place| {
-            ops::write(place, &given, mode, size, arrived)
+            ops::write(place, &given, mode, size, new.unwrap_or(false), arrived)
         });
         let mut next = bytes.map(|chunk| {
             Ok(Some(WriteRequest {
@@ -459,7 +499,7 @@ impl virtax_init_proto::files::files_server::Files for Files {
             let message = match next.take() {
                 Some(message) => message,
                 None => tokio::select! {
-                    message = incoming.message() => message,
+                    message = arrived_in_time(&mut incoming) => message,
                     () = arrivals.closed() => break,
                 },
             };
@@ -504,6 +544,7 @@ impl virtax_init_proto::files::files_server::Files for Files {
         Ok(Response::new(taken_while_asked(
             listed.into_inner(),
             holding,
+            "listing",
         )))
     }
 

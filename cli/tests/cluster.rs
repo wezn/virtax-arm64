@@ -52,6 +52,30 @@ fn join_takes_only_a_worker_or_an_ingress_node() {
     invalid(&["node", "join", "c-1", "control", "10.0.0.1"]);
 }
 
+/// A worker joins at an IPv4 address alone, refused before anything is
+/// asked of the cluster (here there is none to ask); an ingress node's
+/// address may be a host name.
+#[test]
+fn a_worker_joins_at_an_ipv4_address_and_at_nothing_else() {
+    for at in ["worker-9.example", "2001:db8::9"] {
+        let output = vx(&["node", "join", "w-9", "worker", at]);
+        assert_eq!(output.status.code(), Some(2), "{at}");
+        assert_eq!(
+            String::from_utf8(output.stderr).expect("text"),
+            format!(
+                "error: a worker joins at an IPv4 address, as the packet path to its machines is IPv4: neither a host name nor an IPv6 address will do (a control node's may be either)\n  at: {at}\n"
+            )
+        );
+    }
+    let ingress = vx(&["node", "join", "in-9", "ingress", "ingress-9.example"]);
+    assert!(
+        !String::from_utf8(ingress.stderr)
+            .expect("text")
+            .contains("joins at an IPv4 address"),
+        "an ingress node at a host name is not refused so"
+    );
+}
+
 #[test]
 fn cluster_lists_its_commands() {
     let usage = usage(&["cluster", "--help"]);
@@ -216,7 +240,7 @@ async fn version_says_the_build_and_the_nodes_of_another() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
-        "The cluster runs build b-1.\nThese nodes run another build: w-2, i-1.\nIt applies changes by rules 1.\nA raise to rules 2 waits for: w-2, which applies up to 1; i-1, which has not said what it applies.\n"
+        "The cluster runs build b-1.\nThese nodes run another build: w-2, i-1.\nIt applies changes by rules 1.\nA raise to rules 2 waits for: w-2, which applies up to 1; i-1, which has not said what it applies; ingress-7, which holds 203.0.113.9 and is not a member: join it.\n"
     );
 }
 

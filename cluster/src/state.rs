@@ -140,6 +140,7 @@ pub mod table;
 pub mod taken;
 pub mod touched;
 pub mod volumes;
+pub mod waiting_said;
 
 pub(crate) use access::people_of_sessions;
 pub use access::{
@@ -203,6 +204,7 @@ pub use taken::{
 };
 pub use touched::{Placed, Rows, Since, Touched, TouchedKeys, Written, Wrote};
 pub use volumes::{LayerKey, Layers, VolumeByHolder, VolumeByLayer, Volumes};
+pub use waiting_said::WaitingSaid;
 
 #[cfg(test)]
 pub(crate) mod tests;

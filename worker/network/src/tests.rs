@@ -105,6 +105,8 @@ fn checked_for_all<T: Send>(all: &str, name: &str, test: impl FnOnce(Settings) -
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: None,
+        owners: None,
+        single_node_ingress: false,
     };
     std::thread::scope(|scope| {
         scope
@@ -292,6 +294,8 @@ fn a_single_node_refuses_a_range_whose_answers_leave_from_the_worker() {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: Some(PathBuf::from("/nowhere/single-node")),
+        owners: None,
+        single_node_ingress: false,
     });
     assert!(
         matches!(opened, Err(Error::AnsweredFromOnASingleNode)),
@@ -321,6 +325,8 @@ fn the_network_opens_only_with_a_gateway_among_the_hosts_of_the_range() {
             largest_segments: Vec::new(),
             endpoint: None,
             single_node: None,
+            owners: None,
+            single_node_ingress: false,
         });
         assert!(
             matches!(opened, Err(Error::Gateway { .. })),
@@ -638,6 +644,7 @@ fn a_tap_carries_its_net_and_untap_takes_it_all_away() {
 
 fn routes(first: &TapName) -> Routes {
     Routes {
+        held: Vec::new(),
         nets: vec![
             NetRoute {
                 scope: crate::Scope::Cluster,
@@ -692,6 +699,10 @@ fn routes(first: &TapName) -> Routes {
             protocol: Transport::Tcp,
             port: 8080,
             ingress: INGRESS,
+            public: Some(std::net::SocketAddrV4::new(
+                Ipv4Addr::new(203, 0, 113, 10),
+                443,
+            )),
         }],
         public: vec![],
         connected: Vec::new(),
@@ -2317,6 +2328,9 @@ fn a_public_flow_carried_keeps_its_answers_leaving_from_the_worker_when_they_are
         };
         let ours = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 443);
         let theirs = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 443);
+        for under in [ours, theirs] {
+            in_the_view(&mut network, (machine, 80), under, Transport::Tcp);
+        }
         let given = Connections {
             public: vec![
                 public(40000, Some(ours)),
@@ -2364,6 +2378,690 @@ fn a_public_flow_carried_keeps_its_answers_leaving_from_the_worker_when_they_are
     });
 }
 
+/// Has the worker's view of the ports, where its programs read it, have
+/// the public port `under` point at `machine`, as an apply that follows
+/// the cluster writes it.
+pub(super) fn in_the_view(
+    network: &mut Network,
+    machine: (Ipv4Addr, u16),
+    under: std::net::SocketAddrV4,
+    transport: Transport,
+) {
+    table::<maps::Pointed, u8>(&mut network.ebpf, names::POINTED)
+        .expect("the worker's view of the ports")
+        .insert(
+            &maps::Pointed {
+                machine: machine.0.octets(),
+                public: under.ip().octets(),
+                machine_port: machine.1.to_be_bytes(),
+                public_port: under.port().to_be_bytes(),
+                protocol: crate::entries::protocol(transport),
+                _pad: [0; 3],
+            },
+            &1,
+            0,
+        )
+        .expect("a port in the view");
+}
+
+/// The ports of machines that public ports point at are written where the
+/// programs read them, whatever the port's public address, IPv6 too, and
+/// follow the ports: a port taken away takes its machine's port out.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_ports_public_ports_point_at_are_kept_where_the_programs_read_them() {
+    isolated("published", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-publish-a");
+        let a = Ipv4Addr::new(10, 1, 2, 3);
+        let b = Ipv4Addr::new(10, 1, 2, 5);
+        network
+            .tap(&first, crate::Scope::Cluster, a)
+            .expect("the tap");
+        let mut given = routes(&first);
+        given.nets[0].owner = "mch_a".to_owned();
+        let reply = |machine: Ipv4Addr, port: u16, protocol: Transport, v4: bool| ReplyRoute {
+            address: machine,
+            protocol,
+            port,
+            ingress: INGRESS,
+            public: v4.then(|| std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 443)),
+        };
+        let published = |network: &mut Network| {
+            let mut kept: Vec<(Address, u16, u8)> =
+                table::<maps::Published, u8>(&mut network.ebpf, names::PUBLISHED)
+                    .expect("the published ports")
+                    .keys()
+                    .map(|key| {
+                        let key = key.expect("a key");
+                        (
+                            key.machine,
+                            u16::from_be_bytes(key.machine_port),
+                            key.protocol,
+                        )
+                    })
+                    .collect();
+            kept.sort_unstable();
+            kept
+        };
+        given.replies = vec![
+            reply(a, 8080, Transport::Tcp, true),
+            reply(a, 53, Transport::Udp, true),
+            reply(b, 22, Transport::Tcp, false),
+        ];
+        network.apply(&given).expect("apply");
+        assert_eq!(
+            published(&mut network),
+            [
+                (a.octets(), 53, maps::protocol::UDP),
+                (a.octets(), 8080, maps::protocol::TCP),
+                (b.octets(), 22, maps::protocol::TCP),
+            ]
+        );
+        given.replies = vec![reply(b, 22, Transport::Tcp, false)];
+        network.apply(&given).expect("apply");
+        assert_eq!(
+            published(&mut network),
+            [(b.octets(), 22, maps::protocol::TCP)],
+            "a port taken away takes its machine's port out"
+        );
+    });
+}
+
+/// The connections a machine opened itself from a port a public port points
+/// at are kept apart: taken from the record of openings at the first look
+/// at the ports (an upgrade), carried with a move and undone with it, and
+/// let go once idle past the host's own record of them, refreshed from the
+/// record of openings while it has them.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_machines_own_openings_from_published_ports_are_kept_apart() {
+    use crate::{Connections, Flow, OutsideFlow};
+    isolated("own-opened", |settings| {
+        let pins = settings.pins.clone();
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-own-a");
+        let a = Ipv4Addr::new(10, 1, 2, 3);
+        network
+            .tap(&first, crate::Scope::Cluster, a)
+            .expect("the tap");
+        let key = |port: u16, other_port: u16| maps::FlowKey {
+            machine: a.octets(),
+            caller: [203, 0, 113, 7],
+            machine_port: port.to_be_bytes(),
+            caller_port: other_port.to_be_bytes(),
+            protocol: maps::protocol::TCP,
+            _pad: [0; 3],
+        };
+        // The programs' clock as of a host up for days, whatever this one's.
+        let now = 1_000_000_000_000_000u64;
+        let note = |network: &mut Network, name: &'static str, key: &maps::FlowKey, at: u64| {
+            table::<maps::FlowKey, u64>(&mut network.ebpf, name)
+                .expect("the map")
+                .insert(key, &at, 0)
+                .expect("noted");
+        };
+        let own = |network: &mut Network| {
+            let mut kept: Vec<(u16, u16, u64)> =
+                table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
+                    .expect("the own openings")
+                    .iter()
+                    .map(|entry| {
+                        let (key, at) = entry.expect("an entry");
+                        (
+                            u16::from_be_bytes(key.machine_port),
+                            u16::from_be_bytes(key.caller_port),
+                            at,
+                        )
+                    })
+                    .collect();
+            kept.sort_unstable();
+            kept
+        };
+        // Opened before this build: one from the published port, one not.
+        note(&mut network, names::OPENED, &key(4001, 4001), now);
+        note(&mut network, names::OPENED, &key(40000, 443), now);
+        let mut given = routes(&first);
+        given.nets[0].owner = "mch_a".to_owned();
+        given.replies = vec![ReplyRoute {
+            address: a,
+            protocol: Transport::Tcp,
+            port: 4001,
+            ingress: INGRESS,
+            public: Some(std::net::SocketAddrV4::new(
+                Ipv4Addr::new(203, 0, 113, 10),
+                4001,
+            )),
+        }];
+        network.apply(&given).expect("apply");
+        assert!(
+            own(&mut network).is_empty(),
+            "nothing taken under the lock of an apply"
+        );
+        assert!(
+            network.own_seeding_due(),
+            "due once the ports are known, after the load that made the record"
+        );
+        assert!(!network.own_seeding_due(), "and once");
+        assert_eq!(crate::seed_own_openings(&pins).expect("taken"), 1);
+        assert_eq!(
+            own(&mut network),
+            [(4001, 4001, maps::own::value(now, maps::own::OPEN))],
+            "taken from the record of openings"
+        );
+
+        // A move's carry brings one opened from the published port.
+        let carried = network
+            .carry_for(
+                &[a],
+                &Connections {
+                    public: Vec::new(),
+                    outside: vec![OutsideFlow {
+                        flow: Flow {
+                            machine: a,
+                            machine_port: 4001,
+                            other: Ipv4Addr::new(203, 0, 113, 7),
+                            other_port: 9000,
+                            transport: Transport::Tcp,
+                        },
+                        card_of: THIS,
+                        idle: Duration::from_secs(1),
+                        left: None,
+                    }],
+                },
+                Duration::from_secs(3600),
+            )
+            .expect("carried");
+        assert!(
+            own(&mut network).iter().any(|(_, other, _)| *other == 9000),
+            "carried as the machine's own"
+        );
+        network.uncarry(&carried).expect("undone");
+        assert!(
+            own(&mut network).iter().all(|(_, other, _)| *other != 9000),
+            "undone with the carry"
+        );
+
+        // Each by its own measure, from its last segment: an open one idle
+        // past the host's record of it goes, and so does an opening nothing
+        // answered and a closing one past the host's wait; an open one the
+        // record of openings has lately is refreshed and stays.
+        let bounds = crate::OwnBounds {
+            idle: Duration::from_secs(600),
+            closing: Duration::from_secs(5),
+        };
+
+        let ago = |seconds: u64| now.saturating_sub(seconds * 1_000_000_000);
+        let state = |at: u64, state: u64| maps::own::value(at, state);
+        note(
+            &mut network,
+            names::OWN_OPENED,
+            &key(4001, 7000),
+            state(ago(900), maps::own::OPEN),
+        );
+        note(
+            &mut network,
+            names::OWN_OPENED,
+            &key(4001, 7001),
+            state(ago(240), maps::own::OPENING),
+        );
+        // Unanswered: the record of openings has nothing later than its SYN.
+        note(&mut network, names::OPENED, &key(4001, 7001), ago(240));
+        // One a hibernation forgot from the record of openings within the
+        // minute after its SYN: not to be taken for unanswered.
+        note(
+            &mut network,
+            names::OWN_OPENED,
+            &key(4001, 7005),
+            state(ago(240), maps::own::OPENING),
+        );
+        note(
+            &mut network,
+            names::OWN_OPENED,
+            &key(4001, 7002),
+            state(ago(60), maps::own::CLOSING),
+        );
+        note(
+            &mut network,
+            names::OWN_OPENED,
+            &key(4001, 7003),
+            state(ago(60), maps::own::OPEN),
+        );
+        note(
+            &mut network,
+            names::OWN_OPENED,
+            &key(4001, 4001),
+            state(ago(900), maps::own::OPEN),
+        );
+        // An opening the machine sent more after: answered.
+        note(
+            &mut network,
+            names::OWN_OPENED,
+            &key(4001, 7004),
+            state(ago(240), maps::own::OPENING),
+        );
+        let fresh = now;
+        note(&mut network, names::OPENED, &key(4001, 4001), fresh);
+        note(&mut network, names::OPENED, &key(4001, 7004), fresh);
+        for (machine, at) in [(a.octets(), ago(900)), ([10, 1, 2, 9], ago(60))] {
+            table::<Address, u64>(&mut network.ebpf, names::OWN_REFUSED)
+                .expect("the refused")
+                .insert(&machine, &at, 0)
+                .expect("refused");
+        }
+
+        crate::network::sweep_own_openings_at(&pins, &bounds, now).expect("swept");
+        assert_eq!(
+            own(&mut network),
+            [
+                (4001, 4001, state(fresh, maps::own::OPEN)),
+                (4001, 7003, state(ago(60), maps::own::OPEN)),
+                (4001, 7004, state(fresh, maps::own::OPEN)),
+                (4001, 7005, state(ago(240), maps::own::OPEN)),
+            ],
+            "each by its own measure"
+        );
+        assert_eq!(
+            table::<Address, u64>(&mut network.ebpf, names::OWN_COUNT)
+                .expect("the counts")
+                .get(&a.octets(), 0)
+                .expect("counted"),
+            4,
+            "the machine's share counted again"
+        );
+        let refused: Vec<Address> = table::<Address, u64>(&mut network.ebpf, names::OWN_REFUSED)
+            .expect("the refused")
+            .keys()
+            .collect::<Result<_, _>>()
+            .expect("keys");
+        assert_eq!(
+            refused,
+            [[10, 1, 2, 9]],
+            "a refusal past the host's record of a connection ends"
+        );
+    });
+}
+
+/// A machine that dialled its whole share from a published port, each dial
+/// closed by a FIN, has its share back once the host's wait after a close is
+/// past: the sweep lets the closed ones go and counts the machine again, so
+/// its next opening is noted.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_share_used_by_dials_closed_with_a_fin_comes_back_after_the_hosts_wait() {
+    isolated("own-closed", |settings| {
+        let pins = settings.pins.clone();
+        let mut network = Network::open(settings).expect("the network opens");
+        let machine = [10, 1, 2, 3];
+        let share = maps::most::OWN_SHARE;
+        let now = 1_000_000_000_000_000u64;
+        let closed = maps::own::value(now.saturating_sub(10_000_000_000), maps::own::CLOSING);
+        {
+            let mut own = table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
+                .expect("the own openings");
+            for at in 0..share {
+                let [_, _, c, d] = u32::try_from(at).expect("a dial").to_be_bytes();
+                let key = maps::FlowKey {
+                    machine,
+                    caller: [203, 0, 113, c],
+                    machine_port: 4001u16.to_be_bytes(),
+                    caller_port: u16::from_be_bytes([d, 1]).to_be_bytes(),
+                    protocol: maps::protocol::TCP,
+                    _pad: [0; 3],
+                };
+                own.insert(&key, &closed, 0).expect("a dial");
+            }
+        }
+        table::<Address, u64>(&mut network.ebpf, names::OWN_COUNT)
+            .expect("the counts")
+            .insert(&machine, &share, 0)
+            .expect("its share used");
+        let bounds = crate::OwnBounds {
+            idle: Duration::from_secs(600),
+            closing: Duration::from_secs(5),
+        };
+
+        crate::network::sweep_own_openings_at(&pins, &bounds, now).expect("swept");
+        assert_eq!(
+            table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
+                .expect("the own openings")
+                .keys()
+                .count(),
+            0
+        );
+        assert!(
+            table::<Address, u64>(&mut network.ebpf, names::OWN_COUNT)
+                .expect("the counts")
+                .get(&machine, 0)
+                .is_err(),
+            "the share is the machine's again: its next opening is noted"
+        );
+    });
+}
+
+/// What one sweep of a full record of the machines' own openings costs, in
+/// an apply and under the network's lock: a measure, run by hand.
+#[test]
+#[ignore = "a measure, run by hand: needs CAP_NET_ADMIN and CAP_BPF"]
+fn what_a_sweep_of_a_full_record_of_own_openings_costs() {
+    isolated("own-swept", |settings| {
+        let pins = settings.pins.clone();
+        let mut network = Network::open(settings).expect("the network opens");
+        let now = u64::try_from(crate::system::monotonic().as_nanos()).expect("nanoseconds");
+        let open = maps::own::value(now, maps::own::OPEN);
+        {
+            let mut opened = table::<maps::FlowKey, u64>(&mut network.ebpf, names::OPENED)
+                .expect("the openings");
+            for at in 0..maps::most::FLOWS {
+                let [a, b, c, d] = at.to_be_bytes();
+                let key = maps::FlowKey {
+                    machine: [10, 2, a, b],
+                    caller: [203, 0, 113, 7],
+                    machine_port: 4001u16.to_be_bytes(),
+                    caller_port: u16::from_be_bytes([c, d]).to_be_bytes(),
+                    protocol: maps::protocol::TCP,
+                    _pad: [0; 3],
+                };
+                opened.insert(&key, &now, 0).expect("room");
+            }
+            let mut published = table::<maps::Published, u8>(&mut network.ebpf, names::PUBLISHED)
+                .expect("the published");
+            published
+                .insert(
+                    &maps::Published {
+                        machine: [10, 2, 0, 0],
+                        machine_port: 4001u16.to_be_bytes(),
+                        protocol: maps::protocol::TCP,
+                        _pad: 0,
+                    },
+                    &1,
+                    0,
+                )
+                .expect("published");
+        }
+        let started = std::time::Instant::now();
+        let taken = crate::seed_own_openings(&pins).expect("taken");
+        eprintln!(
+            "COSTS taking in a full record of openings ({} of them, {taken} from a published port): {:?}",
+            maps::most::FLOWS,
+            started.elapsed()
+        );
+        {
+            let mut own = table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
+                .expect("the own openings");
+            for at in 0..maps::most::OWN_OPENED {
+                let [a, b, c, d] = at.to_be_bytes();
+                let key = maps::FlowKey {
+                    machine: [10, 1, a, b],
+                    caller: [203, 0, 113, 7],
+                    machine_port: 4001u16.to_be_bytes(),
+                    caller_port: u16::from_be_bytes([c, d]).to_be_bytes(),
+                    protocol: maps::protocol::TCP,
+                    _pad: [0; 3],
+                };
+                if own.insert(&key, &open, 0).is_err() {
+                    break;
+                }
+            }
+        }
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            crate::sweep_own_openings(&pins, &crate::OwnBounds::of_this_host()).expect("swept");
+            eprintln!(
+                "COSTS a sweep of {} own openings, none gone: {:?}",
+                maps::most::OWN_OPENED,
+                started.elapsed()
+            );
+        }
+    });
+}
+
+/// An address that comes back as another machine's takes none of the first
+/// machine's own openings, their count or its refusal; one that comes back
+/// as the same machine's, as after a hibernation and a wake, keeps them.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_address_given_to_another_machine_inherits_no_own_openings() {
+    isolated("own-anew", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-anew-a");
+        let a = Ipv4Addr::new(10, 1, 2, 3);
+        network
+            .tap(&first, crate::Scope::Cluster, a)
+            .expect("the tap");
+        let mut given = routes(&first);
+        given.nets.truncate(1);
+        let key = maps::FlowKey {
+            machine: a.octets(),
+            caller: [203, 0, 113, 7],
+            machine_port: 4001u16.to_be_bytes(),
+            caller_port: 443u16.to_be_bytes(),
+            protocol: maps::protocol::TCP,
+            _pad: [0; 3],
+        };
+        let note = |network: &mut Network| {
+            table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
+                .expect("the own openings")
+                .insert(&key, &maps::own::value(1, maps::own::OPEN), 0)
+                .expect("noted");
+            for name in [names::OWN_COUNT, names::OWN_REFUSED] {
+                table::<Address, u64>(&mut network.ebpf, name)
+                    .expect("by machine")
+                    .insert(&a.octets(), &1, 0)
+                    .expect("noted");
+            }
+        };
+        let kept = |network: &mut Network| {
+            (
+                table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
+                    .expect("the own openings")
+                    .get(&key, 0)
+                    .is_ok(),
+                table::<Address, u64>(&mut network.ebpf, names::OWN_COUNT)
+                    .expect("the counts")
+                    .get(&a.octets(), 0)
+                    .is_ok(),
+                table::<Address, u64>(&mut network.ebpf, names::OWN_REFUSED)
+                    .expect("the refused")
+                    .get(&a.octets(), 0)
+                    .is_ok(),
+            )
+        };
+        let net = given.nets[0].clone();
+        let owned_by = |owner: &str| {
+            let mut net = net.clone();
+            net.owner = owner.to_owned();
+            net
+        };
+        given.nets = vec![owned_by("mch_a")];
+        network.apply(&given).expect("apply");
+        note(&mut network);
+        // Hibernated and woken: the address leaves and comes back as mch_a's.
+        given.nets.clear();
+        network.apply(&given).expect("the address leaves");
+        given.nets = vec![owned_by("mch_a")];
+        network.apply(&given).expect("the same machine's again");
+        assert_eq!(
+            kept(&mut network),
+            (true, true, true),
+            "kept through a wake"
+        );
+        // Removed, and the address given to another machine later.
+        given.nets.clear();
+        network.apply(&given).expect("the address leaves");
+        given.nets = vec![owned_by("mch_b")];
+        network.apply(&given).expect("another machine's");
+        assert_eq!(kept(&mut network), (false, false, false), "none inherited");
+    });
+}
+
+/// The answers kept under a public port go once the port no longer points
+/// at their machine's port: the port moved to another machine here, or
+/// taken away. Those of a machine it points at stay, and so do none of
+/// another protocol's.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_public_port_no_longer_a_machines_keeps_none_of_its_answers() {
+    use std::net::SocketAddrV4;
+    isolated("pointed", |mut settings| {
+        settings.answered_from = vec!["203.0.113.0/24".parse().expect("a block")];
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-pointed-a");
+        let second = tap("vx-pointed-b");
+        let a = Ipv4Addr::new(10, 1, 2, 3);
+        let b = Ipv4Addr::new(10, 1, 2, 5);
+        network
+            .tap(&first, crate::Scope::Cluster, a)
+            .expect("the first tap");
+        network
+            .tap(&second, crate::Scope::Cluster, b)
+            .expect("the second tap");
+        let port = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 443);
+        let mut given = routes(&first);
+        given.nets[0].owner = "mch_a".to_owned();
+        given.nets.push(NetRoute {
+            scope: crate::Scope::Cluster,
+            owner: "mch_b".to_owned(),
+            name: String::new(),
+            address: b,
+            network: NetworkId::new("network-a"),
+            place: Place::Here {
+                tap: second.clone(),
+            },
+            egress: Egress::Everything,
+            at: Position(5),
+        });
+        let pointing = |machine: Ipv4Addr| ReplyRoute {
+            address: machine,
+            protocol: Transport::Tcp,
+            port: 8080,
+            ingress: INGRESS,
+            public: Some(port),
+        };
+        let flow = |machine: Ipv4Addr, caller_port: u16, protocol: u8| maps::FlowKey {
+            machine: machine.octets(),
+            caller: [198, 51, 100, 7],
+            machine_port: 8080u16.to_be_bytes(),
+            caller_port: caller_port.to_be_bytes(),
+            protocol,
+            _pad: [0; 3],
+        };
+        let under = maps::Back {
+            address: port.ip().octets(),
+            port: port.port().to_be_bytes(),
+            _pad: [0; 2],
+        };
+        let answer = |network: &mut Network, key: &maps::FlowKey| {
+            table::<maps::FlowKey, maps::Back>(&mut network.ebpf, names::ANSWERS)
+                .expect("the answers")
+                .insert(key, &under, 0)
+                .expect("an answer kept");
+        };
+        let kept = |network: &mut Network| {
+            let mut kept: Vec<(Address, u16, u8)> =
+                table::<maps::FlowKey, maps::Back>(&mut network.ebpf, names::ANSWERS)
+                    .expect("the answers")
+                    .keys()
+                    .map(|key| {
+                        let key = key.expect("a key");
+                        (
+                            key.machine,
+                            u16::from_be_bytes(key.caller_port),
+                            key.protocol,
+                        )
+                    })
+                    .collect();
+            kept.sort_unstable();
+            kept
+        };
+        let tcp = maps::protocol::TCP;
+        let udp = maps::protocol::UDP;
+
+        answer(&mut network, &flow(a, 40000, tcp));
+        answer(&mut network, &flow(a, 40001, udp));
+        answer(&mut network, &flow(b, 40002, tcp));
+        given.replies = vec![pointing(a)];
+        let _ = network.apply(&given);
+        assert_eq!(
+            kept(&mut network).len(),
+            3,
+            "nothing is judged before the worker's view names every port"
+        );
+        network.may_sweep();
+        let _ = network.apply(&given);
+        assert_eq!(
+            kept(&mut network),
+            [(a.octets(), 40000, tcp)],
+            "what the map kept from before is looked at once"
+        );
+
+        given.replies = vec![pointing(b)];
+        let _ = network.apply(&given);
+        assert_eq!(
+            kept(&mut network),
+            [],
+            "a port moved to another machine here leaves nothing of the first"
+        );
+        answer(&mut network, &flow(b, 40003, tcp));
+        let _ = network.apply(&given);
+        assert_eq!(
+            kept(&mut network),
+            [(b.octets(), 40003, tcp)],
+            "the machine the port now points at keeps its answers"
+        );
+        let carried = |machine: Ipv4Addr, other_port: u16| crate::Connections {
+            public: vec![crate::PublicFlow {
+                flow: crate::Flow {
+                    machine,
+                    machine_port: 8080,
+                    other: Ipv4Addr::new(198, 51, 100, 7),
+                    other_port,
+                    transport: Transport::Tcp,
+                },
+                ingress: INGRESS,
+                answers: Some(port),
+            }],
+            outside: Vec::new(),
+        };
+        network
+            .carry(&carried(a, 40009), Duration::from_secs(3600))
+            .expect("carried");
+        network
+            .carry(&carried(b, 40010), Duration::from_secs(3600))
+            .expect("carried");
+        assert_eq!(
+            kept(&mut network),
+            [(b.octets(), 40003, tcp), (b.octets(), 40010, tcp)],
+            "a carry that brings the first machine's answers under the port gives it none"
+        );
+
+        given.replies = Vec::new();
+        let _ = network.apply(&given);
+        assert_eq!(kept(&mut network), [], "a port taken away keeps none");
+        answer(&mut network, &flow(b, 40012, tcp));
+        assert!(
+            network.again.load(std::sync::atomic::Ordering::SeqCst),
+            "a removal has the next pass apply again"
+        );
+        let _ = network.apply(&given);
+        assert_eq!(
+            kept(&mut network),
+            [],
+            "what a program wrote under an entry the last apply removed goes at the next"
+        );
+        network
+            .carry(&carried(b, 40011), Duration::from_secs(3600))
+            .expect("carried");
+        let _ = network.apply(&given);
+        let _ = network.apply(&given);
+        assert_eq!(
+            kept(&mut network),
+            [],
+            "nor does a carry under a port taken away, at any apply after"
+        );
+    });
+}
+
 /// A worker that opens again with fewer ranges whose answers leave from it
 /// forgets the answers it kept under the addresses no longer among them:
 /// the map outlives the program, and nothing of those flows leaves under a
@@ -2393,6 +3091,9 @@ fn opening_with_fewer_ranges_forgets_the_answers_under_the_addresses_taken_out()
         let stays = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 443);
         let goes = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 443);
         let mut network = Network::open(settings.clone()).expect("the network opens");
+        for under in [stays, goes] {
+            in_the_view(&mut network, (machine, 80), under, Transport::Udp);
+        }
         network
             .carry(
                 &Connections {
@@ -2888,6 +3589,197 @@ fn whatever_the_local_table_delivers_here_a_machine_reaches_not() {
             b"out",
         );
         assert_ne!(decided(&mut network, ifindex, &freed), SHOT);
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn whatever_any_table_delivers_here_a_machine_reaches_not() {
+    isolated("tables", |settings| {
+        sh("ip route add local 100.65.0.9 dev lo table main
+            ip route add local 100.66.0.0/24 dev lo table 1000
+            ip rule add to 100.66.0.0/24 lookup 1000");
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-tables");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        network
+            .tap(&name, crate::Scope::Cluster, address)
+            .expect("the tap");
+        network.apply(&routes(&name)).expect("apply");
+        let ifindex = system::index(name.as_str()).expect("the tap's index");
+        let added = Ipv4Addr::new(100, 67, 0, 1);
+        sh("ip route add local 100.67.0.1 dev lo table main");
+        assert!(
+            comes_to(&mut network, |here| here.contains(&added)),
+            "a local route added later to a table but local is kept within {COMES_WITHIN:?}"
+        );
+        for to in [
+            Ipv4Addr::new(100, 65, 0, 9),
+            Ipv4Addr::new(100, 66, 0, 0),
+            Ipv4Addr::new(100, 66, 0, 77),
+            Ipv4Addr::new(100, 66, 0, 255),
+            added,
+        ] {
+            for (what, frame) in [
+                (
+                    "udp",
+                    udp_frame((address, 4444), (to, 9999), b"to the host"),
+                ),
+                ("tcp syn", tcp_frame((address, 4444), (to, 22), 0x02)),
+                ("tcp ack", tcp_frame((address, 4444), (to, 22), 0x10)),
+                ("tcp rst", tcp_frame((address, 4444), (to, 22), 0x04)),
+            ] {
+                assert_eq!(
+                    decided(&mut network, ifindex, &frame),
+                    SHOT,
+                    "{what} to {to}"
+                );
+            }
+        }
+        let outside = udp_frame(
+            (address, 4444),
+            (Ipv4Addr::new(100, 66, 1, 1), 9999),
+            b"out",
+        );
+        assert_ne!(decided(&mut network, ifindex, &outside), SHOT);
+    });
+}
+
+/// `ip` commands for local ranges `from..to` of table main, one /24 each.
+fn local_ranges(verb: &str, from: u32, to: u32) -> String {
+    (from..to)
+        .map(|at| {
+            format!(
+                "route {verb} local 100.{}.{}.0/24 dev lo table main\n",
+                64 + at / 256,
+                at % 256
+            )
+        })
+        .collect()
+}
+
+fn ip_batch(commands: &str) {
+    let mut ip = std::process::Command::new("ip")
+        .args(["-batch", "-"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("ip runs");
+    std::io::Write::write_all(ip.stdin.as_mut().expect("its input"), commands.as_bytes())
+        .expect("written");
+    assert!(ip.wait().expect("ip ends").success(), "ip -batch");
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn more_ranges_than_the_programs_keep_are_refused_and_the_last_ones_kept() {
+    let most = virtax_network_maps::most::WIDE;
+    isolated("too-many", |settings| {
+        ip_batch(&local_ranges("add", 0, most + 1));
+        match Network::open(settings.clone()) {
+            Err(crate::Error::TooManyRanges { held, most: told }) => {
+                assert_eq!((held, told), (most as usize + 1, most));
+            }
+            Err(error) => panic!("refused for something else: {error}"),
+            Ok(_) => panic!("a network opened that keeps a range from the machines not"),
+        }
+        ip_batch(&local_ranges("del", most, most + 1));
+        let mut network = Network::open(settings).expect("the network opens at the cap");
+        assert_eq!(wide_held(&mut network), most);
+        ip_batch(&local_ranges("add", most, most + 1));
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(
+            wide_held(&mut network),
+            most,
+            "a new set that does not fit leaves the last one kept"
+        );
+        ip_batch(&local_ranges("del", 0, 2));
+        let started = std::time::Instant::now();
+        while wide_held(&mut network) != most - 1 && started.elapsed() < COMES_WITHIN {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            wide_held(&mut network),
+            most - 1,
+            "one that fits again is taken"
+        );
+    });
+}
+
+fn wide_ranges(network: &mut Network) -> BTreeSet<(Address, u32)> {
+    aya::maps::LpmTrie::<_, Address, u8>::try_from(
+        network.ebpf.map_mut(names::WIDE).expect("the wide ranges"),
+    )
+    .expect("a trie")
+    .keys()
+    .map(|key| {
+        let key = key.expect("a key");
+        (key.data(), key.prefix_len())
+    })
+    .collect()
+}
+
+/// Waits until the wide ranges held are as `wanted` says, or for as long
+/// as anything that comes takes; says whether they came to be.
+fn wide_comes_to(
+    network: &mut Network,
+    wanted: impl Fn(&BTreeSet<(Address, u32)>) -> bool,
+) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < COMES_WITHIN {
+        if wanted(&wide_ranges(network)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn at_the_cap_a_range_the_host_still_delivers_goes_only_once_what_replaces_it_is_in() {
+    let most = virtax_network_maps::most::WIDE;
+    let eight = ([198, 0, 0, 0], 8);
+    let sixteen = ([198, 18, 0, 0], 16);
+    let low = ([198, 0, 0, 0], 9);
+    let high = ([198, 128, 0, 0], 9);
+    isolated("cap-first", |settings| {
+        ip_batch(&local_ranges("add", 0, most - 1));
+        sh("ip route add local 198.18.0.0/16 dev lo table main");
+        let mut network = Network::open(settings).expect("the network opens at the cap");
+        assert_eq!(wide_held(&mut network), most);
+
+        sh("ip route add local 198.0.0.0/8 dev lo table main
+            ip route del local 198.18.0.0/16 dev lo table main");
+        assert!(
+            wide_comes_to(&mut network, |held| held.contains(&eight)
+                && !held.contains(&sixteen)),
+            "a range the new one covers goes first, and the new one is taken"
+        );
+        assert_eq!(wide_held(&mut network), most);
+
+        ip_batch(&local_ranges("del", 0, 1));
+        assert!(wide_comes_to(&mut network, |held| held.len() == most as usize - 1));
+        sh("ip route add local 198.0.0.0/9 dev lo table main
+            ip route add local 198.128.0.0/9 dev lo table main
+            ip route del local 198.0.0.0/8 dev lo table main");
+        std::thread::sleep(Duration::from_secs(1));
+        let held = wide_ranges(&mut network);
+        assert!(
+            held.contains(&eight) && !(held.contains(&low) && held.contains(&high)),
+            "with no room for both halves, the range that covers them stays: {:?}",
+            held.iter()
+                .filter(|(first, _)| first[0] == 198)
+                .collect::<Vec<_>>()
+        );
+
+        ip_batch(&local_ranges("del", 1, 2));
+        assert!(
+            wide_comes_to(&mut network, |held| held.contains(&low)
+                && held.contains(&high)
+                && !held.contains(&eight)),
+            "once a range nothing new needs goes, both halves are taken and the whole let go"
+        );
+        assert_eq!(wide_held(&mut network), most - 1);
     });
 }
 
@@ -4130,6 +5022,12 @@ fn an_address_left_and_given_to_a_new_machine_loses_its_old_connections_and_keep
         network.apply(&given).expect("apply");
         flow_of(&mut network, [10, 1, 2, 3], 1);
         flow_of(&mut network, [10, 1, 2, 4], 2);
+        for (machine, port) in [([10, 1, 2, 3], 1), ([10, 1, 2, 4], 2)] {
+            table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
+                .expect("the own openings")
+                .insert(&connection(machine, port), &1, 0)
+                .expect("an own opening");
+        }
 
         let reowned = given.nets[0].clone();
         given.nets.clear();
@@ -4156,6 +5054,17 @@ fn an_address_left_and_given_to_a_new_machine_loses_its_old_connections_and_keep
         );
 
         walk_late(&mut network, &pins);
+        let own: Vec<maps::FlowKey> =
+            table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
+                .expect("the own openings")
+                .keys()
+                .collect::<Result<_, _>>()
+                .expect("keys");
+        assert_eq!(
+            own,
+            [connection([10, 1, 2, 4], 2)],
+            "the old machine's own openings go with the address; one that only left keeps its own, as through a hibernation"
+        );
         let after = flows(&mut network);
         assert!(
             after.contains(&connection([10, 1, 2, 3], 3)),
@@ -5061,4 +5970,917 @@ fn an_ingress_node_s_host_answers_no_caller_s_segment_for_a_public_port_its_prog
         assert!(nft(&["list", "table", "ip", "virtax-unanswered-edge"]).is_err());
         assert!(answered((PUBLIC, 443), ACK));
     });
+}
+
+/// The host's own rules as `nft` and iptables read them, in a host
+/// namespace: a forward policy of drop is found, whichever iptables set it,
+/// and one that accepts, or rules that let the machines' block through,
+/// are not.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_host_whose_forward_path_drops_what_machines_send_out_is_found_by_its_rules() {
+    if Named::cannot_be_made() {
+        return;
+    }
+    let machines: crate::Block = "10.64.0.0/10".parse().expect("a block");
+    for (what, rules, drops) in [
+        ("accepting", "", None),
+        (
+            "iptables-nft",
+            "iptables-nft -P FORWARD DROP",
+            Some("table ip filter, chain FORWARD"),
+        ),
+        (
+            "iptables-legacy",
+            "iptables-legacy -P FORWARD DROP",
+            Some("iptables-legacy, chain FORWARD"),
+        ),
+        (
+            "let through",
+            "iptables-nft -P FORWARD DROP\niptables-nft -I FORWARD 1 -s 10.64.0.0/10 -j ACCEPT\niptables-nft -I FORWARD 1 -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            None,
+        ),
+        (
+            "out alone",
+            "iptables-nft -P FORWARD DROP\niptables-nft -I FORWARD 1 -s 10.64.0.0/10 -j ACCEPT",
+            Some("table ip filter, chain FORWARD"),
+        ),
+        (
+            "a drop before the lines",
+            "iptables-nft -P FORWARD DROP\niptables-nft -A FORWARD -s 10.64.0.0/10 -j DROP\niptables-nft -A FORWARD -s 10.64.0.0/10 -j ACCEPT\niptables-nft -A FORWARD -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            Some("table ip filter, chain FORWARD"),
+        ),
+        (
+            "let through by iptables-legacy",
+            "iptables-legacy -P FORWARD DROP\niptables-legacy -I FORWARD 1 -s 10.64.0.0/10 -j ACCEPT\niptables-legacy -I FORWARD 1 -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            None,
+        ),
+    ] {
+        let host = Named::new("vx-fwd");
+        for rule in rules.lines() {
+            sh(&format!("ip netns exec {} {rule}", host.0));
+        }
+        let found = host
+            .within(|| crate::forward::forward_path(&crate::forward::Looks::new(), machines))
+            .expect("the rules are read");
+        assert_eq!(
+            found.as_ref().map(|dropping| dropping.chain.as_str()),
+            drops,
+            "{what}: {found:?}"
+        );
+    }
+}
+
+/// nft's generation moves on at every change of the host's rules, and the
+/// ruleset is read again only then: an unchanged host is asked one number.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn the_host_s_rules_are_read_again_only_once_they_changed() {
+    if Named::cannot_be_made() {
+        return;
+    }
+    let machines: crate::Block = "10.64.0.0/10".parse().expect("a block");
+    let host = Named::new("vx-fwd-gen");
+    let looks = crate::forward::Looks::new();
+    host.within(|| {
+        let first = crate::forward::nft_generation().expect("the generation");
+        assert_eq!(crate::forward::forward_path(&looks, machines), Some(None));
+        assert_eq!(crate::forward::forward_path(&looks, machines), Some(None));
+        assert_eq!(looks.dumps(), 1, "read once while nothing changed");
+        sh("iptables-nft -P FORWARD DROP");
+        assert_ne!(crate::forward::nft_generation(), Some(first), "moved on");
+        assert!(
+            matches!(
+                crate::forward::forward_path(&looks, machines),
+                Some(Some(_))
+            ),
+            "a change is read"
+        );
+        assert_eq!(looks.dumps(), 2);
+        assert!(matches!(
+            crate::forward::forward_path(&looks, machines),
+            Some(Some(_))
+        ));
+        assert_eq!(looks.dumps(), 2, "and not again until the next change");
+    });
+}
+
+/// A machine started from a point of another arrives with a net of its own,
+/// at an address of its own: the apply that brings it, here or on another
+/// worker, takes nothing from the machine the point was captured from. None
+/// of that machine's addresses is left to the walk, and its connections,
+/// through a public port and its own, stay through the walk.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_copy_arriving_from_a_point_takes_no_connection_from_the_machine_it_was_captured_from() {
+    isolated("fork-apply", |settings| {
+        let pins = settings.pins.clone();
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-fork-src");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("fork-src's tap");
+        let mut given = routes(&first);
+        given.nets.truncate(1);
+        given.nets[0].owner = String::from("mch_src");
+        network.apply(&given).expect("apply");
+        flow_of(&mut network, [10, 1, 2, 3], 1);
+        table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
+            .expect("the own openings")
+            .insert(&connection([10, 1, 2, 3], 2), &1, 0)
+            .expect("an own opening");
+        let kept = |network: &mut Network| {
+            let own: Vec<maps::FlowKey> =
+                table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
+                    .expect("the own openings")
+                    .keys()
+                    .collect::<Result<_, _>>()
+                    .expect("keys");
+            (
+                flows(network).contains(&connection([10, 1, 2, 3], 1)),
+                own.contains(&connection([10, 1, 2, 3], 2)),
+            )
+        };
+
+        // The copy on this worker: a tap and a net of its own.
+        let copy = tap("vx-fork-copy");
+        network
+            .tap(&copy, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 9))
+            .expect("the copy's tap");
+        let mut here = given.nets[0].clone();
+        here.owner = String::from("mch_copy");
+        here.address = Ipv4Addr::new(10, 1, 2, 9);
+        here.place = crate::Place::Here { tap: copy.clone() };
+        let mut with_copy = given.clone();
+        with_copy.nets.push(here);
+        network.apply(&with_copy).expect("the copy arrives here");
+        assert!(
+            network
+                .to_forget()
+                .lock()
+                .expect("the marks")
+                .pending
+                .is_empty(),
+            "nothing of fork-src's is left to the walk"
+        );
+        walk_late(&mut network, &pins);
+        assert_eq!(
+            kept(&mut network),
+            (true, true),
+            "with the copy here, fork-src keeps its connections"
+        );
+
+        // The copy on another worker instead.
+        let mut there = given.nets[0].clone();
+        there.owner = String::from("mch_copy");
+        there.address = Ipv4Addr::new(10, 1, 2, 9);
+        there.place = crate::Place::On {
+            worker: Ipv4Addr::new(192, 168, 0, 11),
+        };
+        let mut elsewhere = given.clone();
+        elsewhere.nets.push(there);
+        network
+            .apply(&elsewhere)
+            .expect("the copy runs on another worker");
+        assert!(
+            !network
+                .to_forget()
+                .lock()
+                .expect("the marks")
+                .pending
+                .contains(&Ipv4Addr::new(10, 1, 2, 3)),
+            "fork-src's address is not left to the walk"
+        );
+        walk_late(&mut network, &pins);
+        assert_eq!(
+            kept(&mut network),
+            (true, true),
+            "with the copy elsewhere, fork-src keeps its connections"
+        );
+    });
+}
+
+/// Makes this namespace's kernel track the connections it opens, as the
+/// masquerade to the outside has it do on a worker's host, and opens one
+/// from `from`:5555 to `to`:7000 over UDP.
+fn tracked_from(from: Ipv4Addr, to: Ipv4Addr) {
+    sh("nft -f - <<'EOF'
+table ip vx-tracking {
+	chain out {
+		type filter hook output priority 0; policy accept;
+		ct state new counter
+	}
+}
+EOF");
+    let socket = std::net::UdpSocket::bind((from, 5555)).expect("bound at the address");
+    socket.send_to(b"once", (to, 7000)).expect("sent");
+}
+
+/// Whether the host's kernel cannot be asked of its tracking over netlink,
+/// said as the test's skip: a kernel without nf_conntrack_netlink refuses
+/// every such request.
+fn cannot_track() -> bool {
+    let cannot = !crate::conntrack::answers();
+    if cannot {
+        eprintln!(
+            "skipped: the kernel answers no connection tracking over netlink (nf_conntrack_netlink is not there)"
+        );
+    }
+    cannot
+}
+
+/// `settings` as a worker's: its host translates its machines' connections
+/// to the outside, and so forgets the host's tracking of them.
+fn as_a_worker(settings: Settings) -> Settings {
+    Settings {
+        outside: Some(Outside {
+            card: "card".parse().expect("a card's name"),
+            source_ports: None,
+            public: Vec::new(),
+            public_ports: Vec::new(),
+            kept_for_boot: kept_for_boot(),
+        }),
+        ..settings
+    }
+}
+
+/// Whether the host's kernel tracks a connection of `address`.
+fn tracks(address: Ipv4Addr) -> bool {
+    crate::conntrack::tracked()
+        .expect("the host's tracking reads")
+        .iter()
+        .any(|(source, destination)| *source == address || *destination == address)
+}
+
+fn owned_by(owner: &str, address: Ipv4Addr) -> Routes {
+    Routes {
+        nets: vec![NetRoute {
+            scope: crate::Scope::Cluster,
+            owner: owner.to_owned(),
+            name: String::from("eth0"),
+            address,
+            network: NetworkId::new("network-a"),
+            place: Place::On { worker: OTHER },
+            egress: Egress::Everything,
+            at: Position(5),
+        }],
+        hosts: vec![HostRoute {
+            address: OTHER,
+            underlay: OTHER,
+            kind: HostKind::Worker,
+        }],
+        ..routes_with_no_nets()
+    }
+}
+
+fn routes_with_no_nets() -> Routes {
+    Routes {
+        nets: Vec::new(),
+        hosts: vec![HostRoute {
+            address: OTHER,
+            underlay: OTHER,
+            kind: HostKind::Worker,
+        }],
+        services: Vec::new(),
+        nodes: Vec::new(),
+        replies: Vec::new(),
+        public: Vec::new(),
+        ..Routes::default()
+    }
+}
+
+/// When an address another machine has now, the host's own tracking of the
+/// old one's connections goes with it, before the new owner's net is
+/// written: nothing the outside still sends to the old owner reaches the new
+/// one. A machine that leaves the routes and comes back the same machine (a
+/// hibernation, a move) keeps it, and so does another address.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_address_another_machine_has_now_takes_the_hosts_tracking_of_its_connections_with_it() {
+    if cannot_track() {
+        return;
+    }
+    isolated("tracking-owner", |settings| {
+        let settings = as_a_worker(settings);
+        let address = Ipv4Addr::new(10, 0, 5, 6);
+        let lo = system::index("lo").expect("lo");
+        Netlink::open()
+            .expect("a netlink socket")
+            .add_address(lo, address)
+            .expect("the machine's address here");
+        let mut network = Network::open(settings).expect("the network opens");
+        tracked_from(address, Ipv4Addr::LOCALHOST);
+        tracked_from(THIS, Ipv4Addr::LOCALHOST);
+        assert!(tracks(address), "the machine's connection is tracked");
+        network
+            .apply(&owned_by("machine-a", address))
+            .expect("applied");
+        assert!(tracks(address), "its own machine keeps it");
+        network.apply(&routes_with_no_nets()).expect("applied");
+        network
+            .apply(&owned_by("machine-a", address))
+            .expect("applied");
+        assert!(
+            tracks(address),
+            "a machine that left the routes and came back keeps it"
+        );
+        network
+            .apply(&owned_by("machine-b", address))
+            .expect("applied");
+        assert!(
+            !tracks(address),
+            "another machine has the address: the old one's tracking is gone"
+        );
+        assert!(tracks(THIS), "another address keeps its own");
+    });
+}
+
+/// What the outside still sends to an address whose tracking is gone comes
+/// to nothing there: a machine listening at the address from then on, as a
+/// new owner would, receives none of it.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn once_the_hosts_tracking_of_an_address_is_forgotten_the_outside_s_answers_reach_it_no_more() {
+    if Named::cannot_be_made() || cannot_track() {
+        return;
+    }
+    let out = Named::new("vx-track-o");
+    let host = Named::new("vx-track-w");
+    let machine = Named::new("vx-track-m");
+    let card = Outside {
+        card: "card".parse().expect("a card's name"),
+        source_ports: None,
+        public: Vec::new(),
+        public_ports: Vec::new(),
+        kept_for_boot: kept_for_boot(),
+    };
+    sh(&format!(
+        "ip -n {h} link add card type veth peer name cable netns {o}
+ip -n {h} link add mach type veth peer name eth0 netns {m}
+ip netns exec {h} sysctl -qw net.ipv4.ip_forward=1
+ip -n {h} addr add 198.51.100.1/24 dev card
+ip -n {h} link set card up
+ip -n {h} addr add 10.64.0.1/24 dev mach
+ip -n {h} link set mach up
+ip -n {o} addr replace 198.51.100.2/24 dev cable
+ip -n {o} link set cable up
+ip -n {m} addr replace 10.64.0.6/24 dev eth0
+ip -n {m} link set eth0 up
+ip -n {m} route replace default via 10.64.0.1",
+        h = host.0,
+        o = out.0,
+        m = machine.0
+    ));
+    let machine_address = Ipv4Addr::new(10, 64, 0, 6);
+    host.within(|| {
+        crate::outside::keep(&card).expect("the worker's table");
+        crate::outside::translate([machine_address]).expect("the machine's net");
+    });
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let outside = out.within(|| std::net::UdpSocket::bind((CALLER, 7000)).expect("bound"));
+        let stop = &stop;
+        scope.spawn(move || {
+            let mut buffer = [0_u8; 16];
+            outside
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("a timeout");
+            let Ok((_, caller)) = outside.recv_from(&mut buffer) else {
+                return;
+            };
+            let began = std::time::Instant::now();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed)
+                && began.elapsed() < Duration::from_secs(30)
+            {
+                let _ = outside.send_to(b"answer", caller);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let heard = |forget: bool| {
+            machine.within(|| {
+                let first = std::net::UdpSocket::bind((machine_address, 5555)).expect("bound");
+                first.send_to(b"once", (CALLER, 7000)).expect("sent");
+                first
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("a timeout");
+                let mut buffer = [0_u8; 16];
+                first.recv(&mut buffer).expect("the outside answers it");
+                drop(first);
+                if forget {
+                    host.within(|| {
+                        crate::conntrack::forget(|address| address == machine_address)
+                            .expect("forgotten")
+                    });
+                }
+                let next = std::net::UdpSocket::bind((machine_address, 5555)).expect("bound again");
+                next.set_read_timeout(Some(Duration::from_secs(1)))
+                    .expect("a timeout");
+                next.recv(&mut buffer).is_ok()
+            })
+        };
+        let kept = heard(false);
+        let forgotten = heard(true);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            kept,
+            "while the host tracks it, a new listener at the address hears the outside"
+        );
+        assert!(!forgotten, "once forgotten, it hears nothing more");
+    });
+}
+
+/// The last owner of each address outlives the program: a change of owner
+/// while it was not running is seen at its next start, and the host's
+/// tracking of the old owner's connections goes with it then, as within one
+/// run.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_address_another_machine_has_after_a_restart_takes_the_hosts_tracking_with_it() {
+    if cannot_track() {
+        return;
+    }
+    let kept = tempfile::tempdir().expect("a directory");
+    let owners = kept.path().join("owners");
+    isolated("tracking-restart", |settings| {
+        let settings = as_a_worker(settings);
+        let settings = Settings {
+            owners: Some(owners.clone()),
+            ..settings
+        };
+        let address = Ipv4Addr::new(10, 0, 5, 7);
+        let lo = system::index("lo").expect("lo");
+        Netlink::open()
+            .expect("a netlink socket")
+            .add_address(lo, address)
+            .expect("the machine's address here");
+        {
+            let mut network = Network::open(settings.clone()).expect("the network opens");
+            network
+                .apply(&owned_by("machine-a", address))
+                .expect("applied");
+            tracked_from(address, Ipv4Addr::LOCALHOST);
+            assert!(tracks(address), "machine-a's connection is tracked");
+        }
+        // The program started again: machine-b has the address now.
+        let mut network = Network::open(settings).expect("the network opens again");
+        network
+            .apply(&owned_by("machine-b", address))
+            .expect("applied");
+        assert!(
+            !tracks(address),
+            "machine-a's tracking goes once machine-b has its address, across the restart"
+        );
+    });
+}
+
+/// The start's sweep of the host's tracking spares every address a machine
+/// of the cluster holds, routed or not (a hibernated machine is routed
+/// nowhere), and takes one that no machine holds.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_start_s_sweep_spares_what_a_machine_holds_and_takes_what_none_does() {
+    if cannot_track() {
+        return;
+    }
+    isolated("tracking-sweep", |settings| {
+        let settings = as_a_worker(settings);
+        let asleep = Ipv4Addr::new(10, 0, 5, 8);
+        let nobody_s = Ipv4Addr::new(10, 0, 5, 9);
+        let lo = system::index("lo").expect("lo");
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        for address in [asleep, nobody_s] {
+            netlink.add_address(lo, address).expect("an address here");
+        }
+        let mut network = Network::open(settings).expect("the network opens");
+        tracked_from(asleep, Ipv4Addr::LOCALHOST);
+        tracked_from(nobody_s, Ipv4Addr::LOCALHOST);
+        network.may_sweep();
+        network
+            .apply(&Routes {
+                held: vec![asleep],
+                ..routes_with_no_nets()
+            })
+            .expect("applied");
+        assert!(tracks(asleep), "a hibernated machine keeps its tracking");
+        assert!(!tracks(nobody_s), "an address no machine holds is swept");
+    });
+}
+
+/// An ingress node's host translates no machine's connections: its network
+/// forgets none of the host's tracking at a change of owner, and never
+/// leaves the new owner's net out for it.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_ingress_node_s_network_forgets_none_of_the_host_s_tracking() {
+    if cannot_track() {
+        return;
+    }
+    isolated("tracking-ingress", |settings| {
+        assert!(settings.outside.is_none(), "an ingress node's settings");
+        let address = Ipv4Addr::new(10, 0, 5, 10);
+        let lo = system::index("lo").expect("lo");
+        Netlink::open()
+            .expect("a netlink socket")
+            .add_address(lo, address)
+            .expect("an address here");
+        let mut network = Network::open(settings).expect("the network opens");
+        tracked_from(address, Ipv4Addr::LOCALHOST);
+        network
+            .apply(&owned_by("machine-a", address))
+            .expect("applied");
+        network
+            .apply(&owned_by("machine-b", address))
+            .expect("applied");
+        assert!(
+            tracks(address),
+            "nothing of the host's tracking is forgotten here"
+        );
+    });
+}
+
+/// A change of owner whose forget of the host's tracking failed is seen again
+/// at the next start: the file keeps the old owner until the forget has gone
+/// through, so the new owner's net stays out until it does.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_change_of_owner_whose_forget_failed_is_seen_again_after_a_restart() {
+    let kept = tempfile::tempdir().expect("a directory");
+    let owners = kept.path().join("owners");
+    isolated("tracking-refused", |settings| {
+        let settings = Settings {
+            owners: Some(owners.clone()),
+            ..as_a_worker(settings)
+        };
+        let address = Ipv4Addr::new(10, 0, 5, 11);
+        let written = |network: &mut Network| {
+            read::<Address, maps::Net>(network, names::NETS)
+                .iter()
+                .any(|(at, _)| *at == address.octets())
+        };
+        {
+            let mut network = Network::open(settings.clone()).expect("the network opens");
+            network
+                .apply(&owned_by("machine-a", address))
+                .expect("applied");
+            assert!(written(&mut network), "machine-a's net");
+            crate::conntrack::REFUSED.set(true);
+            network
+                .apply(&owned_by("machine-b", address))
+                .expect("applied");
+            assert!(
+                !written(&mut network),
+                "the forget is refused: machine-b's net is left out"
+            );
+        }
+        // The program started again before a forget went through.
+        let mut network = Network::open(settings).expect("the network opens again");
+        network
+            .apply(&owned_by("machine-b", address))
+            .expect("applied");
+        assert!(
+            !written(&mut network),
+            "the change is seen again: machine-b's net stays out until the forget goes through"
+        );
+        crate::conntrack::REFUSED.set(false);
+        // Where the kernel answers, the next pass forgets, writes the net, and
+        // only then keeps the new owner in the file.
+        if crate::conntrack::answers() {
+            network
+                .apply(&owned_by("machine-b", address))
+                .expect("applied");
+            assert!(
+                written(&mut network),
+                "the forget went through: machine-b's net"
+            );
+            assert!(
+                std::fs::read_to_string(&owners)
+                    .expect("the file")
+                    .contains(&format!("{address} machine-b")),
+                "the file names machine-b now"
+            );
+        }
+    });
+}
+
+fn waking_routes(owner: Option<&str>, address: Ipv4Addr) -> Routes {
+    Routes {
+        nets: owner
+            .map(|owner| NetRoute {
+                scope: crate::Scope::Cluster,
+                owner: owner.to_owned(),
+                name: String::from("eth0"),
+                address,
+                network: NetworkId::new("network-a"),
+                place: Place::On { worker: OTHER },
+                egress: Egress::Everything,
+                at: Position(5),
+            })
+            .into_iter()
+            .collect(),
+        hosts: vec![HostRoute {
+            address: OTHER,
+            underlay: OTHER,
+            kind: HostKind::Worker,
+        }],
+        ..Routes::default()
+    }
+}
+
+/// A machine that slept and wakes where it slept has its kept connections
+/// carried back once the network names it its address's owner again: one
+/// carried before that apply is taken by the forgetting of the address that
+/// left its machine, and one carried after it stays through the applies that
+/// follow.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_woken_machine_s_connections_carried_once_it_owns_its_address_again_stay() {
+    use crate::Connections;
+    isolated("woken-carry", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let address = Ipv4Addr::new(10, 0, 7, 8);
+        let kept = Connections {
+            public: Vec::new(),
+            outside: vec![crate::OutsideFlow {
+                flow: crate::Flow {
+                    machine: address,
+                    machine_port: 40000,
+                    other: Ipv4Addr::new(203, 0, 113, 7),
+                    other_port: 443,
+                    transport: Transport::Tcp,
+                },
+                card_of: THIS,
+                idle: Duration::from_secs(65),
+                left: None,
+            }],
+        };
+        let outside = |network: &mut Network| {
+            network
+                .connections(address)
+                .expect("its connections read")
+                .outside
+                .len()
+        };
+        network
+            .apply(&waking_routes(Some("machine-a"), address))
+            .expect("applied");
+        assert_eq!(network.owner_of(address), Some("machine-a"));
+        // It hibernates: its address leaves the routes, and is to be forgotten.
+        network
+            .apply(&waking_routes(None, address))
+            .expect("applied");
+        assert_eq!(network.owner_of(address), None);
+        network
+            .carry(&kept, Duration::from_secs(3600))
+            .expect("carried too early");
+        network
+            .apply(&waking_routes(Some("machine-a"), address))
+            .expect("applied");
+        assert_eq!(
+            outside(&mut network),
+            0,
+            "carried before the apply that names its owner again: forgotten with the address that left"
+        );
+        assert_eq!(network.owner_of(address), Some("machine-a"));
+        network
+            .carry(&kept, Duration::from_secs(3600))
+            .expect("carried");
+        network
+            .apply(&waking_routes(Some("machine-a"), address))
+            .expect("applied");
+        assert_eq!(outside(&mut network), 1, "carried after it: it stays");
+    });
+}
+
+/// A public flow kept from before is the machine's own only while the routes
+/// last applied still give a public port to its machine's port: once that
+/// port points elsewhere, it is not.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_kept_public_flow_is_its_machine_s_only_while_its_port_points_at_it() {
+    isolated("publishes", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let address = Ipv4Addr::new(10, 0, 7, 9);
+        let flow = crate::Flow {
+            machine: address,
+            machine_port: 8443,
+            other: Ipv4Addr::new(203, 0, 113, 7),
+            other_port: 51000,
+            transport: Transport::Tcp,
+        };
+        assert!(!network.publishes(&flow), "nothing applied yet");
+        let mut routes = waking_routes(Some("machine-a"), address);
+        routes.replies = vec![ReplyRoute {
+            address,
+            protocol: Transport::Tcp,
+            port: 8443,
+            ingress: INGRESS,
+            public: None,
+        }];
+        network.apply(&routes).expect("applied");
+        assert!(network.publishes(&flow));
+        assert!(
+            !network.publishes(&crate::Flow {
+                machine_port: 8444,
+                ..flow
+            }),
+            "another port"
+        );
+        network
+            .apply(&waking_routes(Some("machine-a"), address))
+            .expect("applied");
+        assert!(!network.publishes(&flow), "its port points elsewhere now");
+    });
+}
+
+/// A kept public flow's answers leave under a public port only while that
+/// port still points at its machine's port: re-pointed, it does not.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_kept_public_flow_s_answers_leave_under_its_port_only_while_it_points_at_it() {
+    isolated("points", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        network.may_sweep();
+        let address = Ipv4Addr::new(10, 0, 7, 11);
+        let flow = crate::Flow {
+            machine: address,
+            machine_port: 8443,
+            other: Ipv4Addr::new(203, 0, 113, 7),
+            other_port: 51000,
+            transport: Transport::Tcp,
+        };
+        let first = std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 443);
+        let second = std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 11), 443);
+        let reply = |public| ReplyRoute {
+            address,
+            protocol: Transport::Tcp,
+            port: 8443,
+            ingress: INGRESS,
+            public: Some(public),
+        };
+        let mut routes = waking_routes(Some("machine-a"), address);
+        routes.replies = vec![reply(first), reply(second)];
+        network.apply(&routes).expect("applied");
+        assert!(network.points(&flow, first) && network.points(&flow, second));
+        // The second public port points at another machine now.
+        routes.replies = vec![reply(first)];
+        network.apply(&routes).expect("applied");
+        assert!(network.points(&flow, first), "still its own");
+        assert!(!network.points(&flow, second), "pointed elsewhere");
+    });
+}
+/// What a test's own subscriber was told: each line's level, and its message
+/// and fields as written.
+#[derive(Clone, Default)]
+struct Told(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+
+impl Told {
+    fn lines(&self, level: tracing::Level) -> Vec<String> {
+        self.0
+            .lock()
+            .expect("the lines")
+            .iter()
+            .filter(|(at, _)| *at == level)
+            .map(|(_, line)| line.clone())
+            .collect()
+    }
+}
+
+impl tracing::Subscriber for Told {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Written(String);
+        impl tracing::field::Visit for Written {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!(" {}={value:?}", field.name()));
+            }
+        }
+        let mut written = Written(String::new());
+        event.record(&mut written);
+        self.0
+            .lock()
+            .expect("the lines")
+            .push((*event.metadata().level(), written.0));
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A stand-in host whose kernel refuses its connection tracking with `errno`,
+/// with `files` (a path under its root, and what it holds) for its /proc,
+/// /boot and /lib/modules; this thread's stand-ins are put back when it is
+/// dropped.
+struct Refusing {
+    _root: tempfile::TempDir,
+}
+
+impl Refusing {
+    fn with(errno: i32, files: &[(&str, &str)]) -> Self {
+        let root = tempfile::tempdir().expect("a directory");
+        for (path, text) in files {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("a directory")).expect("its directory");
+            std::fs::write(path, text).expect("written");
+        }
+        crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Fails(errno));
+        crate::conntrack::HOST.set(Some(root.path().to_owned()));
+        Self { _root: root }
+    }
+}
+
+impl Drop for Refusing {
+    fn drop(&mut self) {
+        crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Real);
+        crate::conntrack::HOST.set(None);
+    }
+}
+
+/// What a worker's start says of a host whose kernel refuses its connection
+/// tracking with `errno`, its files `files`; and that an address that goes to
+/// another machine is cut off there, as ever.
+fn said_at_the_start(errno: i32, files: &[(&str, &str)]) -> Vec<String> {
+    let told = Told::default();
+    isolated("tracking-said", |settings| {
+        let dispatch = tracing::Dispatch::new(told.clone());
+        tracing::dispatcher::with_default(&dispatch, || {
+            let _host = Refusing::with(errno, files);
+            let address = Ipv4Addr::new(10, 0, 5, 21);
+            let written = |network: &mut Network| {
+                read::<Address, maps::Net>(network, names::NETS)
+                    .iter()
+                    .any(|(at, _)| *at == address.octets())
+            };
+            let mut network = Network::open(as_a_worker(settings)).expect("the network opens");
+            network
+                .apply(&owned_by("machine-a", address))
+                .expect("applied");
+            network
+                .apply(&owned_by("machine-b", address))
+                .expect("applied");
+            assert!(!written(&mut network), "machine-b's net is left out");
+        });
+    });
+    told.lines(tracing::Level::ERROR)
+}
+
+/// A worker whose kernel refuses connection tracking over netlink says so at
+/// its start, with which case it is and what would give it.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_worker_on_a_kernel_that_refuses_the_way_says_which_case_and_what_would_give_it() {
+    let said = said_at_the_start(
+        libc::EINVAL,
+        &[
+            ("proc/modules", ""),
+            ("proc/sys/kernel/osrelease", "6.1.0-test\n"),
+            ("boot/config-6.1.0-test", "CONFIG_NF_CT_NETLINK=m\n"),
+        ],
+    );
+    assert!(
+        said.iter().any(
+            |line| line.contains("refuses connection tracking over netlink")
+                && line.contains("has it as a module, which is not loaded")
+                && line.contains("modprobe nf_conntrack_netlink")
+        ),
+        "{said:?}"
+    );
+}
+
+/// A worker whose read of its kernel's connection tracking fails otherwise
+/// says that the read failed, with why, and never that the kernel lacks it.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_worker_whose_read_fails_otherwise_says_why_and_not_that_the_kernel_lacks_it() {
+    let said = said_at_the_start(libc::ENOBUFS, &[]);
+    let reason = std::io::Error::from_raw_os_error(libc::ENOBUFS).to_string();
+    assert!(
+        said.iter()
+            .any(|line| line.contains("failed") && line.contains(&reason)),
+        "{said:?}"
+    );
+    assert!(
+        said.iter().all(|line| !line.contains("refuses")
+            && !line.contains("lacks")
+            && !line.contains("needs")),
+        "{said:?}"
+    );
 }

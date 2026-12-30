@@ -782,6 +782,7 @@ fn lone_machine(state: &mut State, id: &str, point: Option<&str>) {
                     firmware: "/firmware.fd".into(),
                 },
                 taken: Some(crate::state::Taken {
+                    of: None,
                     on: "worker-0".into(),
                     state: Saved(Vec::new()),
                     memory: Vec::new(),
@@ -1019,6 +1020,26 @@ fn a_freeze_refused_for_want_of_layers_is_said_in_words_and_any_other_names_the_
     );
 }
 
+/// Records `other` as a machine hibernated elsewhere whose memory lies on
+/// every layer `machine` has now, as one carried on from a point of it and
+/// hibernated does: nothing of it is on this worker.
+fn under_a_machine_elsewhere(bench: &Bench, machine: &str, other: &str) {
+    bench
+        .local
+        .change(|state| {
+            let mut copy = state.machines[&MachineId::from(machine)].clone();
+            copy.disks.clear();
+            copy.on = None;
+            copy.phase = Phase::Hibernated;
+            copy.wanted = Phase::Hibernated;
+            copy.from = None;
+            copy.moving = None;
+            copy.arriving = None;
+            state.machines.insert(MachineId::from(other), copy);
+        })
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_machine_with_almost_as_many_layers_as_a_region_may_have_moves_with_no_rounds() {
     let bench = Bench::new().await;
@@ -1042,17 +1063,10 @@ async fn a_machine_with_almost_as_many_layers_as_a_region_may_have_moves_with_no
             }),
         )
         .await;
-        // Named as another machine's, as a point a machine carried on from
-        // this one took is: the machine's own points hold its layers back
-        // only up to half the most a region may have, another's always.
-        bench
-            .local
-            .change(|state| {
-                if let Some(taken) = state.points.get_mut(&PointId::from(point.as_str())) {
-                    taken.of = MachineId::from("n-deep");
-                }
-            })
-            .unwrap();
+        // Under another machine's region too: a point holds the layers back
+        // only up to half the most a region may have, another machine's
+        // region always.
+        under_a_machine_elsewhere(&bench, "m-deep", "n-deep");
     }
     assert_eq!(
         bench.local.state().machines[&id].regions[0].layers.len(),
@@ -1419,8 +1433,8 @@ async fn a_volume_not_open_here_has_no_freeze_ordered_here_when_it_gets_a_new_li
 }
 
 /// A machine wanted hibernated is made shorter first: one whose memory has
-/// as many layers as a region may have, held there by points of another
-/// machine, is refused its hibernation's freeze; once the points are
+/// as many layers as a region may have, held there by another machine's
+/// region, is refused its hibernation's freeze; once that machine is
 /// removed, its memory is merged and it hibernates, and a wake gives it the
 /// memory the hibernation kept.
 #[tokio::test]
@@ -1429,7 +1443,6 @@ async fn a_machine_wanted_hibernated_at_the_most_layers_is_made_shorter_first_an
     bench.create("m-limit", "10.64.0.3").await;
     want(&bench.local, phase_of("m-limit", Phase::Running)).await;
     let id = MachineId::from("m-limit");
-    let mut points = Vec::new();
     for capture in 0..63 {
         let point = PointId::from(format!("p-limit-{capture}").as_str());
         want(
@@ -1447,17 +1460,9 @@ async fn a_machine_wanted_hibernated_at_the_most_layers_is_made_shorter_first_an
             }),
         )
         .await;
-        // Named as another machine's: those hold the machine's layers back
-        // whatever their number.
-        bench
-            .local
-            .change(|state| {
-                if let Some(taken) = state.points.get_mut(&point) {
-                    taken.of = MachineId::from("n-limit");
-                }
-            })
-            .unwrap();
-        points.push(point);
+        // Under another machine's region too: that holds the machine's
+        // layers back whatever their number.
+        under_a_machine_elsewhere(&bench, "m-limit", "n-limit");
     }
     assert_eq!(
         bench.local.state().machines[&id].regions[0].layers.len(),
@@ -1476,15 +1481,11 @@ async fn a_machine_wanted_hibernated_at_the_most_layers_is_made_shorter_first_an
     assert_eq!(
         bench.phase("m-limit"),
         Phase::Running,
-        "its hibernation's freeze is refused while the points hold every layer"
+        "its hibernation's freeze is refused while another machine holds every layer"
     );
     bench
         .local
-        .change(|state| {
-            for point in &points {
-                state.points.remove(point);
-            }
-        })
+        .change(|state| state.machines.remove(&MachineId::from("n-limit")))
         .unwrap();
     want(&bench.local, phase_of("m-limit", Phase::Hibernated)).await;
     let state = bench.local.state();

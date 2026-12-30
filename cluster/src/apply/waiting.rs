@@ -45,6 +45,11 @@ fn not_waiting() -> Applied {
 /// proposes, and from the eleventh rules the change does too.
 pub const WAITING_AT_MOST: usize = 1000;
 
+/// How long a sign-in begun waits to be finished: its `until` is this past
+/// its beginning, and it is let go then. The console keeps a browser's
+/// attempt no longer.
+pub const ATTEMPT_LASTS: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// From the eleventh rules, one more of `T` than [`WAITING_AT_MOST`] is
 /// refused at the change, whichever control node took it, so that calls on
 /// several at once never take more; `id`, which the change replaces, is not

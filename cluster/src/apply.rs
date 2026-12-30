@@ -182,6 +182,7 @@ failures! {
     model::DiskHeld => "virtax.machine.DiskHeld", Conflict, "a point still has the disk";
     model::DiskNotLetGo => "virtax.machine.DiskNotLetGo", Conflict, "a worker has not let the disk go yet";
     model::DiskNotWhole => "virtax.machine.DiskNotWhole", Conflict, "the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool";
+    model::DiskLost => "virtax.machine.DiskLost", Conflict, "the disk's newest writes were on a worker whose local store lost them";
     model::NotReady => "virtax.machine.NotReady", Conflict, "it is still being made";
     model::NeverReady => "virtax.machine.NeverReady", Conflict, "the disk could not be made, and never becomes ready";
     model::NameTwice => "virtax.machine.NameTwice", Invalid, "two devices of a machine have the same name";
@@ -934,10 +935,16 @@ fn applied(state: &mut State, change: Change) -> Applied {
                     None => answer,
                 })
             })?;
-            match stopped {
+            let answer = match stopped {
                 Some(answer) => Ok(answer),
                 None => stop_hibernated(state, change.machine),
+            };
+            // From the fourteenth rules a machine that was never run, stopped,
+            // leaves its worker at once: a drain that waited for it ends.
+            if crate::rules::fourteenth(state) {
+                settle_drains(state);
             }
+            answer
         }
         Change::PauseMachine(change) => {
             settled(state, &change.machine)?;
@@ -1162,9 +1169,25 @@ fn change_machine<T>(
     id: &str,
     change: impl FnOnce(&mut proto::Placed) -> T,
 ) -> Result<T, Refusal> {
+    // From the fourteenth rules what a machine waits for is said by the worker
+    // it arrives from as well as by the one it is on; once it arrives no
+    // more, what either said is over.
+    let fourteenth = crate::rules::fourteenth(state);
+    let mut arrived = false;
     let Ok(made) = state
-        .update::<Machines, T>(&String::from(id), change)
+        .update::<Machines, T>(&String::from(id), |machine| {
+            let arriving = machine.arriving.is_some();
+            let made = change(machine);
+            if fourteenth && arriving && machine.arriving.is_none() {
+                machine.waiting = None;
+                arrived = true;
+            }
+            made
+        })
         .ok_or_else(|| no_such_machine(id))?;
+    if arrived {
+        state.delete::<crate::state::WaitingSaid>(&String::from(id));
+    }
     Ok(made)
 }
 
@@ -1314,26 +1337,92 @@ fn placement(state: &mut State, node: &str, to: proto::Placement) -> Applied {
 fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     let member = member_at(state, &change.node)?;
     if is_worker(member) && member.membership() != proto::Membership::Drained {
-        return Err(proto::NotDrained { node: change.node }.into());
+        // From the fourteenth rules a worker no machine is on any more, not
+        // drained yet, is told the disks it still holds: what it waits for.
+        // None while machines are on it: they alone keep it.
+        let disks = match crate::rules::fourteenth(state)
+            && state.table::<Machines>().count::<MachineOn>(&change.node) == 0
+        {
+            true => state
+                .table::<Volumes>()
+                .on::<VolumeByHolder>(&change.node)
+                .map(|volume| volume.name.clone())
+                .collect(),
+            false => Vec::new(),
+        };
+        return Err(proto::NotDrained {
+            node: change.node,
+            disks,
+        }
+        .into());
+    }
+    let dead = member.health() == proto::Health::Dead;
+    let held: Vec<String> = state
+        .table::<Volumes>()
+        .on::<VolumeByHolder>(&change.node)
+        .map(|volume| volume.name.clone())
+        .collect();
+    // From the fourteenth rules a worker that holds a disk it has not let go
+    // does not leave; a dead one leaves, and what it held is said lost by it
+    // and stays held by it: a disk is never left nobody's with writes only
+    // that worker had.
+    let fourteenth = crate::rules::fourteenth(state);
+    if fourteenth && !held.is_empty() && !dead {
+        return Err(proto::NotDrained {
+            node: change.node,
+            disks: held,
+        }
+        .into());
     }
     state.delete::<Members>(&change.node);
     state.delete::<Pools>(&change.node);
     if crate::rules::ninth(state) {
         pin::worker_left(state, &change.node);
     }
-    let held: Vec<String> = state
-        .table::<Volumes>()
-        .on::<VolumeByHolder>(&change.node)
-        .map(|volume| volume.name.clone())
-        .collect();
+    if fourteenth {
+        words_of_one_gone(state, &change.node);
+    }
     for name in held {
-        state.update::<Volumes, _>(&String::from(&name), |volume| volume.held = None);
+        match fourteenth {
+            true => lost::mark(state, &name, Some(change.node.clone())),
+            false => {
+                state.update::<Volumes, _>(&String::from(&name), |volume| volume.held = None);
+            }
+        }
     }
     state.delete::<crate::state::ReportedUpTo>(&change.node);
     if state.table::<Listeners>().get(&change.node).is_some() {
         let before = listeners(state);
         state.delete::<Listeners>(&change.node);
         public::refresh_name_servers(state, &before, None);
+    }
+    // From the fourteenth rules a node that leaves holds no address: the
+    // hosts' records are made again without it, and another node's
+    // configuration may name it.
+    if fourteenth {
+        let rows: Vec<proto::Range> = state
+            .table::<Ranges>()
+            .by_in_order::<RangeByHolder>(&change.node..=&change.node)
+            .map(|range| {
+                let mut range = range.clone();
+                range.held.retain(|held| held.by != change.node);
+                range
+            })
+            .collect();
+        if !rows.is_empty() {
+            let freed: BTreeSet<String> = state
+                .table::<Ranges>()
+                .by_in_order::<RangeByHolder>(&change.node..=&change.node)
+                .flat_map(|range| range.held.iter())
+                .filter(|held| held.by == change.node)
+                .map(|held| held.address.clone())
+                .collect();
+            for row in rows {
+                let Ok(_) = state.put::<Ranges>(row);
+            }
+            public::refresh_hosts(state);
+            public::gateways_held_again(state, &freed);
+        }
     }
     Ok(Answer::of(&proto::Left { left: change.node }))
 }
@@ -1345,6 +1434,12 @@ fn health(state: &mut State, change: proto::FoundHealth) -> Applied {
         proto::Found::Dead => proto::Health::Dead,
     };
     in_place(state, &change.node, |member| member.set_health(health));
+    // From the fourteenth rules a draining worker found dead is drained once
+    // no machine is on it, whatever disks it holds: the death may be what it
+    // waited for.
+    if crate::rules::fourteenth(state) {
+        settle_drains(state);
+    }
     Ok(Answer::of(member_at(state, &change.node)?))
 }
 
@@ -1358,11 +1453,21 @@ fn settle_drains(state: &mut State) {
         return;
     }
     let machines = state.table::<Machines>();
+    let fourteenth = crate::rules::fourteenth(state);
     let drained: Vec<String> = state
         .table::<Members>()
         .on::<crate::state::MemberByMembership>(&draining)
+        .filter(|member| {
+            let Some(name) = member_name(member) else {
+                return false;
+            };
+            let name = String::from(name);
+            machines.count::<MachineOn>(&name) == 0
+                && (!fourteenth
+                    || member.health() == proto::Health::Dead
+                    || lets_nothing_go(state, &name))
+        })
         .filter_map(member_name)
-        .filter(|name| machines.count::<MachineOn>(&String::from(*name)) == 0)
         .map(String::from)
         .collect();
     for node in drained {
@@ -1370,6 +1475,57 @@ fn settle_drains(state: &mut State) {
             member.set_membership(proto::Membership::Drained);
         });
     }
+}
+
+/// From the fourteenth rules, what the drain of `worker`, a member that is
+/// draining, still waits for: [`held_back`]. None for any other member, and
+/// below the fourteenth rules.
+pub fn holding(state: &State, worker: &str) -> Option<proto::Holding> {
+    let member = state.table::<Members>().get(&String::from(worker))?;
+    if !crate::rules::fourteenth(state)
+        || !crate::state::is_worker(member)
+        || member.membership() != proto::Membership::Draining
+    {
+        return None;
+    }
+    Some(held_back(state, worker))
+}
+
+/// What `worker` has still to let go: the disks it holds, but one it said
+/// lost, which it can never let go and which does not hold its drain; and
+/// the machines that moved from it and are still on their way (until such
+/// a machine runs where it went, its move may be undone back to it). Each in
+/// id order. What a draining worker says it holds, and what its drain waits
+/// for: the one reckoning of both.
+fn held_back(state: &State, worker: &str) -> proto::Holding {
+    let worker = String::from(worker);
+    let mut disks: Vec<String> = state
+        .table::<Volumes>()
+        .on::<VolumeByHolder>(&worker)
+        .filter(|volume| volume.lost.as_ref() != Some(&worker))
+        .map(|volume| volume.name.clone())
+        .collect();
+    disks.sort();
+    let mut arriving: Vec<String> = state
+        .table::<Machines>()
+        .in_order()
+        .filter(|machine| {
+            machine
+                .arriving
+                .as_ref()
+                .is_some_and(|arriving| arriving.from == worker)
+        })
+        .map(|machine| machine.id.clone())
+        .collect();
+    arriving.sort();
+    proto::Holding { disks, arriving }
+}
+
+/// From the fourteenth rules, whether `worker` has nothing left to let go:
+/// what it holds back ([`held_back`]) is empty.
+fn lets_nothing_go(state: &State, worker: &str) -> bool {
+    let held = held_back(state, worker);
+    held.disks.is_empty() && held.arriving.is_empty()
 }
 
 /// Every node that answers DNS, in blob order: what refreshing the name
@@ -1649,6 +1805,7 @@ fn new_disk(
         held: None,
         left: None,
         captures: Vec::new(),
+        lost: None,
     });
     let answer = Answer::of(&disk);
     put_disk(state, disk);
@@ -1866,7 +2023,7 @@ fn not_held_for_another(state: &State, disk: &str) -> Result<(), Refusal> {
 }
 
 pub fn held_for_another(state: &State, disk: &str) -> Option<model::DiskNotLetGo> {
-    if using(state, disk).is_some() {
+    if using(state, disk).is_some() || lost::lost(state, disk).is_some() {
         return None;
     }
     let volume = volume(state, disk)?;
@@ -1981,6 +2138,11 @@ fn capture_refused_in_any_words(state: &State, machine: &str) -> Option<Refusal>
     let disks: Vec<&str> = blocks(machine.shape.as_ref())
         .map(|block| block.disk.as_str())
         .collect();
+    if crate::rules::doubt_held(state)
+        && let Some(doubted) = in_doubt(state, disks.iter().copied())
+    {
+        return Some(doubted.into());
+    }
     if let Some(arriving) = &machine.arriving {
         return Some(
             model::DiskNotLetGo {
@@ -2089,9 +2251,70 @@ fn frozen_layers(state: &mut State, disk: &str, live: &str) -> Vec<proto::ChainL
     chain
 }
 
-fn waiting(state: &mut State, report: proto::reported::Waiting) -> Applied {
+/// From the fourteenth rules a node that leaves says no more why a machine
+/// waits: its words go from every machine arriving, and each shows the
+/// other worker's, if it said any.
+fn words_of_one_gone(state: &mut State, node: &str) {
+    let rows: Vec<proto::WaitingSaid> = state
+        .table::<crate::state::WaitingSaid>()
+        .in_order()
+        .filter(|said| said.words.iter().any(|words| words.by == node))
+        .cloned()
+        .collect();
+    for mut said in rows {
+        said.words.retain(|words| words.by != node);
+        let shown = said.words.last().map(|words| words.why.clone());
+        let machine = said.machine.clone();
+        let Ok(_) = state.put::<crate::state::WaitingSaid>(said);
+        let _ = change_machine(state, &machine, |machine| machine.waiting = shown);
+    }
+}
+
+fn waiting(state: &mut State, report: proto::reported::Waiting, by: &str) -> Applied {
+    let why = report.why.filter(|why| !why.is_empty());
+    let arriving = crate::rules::fourteenth(state)
+        .then(|| machine_at(state, &report.machine).ok())
+        .flatten()
+        .and_then(|machine| {
+            Some((
+                machine.arriving.as_ref()?.from.clone(),
+                machine.waiting.clone(),
+            ))
+        });
+    let Some((from, standing)) = arriving else {
+        return change_machine(state, &report.machine, |machine| {
+            machine.waiting = why;
+            Ok(Answer::of(&*machine))
+        })?;
+    };
+    // From the fourteenth rules, while the machine arrives, each of its two
+    // workers says its own words: what one says no more takes out its own
+    // words alone, and the words said last of those that stand are shown.
+    // Words that stood before any was said since it began to arrive are the
+    // worker's it came from, which had it then.
+    let key = report.machine.clone();
+    let mut said = state
+        .table::<crate::state::WaitingSaid>()
+        .get(&key)
+        .cloned()
+        .unwrap_or_else(|| proto::WaitingSaid {
+            machine: key.clone(),
+            words: standing
+                .map(|why| proto::WaitingWords { by: from, why })
+                .into_iter()
+                .collect(),
+        });
+    said.words.retain(|words| words.by != by);
+    if let Some(why) = &why {
+        said.words.push(proto::WaitingWords {
+            by: String::from(by),
+            why: why.clone(),
+        });
+    }
+    let shown = said.words.last().map(|words| words.why.clone());
+    let Ok(_) = state.put::<crate::state::WaitingSaid>(said);
     change_machine(state, &report.machine, |machine| {
-        machine.waiting = report.why.filter(|why| !why.is_empty());
+        machine.waiting = shown;
         Ok(Answer::of(&*machine))
     })?
 }
@@ -2150,6 +2373,13 @@ fn empty(state: &mut State, layer: &str) -> Applied {
 
 fn built(state: &mut State, built: proto::Built) -> Applied {
     given(&built.node, "the node whose build is told")?;
+    // From the fifteenth rules the build of a node that is no member is kept
+    // only as a control node says it of itself: a member's build agreed
+    // after it left is noted, and keeps no row of a control node.
+    if crate::rules::fifteenth(state) && !built.of_itself && member_at(state, &built.node).is_err()
+    {
+        return Ok(Answer::of(&proto::Noted {}));
+    }
     let size = built.size.filter(|_| crate::rules::sixth(state));
     match member_at(state, &built.node) {
         Ok(_) => {
@@ -2260,13 +2490,16 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
     if raise.to <= agreed {
         return Err(malformed("rules newer than the agreed ones"));
     }
-    if !crate::rules::all_can(state, raise.to) {
+    let controls = Some(raise.controls.as_slice()).filter(|controls| !controls.is_empty());
+    if !crate::rules::all_can_raising(state, raise.to, controls) {
         return Err(malformed(
             "rules every control node and every member can apply, as the state says",
         ));
     }
     let below_the_tenth = !crate::rules::tenth(state);
     let below_the_eleventh = !crate::rules::eleventh(state);
+    let below_the_fourteenth = !crate::rules::fourteenth(state);
+    let below_the_fifteenth = !crate::rules::fifteenth(state);
     crate::rules::fifth::raised_to(state, raise.to);
     if below_the_tenth && crate::rules::tenth(state) {
         holds_nothing::at_the_raise(state);
@@ -2274,7 +2507,84 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
     if below_the_eleventh && crate::rules::eleventh(state) {
         eleventh::at_the_raise(state, raise);
     }
+    if below_the_fourteenth && crate::rules::fourteenth(state) {
+        held_by_nodes_only(state);
+    }
+    if below_the_fifteenth
+        && crate::rules::fifteenth(state)
+        && let Some(controls) = controls
+    {
+        builds_left_behind_forgotten(state, controls);
+    }
     noted()
+}
+
+/// The fifteenth raise's step: the build and the rules the record keeps of a
+/// name that is neither a member nor one of `controls`, the control nodes
+/// the raise's leader's configuration names, are forgotten: such a name is
+/// no control node after it, and may join again. What such a node held is
+/// held by none, as at the fourteenth raise.
+fn builds_left_behind_forgotten(state: &mut State, controls: &[String]) {
+    let left = crate::rules::left_behind(state, controls);
+    if left.is_empty() {
+        return;
+    }
+    for (node, _) in &left {
+        state.delete::<ControlBuilds>(node);
+        state.delete::<ControlApplies>(node);
+    }
+    held_by_nodes_only(state);
+}
+
+/// The fourteenth raise's step: at the raise, an address held by a node that
+/// is no member is held by none (one that left before the raise, or one that
+/// never joined); a known control node keeps what it holds. Such a node's
+/// DNS listener goes too. The zones' name servers, the hosts' records and the
+/// gateways on those addresses are made again, as a leave from the
+/// fourteenth rules leaves them.
+fn held_by_nodes_only(state: &mut State) {
+    let known = |node: &String| {
+        state.table::<Members>().get(node).is_some()
+            || state.table::<ControlBuilds>().get(node).is_some()
+    };
+    let rows: Vec<proto::Range> = state
+        .table::<Ranges>()
+        .in_order()
+        .filter(|range| range.held.iter().any(|held| !known(&held.by)))
+        .map(|range| {
+            let mut range = range.clone();
+            range.held.retain(|held| known(&held.by));
+            range
+        })
+        .collect();
+    let silenced: Vec<String> = state
+        .table::<Listeners>()
+        .in_order()
+        .map(|listener| listener.node.clone())
+        .filter(|node| !known(node))
+        .collect();
+    if rows.is_empty() && silenced.is_empty() {
+        return;
+    }
+    let freed: BTreeSet<String> = state
+        .table::<Ranges>()
+        .in_order()
+        .flat_map(|range| range.held.iter())
+        .filter(|held| !known(&held.by))
+        .map(|held| held.address.clone())
+        .collect();
+    for row in rows {
+        let Ok(_) = state.put::<Ranges>(row);
+    }
+    // Nor does it answer DNS: its listener goes, and the zones' name servers
+    // are made again without it.
+    let before = listeners(state);
+    for node in &silenced {
+        state.delete::<Listeners>(node);
+    }
+    public::refresh_name_servers(state, &before, None);
+    public::refresh_hosts(state);
+    public::gateways_held_again(state, &freed);
 }
 
 /// A machine the cluster moved, and which the worker it moved to has not run,
@@ -2286,7 +2596,7 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
 fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
     let ninth = crate::rules::ninth(state);
     let times = times_called_off(state, &back.machine);
-    let (to, from, answer, disks, undone) = change_machine(state, &back.machine, |machine| {
+    let (to, from, disks, undone) = change_machine(state, &back.machine, |machine| {
         let to = match (machine.arriving.is_some(), machine.on.clone()) {
             (true, Some(to)) => to,
             (false, Some(on))
@@ -2324,12 +2634,13 @@ fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
                 at: None,
             });
         }
-        let answer = Answer::of(&*machine);
         let disks: HashSet<String> = blocks(machine.shape.as_ref())
             .map(|block| block.disk.clone())
             .collect();
-        Ok((to, from, answer, disks, undone))
+        Ok((to, from, disks, undone))
     })??;
+    // Made once the machine arrives no more, as the record has it then.
+    let answer = Answer::of(machine_at(state, &back.machine)?);
     if let Some(why) = undone {
         let Ok(_) = state.put::<CallsOff>(CallOff::new(
             back.machine.clone(),
@@ -2353,6 +2664,11 @@ fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
         });
     }
     state.hand_over(&to, &from, &live);
+    // From the fourteenth rules a worker a move is undone off has the
+    // machine no more: a drain that waited for it ends.
+    if crate::rules::fourteenth(state) {
+        settle_drains(state);
+    }
     Ok(answer)
 }
 
@@ -2397,6 +2713,9 @@ mod key_tests;
 mod built_tests;
 
 #[cfg(test)]
+mod left_behind_tests;
+
+#[cfg(test)]
 mod sixth_tests;
 
 /// Whether `address` is held, in any range, by a node other than `node`:
@@ -2437,8 +2756,25 @@ pub(crate) fn addresses_held_once(state: &mut State) {
     }
 }
 
+/// Whether `node` may hold addresses: from the fourteenth rules only a
+/// member or a control node the cluster knows; a node that left holds none,
+/// whatever it says.
+pub(crate) fn may_hold(state: &State, node: &str) -> bool {
+    let node = String::from(node);
+    !crate::rules::fourteenth(state)
+        || state.table::<Members>().get(&node).is_some()
+        || state.table::<ControlBuilds>().get(&node).is_some()
+}
+
 fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
     given(&hold.node, "the node that holds the addresses")?;
+    if !may_hold(state, &hold.node) {
+        tracing::info!(
+            node = hold.node,
+            "a hold of a node that is no member changes nothing"
+        );
+        return noted();
+    }
     let before = listeners(state);
     state.delete::<Listeners>(&hold.node);
     if let Some(dns) = hold.dns {
@@ -2448,6 +2784,19 @@ fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
         });
     }
     public::refresh_name_servers(state, &before, None);
+    // From the fourteenth rules a gateway names the node that holds its
+    // address now: the addresses this hold may move, before and after it.
+    let moved: BTreeSet<String> = match crate::rules::fourteenth(state) {
+        true => state
+            .table::<Ranges>()
+            .by_in_order::<RangeByHolder>(&hold.node..=&hold.node)
+            .flat_map(|range| range.held.iter())
+            .filter(|held| held.by == hold.node)
+            .map(|held| held.address.clone())
+            .chain(hold.held.iter().map(|held| held.address.clone()))
+            .collect(),
+        false => BTreeSet::new(),
+    };
     let mut rows: Vec<proto::Range> = state
         .table::<Ranges>()
         .by_in_order::<RangeByHolder>(&hold.node..=&hold.node)
@@ -2491,6 +2840,7 @@ fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
         }
     }
     public::refresh_hosts(state);
+    public::gateways_held_again(state, &moved);
     noted()
 }
 
@@ -2555,6 +2905,7 @@ fn copy_disk(state: &mut State, change: proto::CopyDisk) -> Applied {
     if let Some(refusal) = copy_refused(state, &change.disk) {
         return Err(refusal);
     }
+    lost::refused(state, [change.disk.as_str()])?;
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     let source = disk_at(state, &change.disk)?.clone();
@@ -2595,6 +2946,7 @@ fn grow_disk(state: &mut State, change: proto::GrowDisk) -> Applied {
     if disk.frozen {
         return Err(model::DiskFrozen { disk: change.disk }.into());
     }
+    lost::refused(state, [change.disk.as_str()])?;
     let answer = changed_disk(state, &change.disk, |disk| {
         disk.size = change.size;
         Answer::of(&*disk)
@@ -2659,10 +3011,16 @@ fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
                 .collect()
         })
         .unwrap_or_default();
+    let holder = volume(state, &change.disk).and_then(|volume| volume.held.clone());
     state.delete::<Disks>(&change.disk);
     state.delete::<Volumes>(&change.disk);
     state.delete::<crate::state::Makings>(&change.disk);
     pool::release(state, &layers, release);
+    // From the fourteenth rules a draining worker that held only this disk
+    // is drained once it is gone.
+    if crate::rules::fourteenth(state) && holder.is_some() {
+        settle_drains(state);
+    }
     Ok(removed(change.disk))
 }
 
@@ -3210,6 +3568,9 @@ fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusa
 mod point_inside_tests;
 
 #[cfg(test)]
+mod doubt_held_tests;
+
+#[cfg(test)]
 mod point_secrets_tests;
 
 /// Why a machine to be made from `point`, over the boot disk `boot` and the
@@ -3315,6 +3676,9 @@ fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Re
 mod placement_tests;
 
 #[cfg(test)]
+mod placement_point_tests;
+
+#[cfg(test)]
 mod fifth_tests;
 
 /// From the eleventh rules: a net of a machine made from `point` that leaves
@@ -3378,6 +3742,32 @@ fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
             not_held_for_another(state, &block.disk)?;
         }
     }
+    lost::refused(
+        state,
+        std::iter::once(start.disk.as_str()).chain(change.devices.iter().filter_map(|device| {
+            match &device.kind {
+                Some(proto::new_device::Kind::Block(block)) => Some(block.disk.as_str()),
+                _ => None,
+            }
+        })),
+    )?;
+    if crate::rules::doubt_held(state) {
+        let blocks = change
+            .devices
+            .iter()
+            .filter_map(|device| match &device.kind {
+                Some(proto::new_device::Kind::Block(block)) => Some(block.disk.as_str()),
+                _ => None,
+            });
+        if let Some(doubted) = in_doubt(state, std::iter::once(start.disk.as_str()).chain(blocks)) {
+            return Err(doubted.into());
+        }
+        if let Some(point) = &start.from
+            && let Some(doubted) = point_in_doubt(state, &point.id)
+        {
+            return Err(doubted.into());
+        }
+    }
     let mut disks = HashSet::new();
     let mut addresses = HashSet::new();
     usable_disk(state, &start.disk, &change.id, &mut disks)?;
@@ -3417,6 +3807,11 @@ fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
         memory: start.memory,
         reach: place::Reach::of(&devices),
         needs,
+        under: match &start.from {
+            Some(point) => place::Under::Point(point.id.clone()),
+            None => place::Under::Nothing,
+        },
+        memo: None,
     };
     let unready = start
         .from
@@ -3449,8 +3844,8 @@ fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
         disks: &made_with,
     };
     let on = match unready {
-        Some(theirs) if change.on.is_empty() => place::on(state, &theirs, need, None, from)?,
-        _ => place::near(state, &change.on, need, open, from)?,
+        Some(theirs) if change.on.is_empty() => place::on(state, &theirs, &need, None, from)?,
+        _ => place::near(state, &change.on, &need, open, from)?,
     };
     let boot = model::device::Kind::Block(model::BlockDevice {
         name: String::from(BOOT_BLOCK),
@@ -3516,6 +3911,7 @@ fn remove_machine(state: &mut State, change: proto::RemoveMachine) -> Applied {
     let removed_machine = state
         .delete::<Machines>(&change.machine)
         .ok_or_else(|| no_such_machine(&change.machine))?;
+    state.delete::<crate::state::WaitingSaid>(&change.machine);
     let disks: HashSet<String> = blocks(removed_machine.shape.as_ref())
         .map(|block| block.disk.clone())
         .collect();
@@ -3567,6 +3963,13 @@ fn settle_unplaced(state: &mut State) {
         .into_iter()
         .map(|machine| machine.id.clone())
         .collect();
+    // One reckoning of what every pick reads, for the whole pass: right
+    // while the pass places nothing, and reckoned again after it does.
+    let memo = std::rc::Rc::new(place::Memo::default());
+    let mut reckoned: std::collections::BTreeMap<
+        (String, u32, u64, std::collections::BTreeSet<String>),
+        Option<String>,
+    > = std::collections::BTreeMap::new();
     for machine in unsettled.iter().filter_map(|id| made.get(id)) {
         let id = machine.id.as_str();
         let stuck = machine.on.is_none()
@@ -3574,11 +3977,16 @@ fn settle_unplaced(state: &mut State) {
             || !matches!(machine.wanted(), Phase::Running | Phase::Paused);
         if machine.moving.is_some() && stuck {
             let _ = change_machine(state, id, |machine| machine.moving = None);
+            memo.placed();
+            reckoned.clear();
         }
         if machine.on.is_some() || !matches!(machine.wanted(), Phase::Running | Phase::Paused) {
             continue;
         }
-        let need = place::Need::of_machine(state, machine);
+        let need = place::Need {
+            memo: Some(std::rc::Rc::clone(&memo)),
+            ..place::Need::of_machine(state, machine)
+        };
         let disks = disks_of(machine);
         let named = state
             .table::<AskedOn>()
@@ -3594,21 +4002,51 @@ fn settle_unplaced(state: &mut State) {
                 })
         };
         let from = machine.from.clone();
-        let _ = match place::to_start(state, &named, need, &disks, from.as_deref()) {
+        let _ = match place::to_start(state, &named, &need, &disks, from.as_deref()) {
             Ok(place::Placing::Waits(why)) if says(state, &why) => Ok(()),
             Ok(placing) => {
                 if matches!(placing, place::Placing::On(_)) {
                     state.delete::<AskedOn>(&String::from(id));
+                    memo.placed();
+                    // What a worker is given changed: what each is short
+                    // of is reckoned again.
+                    reckoned.clear();
                 }
                 change_machine(state, id, |machine| placed(machine, placing))
             }
             Err(_) => {
-                let room = if named.is_empty() {
-                    String::from("no worker has room for it")
-                } else {
-                    format!("{named} has no room for it")
+                // From the thirteenth rules the machine's waiting says which
+                // workers are short and of what, from a refusal's reckoning,
+                // once for each size, worker named and the layers under the
+                // machine in this pass: machines with the same under them
+                // share one.
+                let short = match crate::rules::thirteenth(state) {
+                    true => reckoned
+                        .entry((
+                            named.clone(),
+                            need.cpus,
+                            need.memory,
+                            memo.layers_of(state, &need.under),
+                        ))
+                        .or_insert_with(|| {
+                            place::short_of_whom(
+                                state,
+                                (!named.is_empty()).then_some(named.as_str()),
+                                None,
+                                need.cpus,
+                                need.memory,
+                                &need.under,
+                            )
+                        })
+                        .clone(),
+                    false => None,
                 };
-                let fabric = place::only_the_fabric_why(state, &named, need);
+                let room = match short {
+                    Some(short) => short,
+                    None if named.is_empty() => String::from("no worker has room for it"),
+                    None => format!("{named} has no room for it"),
+                };
+                let fabric = place::only_the_fabric_why(state, &named, &need);
                 let why = match fabric {
                     Some(fabric) => format!("{room}: {fabric}"),
                     None => room,
@@ -3669,6 +4107,7 @@ fn start(state: &mut State, change: proto::StartMachine) -> Applied {
     if let Some(doubted) = in_doubt(state, disks_of(machine).iter().map(String::as_str)) {
         return Err(doubted.into());
     }
+    lost::refused(state, disks_of(machine).iter().map(String::as_str))?;
     if crate::rules::eleventh(state)
         && let Some(refusal) = start_secrets_refused(state, &change.machine)
     {
@@ -3681,14 +4120,14 @@ fn start(state: &mut State, change: proto::StartMachine) -> Applied {
         _ => place::to_start(
             state,
             &change.on,
-            need,
+            &need,
             &disks_of(machine),
             machine.from.as_deref(),
         )?,
     };
     asked(state, &change.machine, &change.on, &placing);
     let tenth = crate::rules::tenth(state);
-    change_machine(state, &change.machine, |machine| {
+    let answer = change_machine(state, &change.machine, |machine| {
         machine.arriving = None;
         if tenth {
             machine.ended = None;
@@ -3697,7 +4136,13 @@ fn start(state: &mut State, change: proto::StartMachine) -> Applied {
         machine.called_off = None;
         placed(machine, placing);
         wanted(machine)
-    })
+    });
+    // From the fifteenth rules the arrival it ends may have been the last
+    // thing a draining worker waited for: it drains then.
+    if answer.is_ok() && crate::rules::fifteenth(state) {
+        settle_drains(state);
+    }
+    answer
 }
 
 fn asked(state: &mut State, machine: &str, on: &str, placing: &place::Placing) {
@@ -3734,12 +4179,14 @@ fn dropped(state: &mut State, report: &proto::reported::Dropped) -> Applied {
     given(&report.node, "the worker that let the volumes go")?;
     let mut let_go = Vec::new();
     let eleventh = crate::rules::eleventh(state);
+    let twelfth = crate::rules::twelfth(state);
     for name in &report.volumes {
         let held_by_it = volume(state, name).is_some_and(|volume| {
             volume.held.as_deref() == Some(report.node.as_str())
                 && !(eleventh
                     && volume.open.as_deref() == Some(report.node.as_str())
                     && eleventh::in_use_on(state, name, &report.node))
+                && !(twelfth && volume.lost.is_some())
         });
         if held_by_it {
             state.update::<Volumes, _>(&String::from(name), |volume| volume.held = None);
@@ -3747,6 +4194,11 @@ fn dropped(state: &mut State, report: &proto::reported::Dropped) -> Applied {
         }
     }
     record_never_written(state, &let_go);
+    // From the fourteenth rules a draining worker is drained only once it
+    // holds no disk: the one it let go may have been its last.
+    if crate::rules::fourteenth(state) && !let_go.is_empty() {
+        settle_drains(state);
+    }
     noted()
 }
 
@@ -3785,6 +4237,8 @@ fn record_never_written(state: &mut State, let_go: &[&str]) {
 mod machine_indexes_tests;
 #[cfg(test)]
 mod machines_tests;
+#[cfg(test)]
+mod no_room_tests;
 #[cfg(test)]
 mod settled_tests;
 
@@ -3838,21 +4292,28 @@ fn wake(state: &mut State, change: proto::WakeMachine) -> Applied {
     if machine.wanted() != Phase::Hibernated {
         return Err(wrong_phase(machine.wanted()));
     }
+    lost::refused(state, disks_of(machine).iter().map(String::as_str))?;
     let need = place::Need::of_machine(state, machine);
     let placing = place::to_start(
         state,
         &change.on,
-        need,
+        &need,
         &disks_of(machine),
         machine.from.as_deref(),
     )?;
     asked(state, &change.machine, &change.on, &placing);
-    change_machine(state, &change.machine, |machine| {
+    let answer = change_machine(state, &change.machine, |machine| {
         machine.arriving = None;
         machine.set_wanted(Phase::Running);
         placed(machine, placing);
         wanted(machine)
-    })
+    });
+    // From the fifteenth rules the arrival it ends may have been the last
+    // thing a draining worker waited for: it drains then.
+    if answer.is_ok() && crate::rules::fifteenth(state) {
+        settle_drains(state);
+    }
+    answer
 }
 
 fn running(machine: &proto::Placed) -> Result<(), Refusal> {
@@ -3903,7 +4364,7 @@ fn move_machine(state: &mut State, change: proto::MoveMachine) -> Applied {
     let to = match place::on(
         state,
         &change.to,
-        need,
+        &need,
         from.as_deref(),
         place::MadeFrom::NOTHING,
     ) {
@@ -3912,8 +4373,24 @@ fn move_machine(state: &mut State, change: proto::MoveMachine) -> Applied {
             let why: Option<model::NoRoom> = (refusal.detail_type == "virtax.machine.NoRoom")
                 .then(|| refusal.decode().ok())
                 .flatten();
+            // From the thirteenth rules a plain NoRoom says too why the
+            // machine stays: what each worker it could go to is short of.
+            let short = || {
+                crate::rules::thirteenth(state)
+                    .then(|| {
+                        place::short_of_whom(
+                            state,
+                            None,
+                            from.as_deref(),
+                            need.cpus,
+                            need.memory,
+                            &need.under,
+                        )
+                    })
+                    .flatten()
+            };
             let stays = why
-                .and_then(|why| why.why)
+                .and_then(|why| why.why.or_else(short))
                 .map(|why| format!("{DRAIN_STAYS}{why}"));
             return match stays {
                 Some(stays) => change_machine(state, &change.machine, |machine| {
@@ -3983,6 +4460,11 @@ fn moved(state: &mut State, moved: proto::reported::Moved) -> Applied {
         taken.machine.clone_from(&moved.machine);
     });
     forget_regions(state, &moved.machine);
+    // From the fifteenth rules a machine carried on elsewhere from a point,
+    // with its disks, may leave its draining worker nothing: it drains then.
+    if crate::rules::fifteenth(state) {
+        settle_drains(state);
+    }
     Ok(answer)
 }
 
@@ -3991,6 +4473,42 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
     let doing = stayed.doing();
     let machine = machine_at(state, &id)?;
     let eleventh = crate::rules::eleventh(state);
+    // From the thirteenth rules a worker that finds a machine's process gone
+    // while the cluster has it running or paused says that run ended, before
+    // it starts the machine again: every point of the machine not yet taken
+    // was asked of the run that ended, and fails. Its phase and its wanted
+    // phase stay as they are: the machine runs again.
+    // From the thirteenth rules a Run word that names a point is the
+    // worker's word that that one point was asked of a run that ended unseen
+    // before the raise: it fails that point alone, while it is the machine's,
+    // not ready, not failed and not taken, and changes nothing else.
+    if crate::rules::thirteenth(state) && doing == proto::Doing::Run && !stayed.point.is_empty() {
+        let open = state
+            .table::<Points>()
+            .get(&stayed.point)
+            .is_some_and(|point| point.of == id && !point.ready && point.failed.is_none())
+            && state.table::<Taken>().get(&stayed.point).is_none();
+        if open {
+            fail_point(state, &stayed.point, String::from(NEVER_TAKEN));
+        }
+        return Ok(Answer::of(machine_at(state, &id)?));
+    }
+    if crate::rules::thirteenth(state)
+        && doing == proto::Doing::Run
+        && matches!(machine.phase(), Phase::Running | Phase::Paused)
+    {
+        let open: Vec<String> = state
+            .table::<Points>()
+            .in_order()
+            .filter(|point| point.of == id && !point.ready && point.failed.is_none())
+            .filter(|point| state.table::<Taken>().get(&point.id).is_none())
+            .map(|point| point.id.clone())
+            .collect();
+        for point in open {
+            fail_point(state, &point, String::from(RUN_ENDED));
+        }
+        return Ok(Answer::of(machine_at(state, &id)?));
+    }
     // From the eleventh rules a worker calls off a start that keeps failing,
     // while the machine is still wanted up and has not run; and says that a
     // machine it ran ended by a fault, once it is stopped. Below them a
@@ -4004,7 +4522,7 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
         }
         proto::Doing::Start => {
             eleventh
-                && machine.phase() == Phase::Stopped
+                && (machine.phase() == Phase::Stopped || woken(state, machine))
                 && matches!(machine.wanted(), Phase::Running | Phase::Paused)
         }
         proto::Doing::Run => eleventh && machine.phase() == Phase::Stopped,
@@ -4013,6 +4531,9 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
         return Ok(Answer::of(machine));
     }
     let given_up = matches!(doing, proto::Doing::Start | proto::Doing::Run);
+    // From the fourteenth rules a wake given up leaves the machine as it was
+    // before the wake: wanted hibernated, from the same point.
+    let wake_given_up = doing == proto::Doing::Start && woken(state, machine);
     let hibernating = doing == proto::Doing::Hibernation && machine.wanted() == Phase::Hibernated;
     if doing == proto::Doing::Move && !stayed.point.is_empty() {
         let point = stayed.point.clone();
@@ -4035,6 +4556,7 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
         false => HashSet::new(),
     };
     let times = times_called_off(state, &stayed.machine);
+    let fifteenth = crate::rules::fifteenth(state);
     change_machine(state, &id, |machine| {
         if doing == proto::Doing::Move {
             machine.moving = None;
@@ -4045,10 +4567,19 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
             forget_dropped_from(machine, &dropped);
         }
         if given_up {
-            machine.set_wanted(Phase::Stopped);
+            machine.set_wanted(match wake_given_up {
+                true => Phase::Hibernated,
+                false => Phase::Stopped,
+            });
             machine.on = None;
             machine.waiting = None;
             machine.gently = None;
+            // From the fifteenth rules a start given up ends the arrival it
+            // was: on no worker, the move can no longer be brought back, and
+            // the worker it came from no longer waits for it.
+            if fifteenth {
+                machine.arriving = None;
+            }
         }
         machine.called_off = Some(proto::LastCalledOff {
             doing: doing.into(),
@@ -4056,6 +4587,11 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
             at: stayed.at,
         });
     })?;
+    // From the fourteenth rules a start given up leaves its worker: a drain
+    // that waited for the machine ends, as when it stops.
+    if given_up && crate::rules::fourteenth(state) {
+        settle_drains(state);
+    }
     let Ok(_) = state.put::<CallsOff>(CallOff::new(
         stayed.machine,
         proto::CalledOff {
@@ -4066,6 +4602,16 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
         },
     ));
     Ok(Answer::of(machine_at(state, &id)?))
+}
+
+/// From the fourteenth rules, whether `machine` is being woken: wanted up
+/// while still hibernated, from its point. A start of it the worker gives
+/// up is a wake given up.
+fn woken(state: &State, machine: &proto::Placed) -> bool {
+    crate::rules::fourteenth(state)
+        && machine.phase() == Phase::Hibernated
+        && machine.from.is_some()
+        && matches!(machine.wanted(), Phase::Running | Phase::Paused)
 }
 
 fn resize(state: &mut State, change: proto::ResizeMachine) -> Applied {
@@ -4138,6 +4684,12 @@ fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
         return Err(model::NameInUse { name }.into());
     }
     if let Some(proto::new_device::Kind::Block(block)) = &device.kind {
+        if crate::rules::doubt_held(state)
+            && let Some(doubted) = in_doubt(state, [block.disk.as_str()])
+        {
+            return Err(doubted.into());
+        }
+        lost::refused(state, [block.disk.as_str()])?;
         not_held_for_another(state, &block.disk)?;
     }
     let kind = placed_device(
@@ -4401,6 +4953,9 @@ pub const CAPTURE_CROSSED: [&str; 2] = [
 fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
     if let Some(refusal) = capture_refused(state, &change.machine) {
         return Err(refusal);
+    }
+    if let Ok(machine) = machine_at(state, &change.machine) {
+        lost::refused(state, disks_of(machine).iter().map(String::as_str))?;
     }
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
@@ -5112,7 +5667,7 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         Some(Reported::Moved(report)) => moved(state, report),
         Some(Reported::Stayed(report)) => stayed(state, report, &by),
         Some(Reported::Empty(layer)) => empty(state, &layer),
-        Some(Reported::Waiting(report)) => waiting(state, report),
+        Some(Reported::Waiting(report)) => waiting(state, report, &by),
         Some(Reported::Taken(taken)) => {
             if let Some(refusal) = taken_of_failed(state, &taken.point) {
                 return Err(refusal);
@@ -5247,9 +5802,19 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         Some(Reported::Reached(reached)) if crate::rules::eleventh(state) => {
             reached::said(state, reached, &by)
         }
-        Some(Reported::HoldsNothing(_) | Reported::Reached(_)) | None => {
-            Err(malformed("what was reported"))
+        Some(Reported::Lost(lost)) if crate::rules::twelfth(state) => {
+            self::lost::said(state, &lost, &by)
         }
+        Some(Reported::Found(found)) if crate::rules::twelfth(state) => {
+            self::lost::found(state, &found, &by)
+        }
+        Some(
+            Reported::HoldsNothing(_)
+            | Reported::Reached(_)
+            | Reported::Lost(_)
+            | Reported::Found(_),
+        )
+        | None => Err(malformed("what was reported")),
     }
 }
 
@@ -5396,6 +5961,15 @@ fn read_through<'a>(capture: &'a proto::HeldCapture, layer: &'a str) -> &'a str 
     }
     layer
 }
+
+/// From the thirteenth rules, why a point fails whose machine's run ended,
+/// unseen by its worker, before the point was taken.
+const RUN_ENDED: &str = "its machine's run ended before the point was taken";
+
+/// From the thirteenth rules, why a point fails that its worker named as
+/// never to be taken: asked of a run that ended unseen, or agreed before the
+/// worker had seen the run after it, which it may be of.
+const NEVER_TAKEN: &str = "its worker never takes it: it was asked of its machine's run that ended, or agreed before the worker had seen the run that followed";
 
 /// Why a point fails whose disk can no longer be named: a disk of its
 /// machine was unplugged, or removed after that, before the worker took it.
@@ -5643,6 +6217,22 @@ fn in_doubt<'d>(
         })
 }
 
+/// From the [`crate::rules::DOUBT_HELD`] rules, why no machine is made from
+/// `point`: it is doubtful, as a point is once one of its disks is in
+/// doubt. Said as [`in_doubt`] says it, naming the point's first disk in
+/// doubt, else its first disk.
+fn point_in_doubt(state: &State, point: &str) -> Option<proto::DiskInDoubt> {
+    let known = state.table::<Points>().get(&String::from(point))?;
+    let disks = || known.disks.iter().map(|disk| disk.disk.as_str());
+    if let Some(doubted) = in_doubt(state, disks()) {
+        return Some(doubted);
+    }
+    known.doubtful.as_ref()?;
+    Some(proto::DiskInDoubt {
+        disk: disks().next().map(String::from).unwrap_or_default(),
+    })
+}
+
 /// A known point's state kept, its places sealed already.
 fn kept_sealed(state: &mut State, point: String) -> Applied {
     let judged = state
@@ -5788,6 +6378,7 @@ fn fail_frozen(state: &mut State, id: &str, why: &str) {
 /// A machine made from a point and waiting to start rests stopped, and says
 /// why, once that point has failed or is gone: nothing can start it from it.
 fn stop_unstartable(state: &mut State) {
+    let mut stopped = false;
     let starting: Vec<(String, String)> = state
         .table::<Machines>()
         .by_in_order::<crate::state::MachineStartingFrom>(..)
@@ -5830,6 +6421,12 @@ fn stop_unstartable(state: &mut State) {
                 at: None,
             },
         ));
+        stopped = true;
+    }
+    // From the fourteenth rules a machine stopped for want of its point
+    // leaves its worker: a drain that waited for it ends.
+    if stopped && crate::rules::fourteenth(state) {
+        settle_drains(state);
     }
 }
 
@@ -6157,6 +6754,7 @@ mod collect_tests;
 pub(crate) mod eleventh;
 #[cfg(test)]
 mod granted_set_tests;
+pub mod lost;
 
 mod holds_nothing;
 mod reached;
@@ -6171,6 +6769,10 @@ mod order_tests;
 #[cfg(test)]
 mod overlap_tests;
 mod place;
+/// What a worker is short of for a machine, as placement judges it: for the words a caller is told.
+pub use place::{
+    Reckoned, SHORTS_NAMED, Short, Under, reckon, short_of, short_of_whom, under_machine, why_short,
+};
 
 pub mod fabric;
 
@@ -6266,12 +6868,12 @@ pub(crate) mod unchanged;
 #[cfg(test)]
 mod unchanged_tests;
 mod waiting;
-pub use waiting::WAITING_AT_MOST;
+pub use waiting::{ATTEMPT_LASTS, WAITING_AT_MOST};
 mod whole;
 #[cfg(test)]
 mod whole_tests;
 
-pub use public::proof_name;
+pub use public::{proof_name, proving_left};
 
 pub use public::{Block, covers, dns_name, under};
 

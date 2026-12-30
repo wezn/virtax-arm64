@@ -103,9 +103,37 @@ pub struct ClusterConfig {
     /// Whether the cluster sends boxd its usage reports (`usage_reports = false` turns them off
     /// while a license allows it); written into every node's configuration as given
     pub usage_reports: Option<bool>,
+    /// Where the token endpoint that a registry names may be, for a registry the cluster keeps a
+    /// credential for: "own-domain" when not given, the registry's own host or another host of its
+    /// registrable domain; "any" takes whatever host the registry names, which lets a registry have
+    /// its credential sent where it chooses. Written into every node's configuration only as "any"
+    pub registry_token_hosts: Option<RegistryTokenHosts>,
     /// What the endpoints of the cluster's hosts in an EVPN fabric have in common (`[cluster.evpn]`),
     /// and what of the fabric no network may name
     pub evpn: Option<ClusterEvpn>,
+}
+
+/// Where a registry's token endpoint may be (`registry_token_hosts`): its own registrable domain,
+/// or any host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum RegistryTokenHosts {
+    OwnDomain,
+    Any,
+}
+
+impl TryFrom<String> for RegistryTokenHosts {
+    type Error = String;
+
+    fn try_from(said: String) -> Result<Self, Self::Error> {
+        match said.as_str() {
+            "own-domain" => Ok(Self::OwnDomain),
+            "any" => Ok(Self::Any),
+            _ => Err(format!(
+                "cluster.registry_token_hosts is {said:?}: it is \"own-domain\" (a registry's token endpoint in the registry's own registrable domain, as when it is left out) or \"any\" (any host the registry names)"
+            )),
+        }
+    }
 }
 
 /// `[cluster.evpn]`: the AS number and the links when every host has the same, said once, and the
@@ -310,7 +338,8 @@ pub struct WorkerNode {
     pub outside: Option<String>,
     /// Number of VMM processes started in advance on this worker (defaults to 2)
     pub spare: Option<u32>,
-    /// Memory overcommit ratio (`>= 1.0`, or `"disabled"`; defaults to `2.0`)
+    /// Memory overcommit ratio (`>= 1.0`, or `"disabled"`; when left out, `2.0` on a worker with `put_away` and `1.0`
+    /// on one without, as the worker decides)
     pub overcommit: Option<Overcommit>,
     /// Optional host-module swap file for cold guest memory pages (`{ file, size, keep? }`)
     pub put_away: Option<PutAway>,
@@ -694,6 +723,7 @@ impl ClusterSpec {
             telemetry.validate()?;
         }
 
+        check_host_services_apart(&self.cluster.host_services)?;
         check_control_count(self.control.len())?;
         check_move_still(self.cluster.move_still, self.cluster.move_still_at_most)?;
 
@@ -702,6 +732,7 @@ impl ClusterSpec {
             check_unique_name(&mut names, &node.name, "control")?;
             check_non_empty(&node.ssh, "control.ssh", &node.name)?;
             check_non_empty(&node.at, "control.at", &node.name)?;
+            check_carried(&node.at, &format!("control '{}''s at", node.name))?;
             let console = node.console_listen_addr()?;
             if let Some(api) = node.api_listen
                 && virtax_cluster::configuration::clash(api, console)
@@ -724,33 +755,18 @@ impl ClusterSpec {
             check_push_before_stop(&node.name, node.storage.push_before_stop_seconds)?;
             if let Some(outside) = &node.outside {
                 check_non_empty(outside, "worker.outside", &node.name)?;
-                if outside.chars().any(char::is_whitespace) {
-                    bail!(
-                        "worker '{}' outside interface {:?} cannot contain whitespace",
-                        node.name,
-                        outside
-                    );
-                }
+                check_carried(
+                    outside,
+                    &format!("worker '{}''s outside interface", node.name),
+                )?;
             }
             if let Some(scratch) = &node.scratch {
                 check_non_empty(scratch, "worker.scratch", &node.name)?;
-                if scratch.chars().any(char::is_whitespace) {
-                    bail!(
-                        "worker '{}' scratch path {:?} cannot contain whitespace",
-                        node.name,
-                        scratch
-                    );
-                }
+                check_carried(scratch, &format!("worker '{}''s scratch", node.name))?;
             }
             if let Some(vmm_assets) = &node.vmm_assets {
                 check_non_empty(vmm_assets, "worker.vmm_assets", &node.name)?;
-                if vmm_assets.chars().any(char::is_whitespace) {
-                    bail!(
-                        "worker '{}' vmm_assets path {:?} cannot contain whitespace",
-                        node.name,
-                        vmm_assets
-                    );
-                }
+                check_carried(vmm_assets, &format!("worker '{}''s vmm_assets", node.name))?;
             }
             if let Some(put_away) = &node.put_away {
                 let file = put_away.file.to_str().ok_or_else(|| {
@@ -957,13 +973,10 @@ impl ClusterSpec {
                 );
             }
             for card in &node.edge {
-                if card.is_empty() || card.chars().any(char::is_whitespace) {
-                    bail!(
-                        "ingress '{}' edge interface {:?} must be non-empty without whitespace",
-                        node.name,
-                        card
-                    );
+                if card.is_empty() {
+                    bail!("ingress '{}' edge interface must be non-empty", node.name);
                 }
+                check_carried(card, &format!("ingress '{}''s edge card", node.name))?;
             }
         }
 
@@ -1459,6 +1472,29 @@ fn check_push_before_stop(worker: &str, seconds: Option<u64>) -> Result<()> {
     }
 }
 
+/// Each host service runs as a system user of its own: two whose names
+/// would give one user are refused before any host is touched, in the words
+/// every node's start would say, by the one rule the worker makes its users by.
+fn check_host_services_apart(services: &[toml::Value]) -> Result<()> {
+    let mut users: BTreeMap<String, String> = BTreeMap::new();
+    for service in services {
+        let Some(name) = service.get("name").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        let user = virtax_cluster::configuration::host_service_user(name);
+        if let Some(first) = users.get(&user) {
+            return Err(virtax_cluster::configuration::SharedUser {
+                first: first.clone(),
+                second: name.to_owned(),
+                user,
+            }
+            .into());
+        }
+        users.insert(user, name.to_owned());
+    }
+    Ok(())
+}
+
 fn check_unique_name(names: &mut BTreeSet<String>, name: &str, role: &str) -> Result<()> {
     if name.trim().is_empty() {
         bail!("{role} node name cannot be empty");
@@ -1515,9 +1551,7 @@ pub fn parse_stretch(
     stretch: &str,
     pools: &BTreeMap<String, StoragePoolSpec>,
 ) -> Result<ResolvedStretch> {
-    if stretch.chars().any(char::is_whitespace) {
-        bail!("worker '{node}' stretch {stretch:?} cannot contain whitespace");
-    }
+    check_carried(stretch, &format!("worker '{node}''s stretch"))?;
     let Some((pool, rest)) = stretch.split_once(':') else {
         bail!(
             "worker '{node}' stretch {stretch:?} must have format POOL:FROM..TO (e.g. storage-1:0..512GiB) or POOL:FROM:TO"
@@ -1591,4 +1625,36 @@ fn parse_bytes(text: &str) -> Result<u64> {
     value
         .checked_mul(multiplier)
         .ok_or_else(|| anyhow::anyhow!("byte size {text:?} overflows u64"))
+}
+
+/// The first character of `value` that a unit's arguments cannot carry, in
+/// words. The installer writes a node's own arguments into one double-quoted
+/// value of the unit's environment file (VIRTAX_WORKER_ARGS and the like),
+/// which systemd splits at whitespace where ExecStart names it, and in which
+/// a double quote ends the value, a backslash escapes and a dollar sign is
+/// expanded: none of those, nor a control character, can be carried as it
+/// is.
+pub(crate) fn uncarried(value: &str) -> Option<String> {
+    value.chars().find_map(|character| match character {
+        ' ' => Some(String::from("a space")),
+        '\t' => Some(String::from("a tab")),
+        '\n' | '\r' => Some(String::from("a line's end")),
+        '"' => Some(String::from("a double quote")),
+        '\\' => Some(String::from("a backslash")),
+        '$' => Some(String::from("a dollar sign")),
+        other if other.is_whitespace() => Some(format!("the space {other:?}")),
+        other if other.is_control() => Some(format!("the control character {other:?}")),
+        _ => None,
+    })
+}
+
+/// Refuses `value`, said as `what` in the words, when a unit's arguments
+/// cannot carry it ([`uncarried`]).
+pub(crate) fn check_carried(value: &str, what: &str) -> Result<()> {
+    if let Some(said) = uncarried(value) {
+        bail!(
+            "{what} {value:?} holds {said}, which its unit's arguments cannot carry: give it without whitespace, double quotes, backslashes, dollar signs or control characters"
+        );
+    }
+    Ok(())
 }

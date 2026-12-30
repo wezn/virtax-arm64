@@ -1,6 +1,6 @@
 import { isIP } from "node:net";
 import * as grpc from "@grpc/grpc-js";
-import protobuf from "protobufjs";
+import { Root, Type } from "../internal/codec.js";
 import { dialWith, lookedUp, outsideNow, outsideWith, protos } from "../internal/wire.js";
 import { byReason, kebab, renamed } from "../internal/failures.js";
 
@@ -14,20 +14,7 @@ export interface Fake {
   close(): Promise<void>;
 }
 
-const statusRoot = protobuf.Root.fromJSON({
-  nested: {
-    google: {
-      nested: {
-        rpc: {
-          nested: {
-            Status: { fields: { code: { type: "int32", id: 1 }, message: { type: "string", id: 2 }, details: { rule: "repeated", type: "Any", id: 3 } } },
-            Any: { fields: { type_url: { type: "string", id: 1 }, value: { type: "bytes", id: 2 } } },
-          },
-        },
-      },
-    },
-  },
-});
+const statusRoot = new Root("status");
 
 const codes = {
   invalid: grpc.status.INVALID_ARGUMENT,
@@ -53,7 +40,7 @@ export class Failed extends Error {
     const type = this.type ?? detailFor(this.reason);
     if (type === undefined) return Object.assign(new Error(this.reason), { code: codes[this.cls], details: this.reason, metadata });
     const { root } = protos();
-    let detail: protobuf.Type | undefined;
+    let detail: Type | undefined;
     try {
       detail = lookedUp(root, type);
     } catch {
@@ -78,16 +65,10 @@ function detailFor(reason: string): string | undefined {
   const code = byReason[reason];
   if (code === undefined) return undefined;
   const found: string[] = [];
-  const walk = (namespace: protobuf.NamespaceBase) => {
-    for (const nested of namespace.nestedArray) {
-      if (nested instanceof protobuf.Type) {
-        const name = nested.name;
-        if ((renamed[name] ?? (name === "NoSuchSshKey" ? "no-such-ssh-key" : kebab(name))) === code) found.push(nested.fullName.slice(1));
-      }
-      if (nested instanceof protobuf.Namespace) walk(nested);
-    }
-  };
-  walk(protos().root);
+  for (const nested of protos().root.typesArray) {
+    const name = nested.name;
+    if ((renamed[name] ?? (name === "NoSuchSshKey" ? "no-such-ssh-key" : kebab(name))) === code) found.push(nested.fullName.slice(1));
+  }
   return found.sort((a, b) => Number(b.startsWith("virtax.control.")) - Number(a.startsWith("virtax.control.")))[0];
 }
 

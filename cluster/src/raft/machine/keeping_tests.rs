@@ -21,6 +21,7 @@ fn built(node: &str) -> proto::Change {
             build: String::from("b"),
             applies: Some(FIFTH),
             size: None,
+            of_itself: false,
         })),
     }
 }
@@ -171,6 +172,52 @@ async fn a_node_killed_between_applying_and_keeping_starts_from_the_keep_and_app
     assert!(
         *machine.kept.state == applied(&changes),
         "and ends where the node was"
+    );
+}
+
+/// A reader is handed each version before it is kept, and a node killed
+/// while its keeper lags starts again on no less than it handed: it applies
+/// the log to the committed entry, which openraft keeps before it applies
+/// one, before its first version is handed. So a row a reader saw never
+/// looks gone after a crash (the worker lets go of a point kept as never
+/// taken once the point is gone from its view).
+#[tokio::test]
+async fn a_node_killed_while_its_keeper_lags_starts_on_what_its_readers_were_handed() {
+    let (changes, raised) = changes();
+    let all = entries(&changes);
+    let directory = tempfile::tempdir().expect("a directory");
+    let (log, mut machine) = opened(directory.path(), &changes).await;
+    applying(&mut machine, &all[..raised]).await;
+    machine.keep().expect("the raise is kept");
+    machine
+        .keeping
+        .as_ref()
+        .expect("kept by rows from the raise")
+        .stall();
+    applying(&mut machine, &all[raised..]).await;
+    let handed = machine.shared().current();
+    assert_eq!(handed.at, Position(changes.len() as u64));
+    machine.keeping.as_mut().expect("still kept by rows").kill();
+    machine.on_disk = machine.kept.applied;
+    drop(machine);
+    drop(log);
+
+    let mut log = Log::open(&directory.path().join("log")).expect("the log opens again");
+    // As openraft does before it applies an entry (`save_committed`, then
+    // apply), and `applying` here goes around it.
+    let last = all.last().map(|entry| entry.log_id).expect("entries");
+    log.save_committed(Some(last)).await.expect("committed");
+    let machine = Machine::open_applying(&directory.path().join("state.sqlite"), &mut log, FIFTH)
+        .await
+        .expect("the state opens again");
+    let first = machine.shared().current();
+    assert_eq!(
+        first.at, handed.at,
+        "the first version is at the handed one's position"
+    );
+    assert!(
+        *first.state == *handed.state,
+        "and is the state its readers were handed"
     );
 }
 

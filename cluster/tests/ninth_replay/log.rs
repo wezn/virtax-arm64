@@ -172,6 +172,7 @@ impl Ninth {
             build: String::from(build),
             applies: Some(proto::Applies { from: 5, to }),
             size: None,
+            of_itself: false,
         }));
         self.capacity(name, address, disk);
     }
@@ -435,10 +436,12 @@ impl Ninth {
                 build: String::from("build9"),
                 applies: Some(proto::Applies { from: 5, to: 9 }),
                 size: None,
+                of_itself: false,
             }));
         }
         self.raised = self.changes.len();
         self.push(C::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 9,
             judged: Vec::new(),
         }));

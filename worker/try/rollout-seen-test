@@ -1,0 +1,40 @@
+#!/bin/bash
+# Tests where rollout's look at a worker reads the assets its vmms saw (seen_caches, newest_seen), on this
+# computer: the cache the worker names with --vmm-assets, the worker's disk (/var/lib/virtax/vmm-assets, where
+# builds from then keep them) and tmpfs (/run/virtax/assets, builds before), each once; and the newest .seen
+# pointer among the caches given, whichever holds it, none when none has one.
+#
+# usage: rollout-seen-test [ROLLOUT]     prints one line per case, then PASS or FAIL
+#
+# shellcheck disable=SC2016,SC2034 # each case's check is a string run by eval, which reads the variables there
+set -uo pipefail
+tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
+here=$(mktemp -d)
+trap 'rm -rf "$here"' EXIT
+failed=0
+result() { if eval "$2"; then echo "ok: $1"; else echo "FAIL: $1"; failed=1; fi; }
+
+eval "$(sed -n '/^seen_caches() {/,/^}/p;/^newest_seen() {/,/^}/p' "$tool")"
+declare -F seen_caches newest_seen >/dev/null || { echo "FAIL: rollout has no seen_caches or newest_seen"; exit 1; }
+
+# shellcheck disable=SC2317 # called by seen_caches
+systemctl() { [ -z "${NAMED:-}" ] || echo "{ path=/node/bin/virtax-worker ; argv[]=/node/bin/virtax-worker --vmm-assets $NAMED --library abc ; ignore_errors=no }"; }
+caches=$(NAMED="" seen_caches worker-9 | tr '\n' ' ')
+result "with none named: the worker's disk, then tmpfs" '[ "$caches" = "/var/lib/virtax/vmm-assets /run/virtax/assets " ]'
+caches=$(NAMED=/srv/assets seen_caches worker-9 | tr '\n' ' ')
+result "the cache the worker names comes first" '[ "$caches" = "/srv/assets /var/lib/virtax/vmm-assets /run/virtax/assets " ]'
+caches=$(NAMED=/var/lib/virtax/vmm-assets seen_caches worker-9 | tr '\n' ' ')
+result "each cache once" '[ "$caches" = "/var/lib/virtax/vmm-assets /run/virtax/assets " ]'
+
+disk=$here/vmm-assets tmpfs=$here/assets
+mkdir -p "$disk" "$tmpfs"
+result "no pointer in any cache gives none" '[ -z "$(newest_seen "$disk" "$tmpfs" "$here/none")" ]'
+echo old-image > "$tmpfs/aaaa.seen" && touch -d '2 hours ago' "$tmpfs/aaaa.seen"
+echo new-image > "$disk/bbbb.seen" && touch -d '1 minute ago' "$disk/bbbb.seen"
+result "the newest pointer is found in the worker's disk" '[ "$(newest_seen "$disk" "$tmpfs")" = "$disk/bbbb.seen" ]'
+touch "$tmpfs/aaaa.seen"
+result "and in tmpfs, when it is newest there" '[ "$(newest_seen "$disk" "$tmpfs")" = "$tmpfs/aaaa.seen" ]'
+mkdir -p "$here/with space" && echo x > "$here/with space/cccc.seen"
+result "a cache whose path has a space" '[ "$(newest_seen "$disk" "$here/with space")" = "$here/with space/cccc.seen" ]'
+
+if [ $failed = 0 ]; then echo PASS; else echo FAIL; exit 1; fi

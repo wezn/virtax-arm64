@@ -15,7 +15,7 @@ use virtax_storage::vhost::Room;
 
 use crate::{
     Credentials, EmptyError, FinishError, ImageDigest, ImageError, ImageName, ImageSays, Public,
-    Reach, Sink, UrlError, convert_for, empty, finish, from_url,
+    Reach, Sink, UrlError, convert_at_most, empty, finish, from_url,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -35,6 +35,28 @@ pub enum Source {
     Url {
         url: String,
     },
+}
+
+/// How many times its size a disk's image may unpack to in all: every byte
+/// of its layers read, decompressed and held to their diff ids, written or
+/// not (what lies past a tar's end, files whited out after). Past it the
+/// disk fails, saying so: a layer that unpacks for ever holds no worker's
+/// image making.
+pub const UNPACKED_MOST_TIMES: u64 = 16;
+
+/// The least size of a disk made from an image. While a disk's size is still
+/// being found from its image (it is 0), its layers unpack to at most
+/// [`UNPACKED_MOST_TIMES`] this.
+pub const LEAST_IMAGE_DISK: u64 = 10 << 30;
+
+/// The most the layers of an image may unpack to for a disk of `size`, or
+/// of `least` while its size is still being found.
+fn unpacked_most(size: u64, least: u64) -> u64 {
+    match size {
+        0 => least,
+        size => size,
+    }
+    .saturating_mul(UNPACKED_MOST_TIMES)
 }
 
 /// A URL said without its query, which may carry a secret.
@@ -199,19 +221,10 @@ pub fn make(
         hooks: Arc::clone(&hooks),
     });
     let _made_here = MadeHere::begin(layer);
-    let engine = Arc::new(Engine::new(EngineConfig {
-        node: making.node.clone(),
-        local: scratch.path().join("engine"),
-        pools: making.pools.clone(),
-        chunk: engine::CHUNK,
-        segment: engine::SEGMENT,
-        cluster: Arc::clone(&cluster) as Arc<dyn engine::Cluster>,
-        pieces: engine::PIECES,
-    })?);
-    // The pools are this program's, shared by every make at once, and each
-    // engine made puts its own holder on them: the one put here answers for
-    // every layer being made on this node, so that a make's put refused
-    // after another make began is answered as its own.
+    // The pools are this program's, shared by every make at once: the holder
+    // put on them answers for every layer being made on this node, so that a
+    // make's put refused while another make goes on is answered as its own.
+    // It is put before the engine, which puts none of its own.
     for (name, pool) in making.pools {
         let (cluster, node, name) = (Arc::clone(&cluster), making.node.clone(), name.clone());
         pool.held_by(Arc::new(move |at| {
@@ -224,6 +237,15 @@ pub fn make(
             )
         }));
     }
+    let engine = Arc::new(Engine::new_over_held_pools(EngineConfig {
+        node: making.node.clone(),
+        local: scratch.path().join("engine"),
+        pools: making.pools.clone(),
+        chunk: engine::CHUNK,
+        segment: engine::SEGMENT,
+        cluster: Arc::clone(&cluster) as Arc<dyn engine::Cluster>,
+        pieces: engine::PIECES,
+    })?);
     let watching = ended_when_not_wanted(&engine, &hooks);
     let imported = engine.import(layer, &path);
     let watched = watching.done();
@@ -415,7 +437,7 @@ fn written_while_wanted(
     let mut waited = false;
     let (mut times, mut since) = (0, None);
     loop {
-        match write(source, making, path) {
+        match write(source, making, path, LEAST_IMAGE_DISK) {
             Err(error) if passing(&error) => {
                 times += 1;
                 let since = *since.get_or_insert_with(std::time::SystemTime::now);
@@ -452,10 +474,13 @@ fn written_while_wanted(
     }
 }
 
-fn write(
+/// Writes the disk `source` makes at `path`; a disk still being sized from
+/// its image unpacks as one of `least`.
+pub(crate) fn write(
     source: &Source,
     making: &Making<'_>,
     path: &Path,
+    least: u64,
 ) -> Result<(Option<ImageSays>, u64), MakeError> {
     let public = making.public;
     let file = File::create_new(path).map_err(MakeError::Scratch)?;
@@ -475,12 +500,14 @@ fn write(
             architecture,
         } => {
             let reach = Reach::Public(public.clone());
-            let converted = convert_for(
+            let converted = convert_at_most(
                 image,
                 digest,
                 credentials.as_ref(),
                 &reach,
                 *architecture,
+                path.parent().unwrap_or(path),
+                unpacked_most(*size, least),
                 &mut kept,
             )?;
             drop(kept);
@@ -528,10 +555,10 @@ static MADE_HERE: std::sync::Mutex<std::collections::BTreeMap<LayerName, usize>>
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// A layer marked as being made here while its make goes on.
-struct MadeHere(LayerName);
+pub(crate) struct MadeHere(LayerName);
 
 impl MadeHere {
-    fn begin(layer: &LayerName) -> Self {
+    pub(crate) fn begin(layer: &LayerName) -> Self {
         MADE_HERE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

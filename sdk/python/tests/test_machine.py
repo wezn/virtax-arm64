@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 from datetime import timedelta
 
 import pytest
@@ -78,8 +79,6 @@ def test_create_refuses_what_it_cannot_send(control: str) -> None:
             client.machine.create(virtax.FromPoint(point="pnt_x", disk="dsk_x"), cpus=2)
         with pytest.raises(TypeError, match="efi"):
             client.machine.create(virtax.FromEfi(disk="dsk_x"), command=["x"])
-        with pytest.raises(TypeError, match=r"devices\[0\]\.name"):
-            client.machine.create(start, devices=[virtax.BlockDevice(disk="dsk_y")])
 
 
 def test_efi(control: str) -> None:
@@ -270,3 +269,53 @@ def test_asyncio(control: str) -> None:
                 raise AssertionError("not refused")
 
     asyncio.run(run())
+
+
+def test_a_machine_of_more_than_64_processors_is_refused_and_nothing_is_made(control: str) -> None:
+    with virtax.Client(control, proof="vk_test") as client:
+        before = len(client.machine.list())
+        for options in ({"cpus": 65}, {"cpus": 1, "most": virtax.MostGiven(cpus=128)}):
+            with pytest.raises(virtax.Invalid) as refused:
+                made(client, **options)
+            asked = options.get("cpus") if "most" not in options else 128
+            assert refused.value.failure == virtax.TooManyProcessors(cpus=asked), refused.value.failure  # type: ignore[arg-type]
+        assert len(client.machine.list()) == before
+        assert made(client, cpus=1, most=virtax.MostGiven(cpus=64)).shape.most is not None
+
+
+def test_a_device_given_no_name_takes_a_name_no_other_device_has(control: str) -> None:
+    """A device given no name where a machine is made takes the next free name of its kind among the names the caller
+    gave the others and those given before it, in either order, blocks as nets."""
+    with virtax.Client(control, proof="vk_test") as client:
+        network = client.network.create().id
+
+        def names(machine: virtax.Placed) -> builtins.list[str | None]:
+            return [one.name for one in machine.shape.devices if isinstance(one, virtax.NetDevice)]
+
+        named, unnamed = virtax.NetDevice(network=network, name="net1"), virtax.NetDevice(network=network)
+        assert names(made(client, devices=[named, unnamed])) == ["net1", "net0"]
+        given = virtax.NetDevice(network=network, name="net0")
+        assert names(made(client, devices=[unnamed, given])) == ["net1", "net0"]
+        assert names(made(client, devices=[unnamed, unnamed])) == ["net0", "net1"]
+        disk, other = client.disk.create(virtax.GiB).id, client.disk.create(virtax.GiB).id
+
+        def blocks(machine: virtax.Placed) -> builtins.list[str | None]:
+            return [
+                one.name for one in machine.shape.devices if isinstance(one, virtax.BlockDevice) and one.name != "boot"
+            ]
+
+        # Blocks are named as nets are: the rule is kind-blind.
+        unnamed_block = virtax.BlockDevice(disk=disk)
+        named_block = virtax.BlockDevice(disk=other, name="block1")
+        assert blocks(made(client, devices=[named_block, unnamed_block])) == ["block1", "block0"]
+
+
+def test_a_machine_from_a_point_whose_net_was_given_no_name_takes_one_given_no_name(control: str) -> None:
+    """A machine from a point lines its devices up with the point's by name: a net given no name is net0 there as it
+    was on the machine the point was taken of, and nothing of the point is read for it."""
+    with virtax.Client(control, proof="vk_test") as client:
+        network = client.network.create().id
+        source = made(client, devices=[virtax.NetDevice(network=network)])
+        point = client.machine.capture(source, wait=True)
+        resumed = client.machine.create(client.image.point(point.id), devices=[virtax.NetDevice(network=network)])
+        assert [one.name for one in resumed.shape.devices if isinstance(one, virtax.NetDevice)] == ["net0"]

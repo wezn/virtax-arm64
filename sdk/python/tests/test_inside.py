@@ -324,3 +324,35 @@ def test_an_asyncio_send_waits_on_flow_control_and_a_blocking_one_does_not() -> 
     for _ in range(256):
         queued.send(b"x" * virtax.MiB)
     queued.end()
+
+
+def test_a_join_again_types_the_end_again_when_it_was_typed() -> None:
+    """A command whose input was ended is given its end again by a join, after what it had not read: an end still on
+    its way when the call broke is lost, and the command would wait for it. On its own input always, for an end it
+    has already is let fall; on a terminal only when it had not read all that was typed, as an end there is a key."""
+    from virtax._async.inside import AsyncCommand, _Kept
+    from virtax._proto.virtax.control import inside_pb2
+
+    piped = _Kept()
+    piped.keep(b"12345678")
+    assert not piped.ends_again(8), "an input not ended is not ended by a join"
+    piped.ended = True
+    assert piped.ends_again(8) and piped.ends_again(3), "on its own input, the end is typed again always"
+    terminal = _Kept(terminal=True)
+    terminal.keep(b"ls\n")
+    terminal.ended = True
+    assert terminal.ends_again(1), "on a terminal, when something typed was not read"
+    assert not terminal.ends_again(3), "on a terminal, not when all was read: a second end is a key a shell takes"
+
+    sent: list[inside_pb2.Typed] = []
+
+    class Call:
+        async def send(self, message: inside_pb2.ExecRequest) -> None:
+            sent.append(message.typed)
+
+    command = AsyncCommand(Call(), lambda t: inside_pb2.ExecRequest(typed=t))  # type: ignore[arg-type]
+    assert asyncio.run(command._type_again(b"5678", True)) == 4
+    assert [one.WhichOneof("typed") for one in sent] == ["bytes", "end"], sent
+    sent.clear()
+    asyncio.run(command._type_again(b"5678", False))
+    assert [one.WhichOneof("typed") for one in sent] == ["bytes"]

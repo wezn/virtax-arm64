@@ -43,15 +43,30 @@ async fn control_node_kek(
     .expect("the configuration reads");
     let node = virtax_cluster::Node::Control(common.controls[0].clone());
     let keep = keep.join("ctl-0");
-    let cluster = Arc::new(
-        match applies {
+    // A node opened again on the keep a node just stopped had waits until that
+    // one has let its store go (its last task ended), as long as it takes,
+    // within OPENED_AGAIN: the store is Locked until then.
+    let opening = std::time::Instant::now();
+    let cluster = Arc::new(loop {
+        let started = match applies {
             Some(applies) => {
-                virtax_cluster::Cluster::start_applying(node, common, &keep, applies).await
+                virtax_cluster::Cluster::start_applying(
+                    node.clone(),
+                    common.clone(),
+                    &keep,
+                    applies,
+                )
+                .await
             }
-            None => virtax_cluster::Cluster::start(node, common, &keep).await,
+            None => virtax_cluster::Cluster::start(node.clone(), common.clone(), &keep).await,
+        };
+        match started {
+            Err(error) if locked(&error) && opening.elapsed() < OPENED_AGAIN => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            started => break started.expect("the node starts"),
         }
-        .expect("the node starts"),
-    );
+    });
     tokio::time::timeout(Duration::from_secs(20), async {
         while !cluster.is_leader() {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -60,6 +75,24 @@ async fn control_node_kek(
     .await
     .expect("it leads");
     cluster
+}
+
+/// How long a node opened again on a keep waits for the node before it to
+/// have let the keep's store go.
+const OPENED_AGAIN: Duration = Duration::from_secs(60);
+
+/// Whether a start was refused because the keep's store is still held: by a
+/// node on it that stopped and has not yet let it go.
+fn locked(error: &virtax_cluster::Unstarted) -> bool {
+    let virtax_cluster::Unstarted::Raft(
+        virtax_cluster::raft::Unstarted::State(io) | virtax_cluster::raft::Unstarted::Log(io),
+    ) = error
+    else {
+        return false;
+    };
+    io.get_ref()
+        .and_then(|inner| inner.downcast_ref::<fjall::Error>())
+        .is_some_and(|inner| matches!(inner, fjall::Error::Locked))
 }
 
 fn pair(name: &str) -> (String, String) {
@@ -175,7 +208,11 @@ async fn a_raise_over_2500_certificates_is_agreed_and_each_has_its_pair_after_it
     let state = api.state();
     assert!(!virtax_cluster::rules::eleventh(&state), "at the tenth");
     let judged = api.judged_at_the_raise(&state, 11);
-    let raise = RaiseRules { to: 11, judged };
+    let raise = RaiseRules {
+        controls: Vec::new(),
+        to: 11,
+        judged,
+    };
     assert!(
         raise.judged.len() < MANY,
         "the raise carries only what its budget takes: {}",
@@ -272,7 +309,11 @@ async fn a_set_made_before_the_raise_and_applied_after_it_ends_showing_its_pair(
     tokio::spawn(super::judge_again(api.clone(), stop.clone()));
     let judged = api.judged_at_the_raise(&api.state(), 11);
     let _: Noted = api
-        .propose(Change::RaiseRules(RaiseRules { to: 11, judged }))
+        .propose(Change::RaiseRules(RaiseRules {
+            controls: Vec::new(),
+            to: 11,
+            judged,
+        }))
         .await
         .expect("the raise is agreed");
     until_shown(&api, &[("crt_0".to_owned(), first[0].clone())]).await;
@@ -312,7 +353,11 @@ async fn a_raise_by_a_node_without_the_kek_leaves_every_certificate_to_be_judged
             "a node without the kek judges nothing: {judged:?}"
         );
         let _: Noted = api
-            .propose(Change::RaiseRules(RaiseRules { to: 11, judged }))
+            .propose(Change::RaiseRules(RaiseRules {
+                controls: Vec::new(),
+                to: 11,
+                judged,
+            }))
             .await
             .expect("the raise is agreed");
         assert!(virtax_cluster::rules::eleventh(&api.state()));
@@ -386,9 +431,101 @@ async fn a_chain_past_the_budget_is_said_too_long_and_the_rest_are_judged() {
         "what was read of it is taken"
     );
     assert!(
-        api.judged_again(&state).is_empty(),
+        api.judged_again(&state, &mut super::Read::default())
+            .is_empty(),
         "nothing is left to judge"
     );
     stop.cancel();
+    cluster.stop().await;
+}
+
+/// The pass hashes a secret again only when its store changed: while the
+/// store is the very row its last try read, the digest it had stands (here
+/// one put in its place, so that a reuse shows); once a set changes the
+/// store, every secret of it is hashed anew, and only the certificate whose
+/// secret the set changed is judged again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_did_not_change_is_not_hashed_again() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let cluster = control_node(keep.path(), None).await;
+    let api = Api::new(Arc::clone(&cluster));
+    let hosts: Vec<String> = (0..3).map(|n| format!("h{n}.example.com")).collect();
+    let stop = tokio_util::sync::CancellationToken::new();
+    tokio::spawn(super::judge_again(api.clone(), stop.clone()));
+    let chains = certificates(&api, &hosts).await;
+    let wanted: Vec<(String, String)> = chains
+        .into_iter()
+        .enumerate()
+        .map(|(n, chain)| (format!("crt_{n}"), chain))
+        .collect();
+    until_shown(&api, &wanted).await;
+    stop.cancel();
+    let mut read = super::Read::default();
+    let state = api.state();
+    assert!(
+        api.judged_again(&state, &mut read).is_empty(),
+        "every read is current"
+    );
+    assert_eq!(read.digests.len(), 6, "each secret's digest is kept");
+    let unlike = |read: &mut super::Read| {
+        for digest in read.digests.values_mut() {
+            *digest = vec![0; 32];
+        }
+    };
+    unlike(&mut read);
+    assert_eq!(
+        api.judged_again(&state, &mut read).len(),
+        3,
+        "an unchanged store's digests are those kept, not hashed again"
+    );
+    let (_, key) = pair("h0.example.com");
+    let _: virtax_machine::proto::SecretStore = api
+        .propose(set(&api, "key-0", &key, Vec::new()))
+        .await
+        .expect("the key is set");
+    unlike(&mut read);
+    let judged = api.judged_again(&api.state(), &mut read);
+    assert_eq!(
+        judged
+            .iter()
+            .map(|one| one.certificate.as_str())
+            .collect::<Vec<_>>(),
+        ["crt_0"],
+        "a changed store is hashed anew"
+    );
+    cluster.stop().await;
+}
+
+/// A control node that does not lead keeps nothing of what the pass read:
+/// here one of two control nodes, alone, which never leads, given a reading
+/// as a leader that lost its lead would have it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_does_not_lead_keeps_nothing_the_pass_read() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let keep = tempfile::tempdir().expect("a directory");
+    let [_, b, c, _] = virtax_program::testing::loopback().octets();
+    let (one, other) = (
+        std::net::Ipv4Addr::new(127, b, c, 1),
+        std::net::Ipv4Addr::new(127, b, c, 2),
+    );
+    let common: virtax_cluster::Common = toml::from_str(&format!(
+        "controls = [{{ name = \"ctl-0\", at = \"{one}\" }}, {{ name = \"ctl-1\", at = \"{other}\" }}]\nkek = \"kek\"\nnode_key = \"node\""
+    ))
+    .expect("the configuration reads");
+    let node = virtax_cluster::Node::Control(common.controls[0].clone());
+    let cluster = Arc::new(
+        virtax_cluster::Cluster::start(node, common, &keep.path().join("ctl-0"))
+            .await
+            .expect("the node starts"),
+    );
+    assert!(!cluster.is_leader(), "one of two does not lead alone");
+    let api = Api::new(Arc::clone(&cluster));
+    let mut read = super::Read {
+        before: Some(api.state()),
+        digests: [(("sto_1".to_owned(), "cert-0".to_owned()), vec![0; 32])].into(),
+    };
+    super::try_again(&api, &mut read).await;
+    assert!(read.before.is_none(), "no state is held");
+    assert!(read.digests.is_empty(), "no digest is kept");
     cluster.stop().await;
 }

@@ -32,7 +32,7 @@ async fn starts_refuses_a_call_without_the_node_key_and_stops() {
     .unwrap();
     let mut running = Running::start(
         env!("CARGO_BIN_EXE_virtax-ingress"),
-        &["--config", config.to_str().unwrap()],
+        &["--config", config.to_str().unwrap(), "--without-network"],
     );
 
     let mut replica = ReplicaClient::new(

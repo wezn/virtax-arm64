@@ -414,6 +414,53 @@ fn what_its_machines_are_given_may_be_more_than_the_worker_has_up_to_the_ratio()
     no_room(make(&mut state, 1).remove(0));
 }
 
+/// A worker that says a lower ratio than it said before, as one without
+/// `put_away` that runs a build whose ratio is 1 unless given: no machine it
+/// was given is moved or stopped, and a new one is refused, its short naming
+/// what it has given and what it may give.
+#[test]
+fn a_worker_whose_ratio_falls_keeps_its_machines_and_takes_no_new_one() {
+    let mut state = one_worker(Some(proto::overcommit::Most::Times(2.0)));
+    let made = make(&mut state, 20);
+    assert!(
+        made.iter()
+            .all(|outcome| matches!(outcome, Outcome::Done(_))),
+        "20 GiB given on 10 GiB, at the ratio of 2"
+    );
+    let placed = |state: &State| -> Vec<(String, Option<String>, i32)> {
+        state
+            .table::<Machines>()
+            .in_order()
+            .map(|machine| (machine.id.clone(), machine.on.clone(), machine.phase))
+            .collect()
+    };
+    let before = placed(&state);
+    overcommit(&mut state, "w", proto::overcommit::Most::Times(1.0));
+    assert_eq!(
+        placed(&state),
+        before,
+        "every machine stays where it is, as it is"
+    );
+    assert_eq!(super::place::given_to(&state, "w"), 20 << 30);
+    no_room(make(&mut state, 1).remove(0));
+    let member = state
+        .table::<Members>()
+        .get(&String::from("w"))
+        .cloned()
+        .expect("the worker");
+    assert_eq!(
+        super::place::short_of(&state, "w", &member, 1, 1 << 30, &place::Under::Nothing),
+        Some(super::place::Short::MayGive {
+            given: 20 << 30,
+            total: 10 << 30,
+            times: 1.0,
+            needs: 1 << 30,
+            point: 0,
+            under: 0,
+        })
+    );
+}
+
 #[test]
 fn with_the_ratio_disabled_only_the_memory_in_use_keeps_a_machine_out() {
     let mut state = one_worker(Some(proto::overcommit::Most::Disabled(true)));
@@ -592,16 +639,18 @@ fn of_workers_with_the_same_room_the_pick_is_the_one_that_joined_first_and_a_rej
         cpus: 1,
         memory: 1 << 30,
         reach: place::Reach::Anywhere,
+        under: place::Under::Nothing,
+        memo: None,
     };
     assert_eq!(
-        place::pick(&state, need, None, place::MadeFrom::NOTHING)
+        place::pick(&state, &need, None, place::MadeFrom::NOTHING)
             .ok()
             .as_deref(),
         Some("wb"),
         "the first joined, not the lowest name"
     );
     assert_eq!(
-        place::pick(&state, need, Some("wb"), place::MadeFrom::NOTHING)
+        place::pick(&state, &need, Some("wb"), place::MadeFrom::NOTHING)
             .ok()
             .as_deref(),
         Some("wc")
@@ -618,7 +667,7 @@ fn of_workers_with_the_same_room_the_pick_is_the_one_that_joined_first_and_a_rej
     }
     worker(&mut state, "wb", 8, 16 << 30);
     assert_eq!(
-        place::pick(&state, need, None, place::MadeFrom::NOTHING)
+        place::pick(&state, &need, None, place::MadeFrom::NOTHING)
             .ok()
             .as_deref(),
         Some("wc"),
@@ -763,5 +812,313 @@ fn a_move_a_drain_asked_for_is_refused_from_the_fifth_rules_unless_the_machine_i
             let placed: proto::Placed = done(apply(&mut state, asked_by_a_drain("m1", "small")));
             assert_eq!(placed.moving.as_deref(), Some("big"));
         }
+    }
+}
+
+/// Issue 2423: what `place::short_of` says a worker is short of is what
+/// keeps placement off it, case by case: none exactly where `place::check`
+/// takes the machine; its processors, the memory free on it, or the memory
+/// it may still give under its overcommit where it does not.
+#[test]
+fn what_a_worker_is_short_of_is_what_keeps_placement_off_it() {
+    const GIB: u64 = 1 << 30;
+    let mut state = cluster();
+    worker(&mut state, "w2", 4, 8 * GIB);
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Capacity(proto::Capacity {
+            node: String::from("w2"),
+            cpus: 4,
+            memory_total: 8 * GIB,
+            memory_in_use: Some(GIB),
+            ..Default::default()
+        })),
+    ));
+    for n in 0..12 {
+        disk(&mut state, &format!("d{n}"));
+        done::<proto::Placed>(apply(
+            &mut state,
+            bare_machine(&format!("m{n}"), &format!("d{n}"), "w2"),
+        ));
+    }
+    let given = place::given_to(&state, "w2");
+    assert_eq!(given, 12 * GIB, "the twelve machines are given");
+    let member = state
+        .table::<Members>()
+        .get(&String::from("w2"))
+        .cloned()
+        .expect("w2 is a member");
+    let mut kinds = std::collections::BTreeSet::new();
+    for cpus in [2, 4, 6] {
+        for more in [1, 4, 5, 6, 7, 8].map(|gib| gib * GIB) {
+            let need = place::Need {
+                cpus,
+                memory: more,
+                reach: place::Reach::default(),
+                needs: None,
+                under: place::Under::Nothing,
+                memo: None,
+            };
+            let takes = place::check(&state, "w2", &need).is_ok();
+            let short = place::short_of(&state, "w2", &member, cpus, more, &place::Under::Nothing);
+            assert_eq!(
+                short.is_none(),
+                takes,
+                "{cpus} processors, {more} bytes: {short:?}"
+            );
+            if let Some(short) = short {
+                kinds.insert(match short {
+                    place::Short::Processors { has, needs } => {
+                        assert_eq!((has, needs), (4, cpus));
+                        "processors"
+                    }
+                    place::Short::Memory {
+                        free, total, needs, ..
+                    } => {
+                        assert_eq!((free, total, needs), (7 * GIB, 8 * GIB, more));
+                        "memory"
+                    }
+                    place::Short::PutAway { .. } => "put away",
+                    place::Short::MayGive {
+                        given: so_far,
+                        total,
+                        times,
+                        needs,
+                        ..
+                    } => {
+                        assert_eq!((so_far, total, needs), (given, 8 * GIB, more));
+                        assert!((times - 2.0).abs() < f64::EPSILON, "the default overcommit");
+                        "may give"
+                    }
+                });
+            }
+        }
+    }
+    assert_eq!(kinds.len(), 3, "each kind of short is met: {kinds:?}");
+}
+
+/// Each ask of a grid on `worker`: `short_of` is none exactly where
+/// `place::check` takes the machine. The kinds of short met.
+fn short_agrees_with_check(
+    state: &State,
+    worker: &str,
+    cpus: &[u32],
+    more: &[u64],
+) -> std::collections::BTreeSet<&'static str> {
+    let member = state
+        .table::<Members>()
+        .get(&String::from(worker))
+        .cloned()
+        .expect("the worker is a member");
+    let mut kinds = std::collections::BTreeSet::new();
+    for &cpus in cpus {
+        for &more in more {
+            let need = place::Need {
+                cpus,
+                memory: more,
+                reach: place::Reach::default(),
+                needs: None,
+                under: place::Under::Nothing,
+                memo: None,
+            };
+            let takes = place::check(state, worker, &need).is_ok();
+            let short = place::short_of(state, worker, &member, cpus, more, &place::Under::Nothing);
+            assert_eq!(
+                short.is_none(),
+                takes,
+                "{worker}: {cpus} processors, {more} bytes: {short:?}"
+            );
+            if let Some(short) = short {
+                kinds.insert(match short {
+                    place::Short::Processors { .. } => "processors",
+                    place::Short::Memory { .. } => "memory",
+                    place::Short::PutAway { .. } => "put away",
+                    place::Short::MayGive { .. } => "may give",
+                });
+            }
+        }
+    }
+    kinds
+}
+
+/// The two edges of `takes` the first test does not reach: a worker that has
+/// said no memory total is short of processors alone, whatever the memory;
+/// and one whose overcommit is disabled is never short of what it may give,
+/// only of what is free.
+#[test]
+fn what_a_worker_is_short_of_holds_at_takes_edges() {
+    const GIB: u64 = 1 << 30;
+    let mut state = cluster();
+    worker(&mut state, "w2", 4, 8 * GIB);
+    let mut no_total = state
+        .table::<Members>()
+        .get(&String::from("w2"))
+        .cloned()
+        .expect("w2 is a member");
+    no_total.memory_total = None;
+    no_total.memory_in_use = None;
+    let Ok(_) = state.put::<Members>(no_total);
+    let kinds = short_agrees_with_check(&state, "w2", &[2, 4, 6], &[GIB, 64 * GIB, 1 << 50]);
+    assert_eq!(kinds.into_iter().collect::<Vec<_>>(), ["processors"]);
+
+    let mut state = cluster();
+    worker(&mut state, "w3", 4, 8 * GIB);
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Capacity(proto::Capacity {
+            node: String::from("w3"),
+            cpus: 4,
+            memory_total: 8 * GIB,
+            memory_in_use: Some(GIB),
+            ..Default::default()
+        })),
+    ));
+    overcommit(&mut state, "w3", proto::overcommit::Most::Disabled(true));
+    for n in 0..12 {
+        disk(&mut state, &format!("d{n}"));
+        done::<proto::Placed>(apply(
+            &mut state,
+            bare_machine(&format!("m{n}"), &format!("d{n}"), "w3"),
+        ));
+    }
+    assert_eq!(
+        place::given_to(&state, "w3"),
+        12 * GIB,
+        "more given than its memory"
+    );
+    let kinds = short_agrees_with_check(
+        &state,
+        "w3",
+        &[2, 4, 6],
+        &[1, 4, 5, 6, 7, 8].map(|gib| gib * GIB),
+    );
+    assert_eq!(
+        kinds.into_iter().collect::<Vec<_>>(),
+        ["memory", "processors"]
+    );
+}
+
+/// A state at `rules` with one worker, "w", of `total` bytes that puts
+/// memory away, with `in_use` of it in use, a put-away file of `file`, an
+/// overcommit of 4 so that its ratio holds nothing back here, and, when it
+/// says it, `kept` of its memory that it lets its machines hold.
+fn putting_away(rules: u32, total: u64, in_use: u64, file: u64, kept: Option<u64>) -> State {
+    let mut state = State::from(proto::State {
+        rules,
+        ..Default::default()
+    });
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Join(proto::JoinNode {
+            name: String::from("w"),
+            at: String::from("10.0.0.9"),
+            kind: proto::NodeKind::Worker as i32,
+            applies: Some(crate::APPLIES),
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
+        })),
+    ));
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Capacity(proto::Capacity {
+            node: String::from("w"),
+            cpus: 64,
+            memory_total: total,
+            memory_in_use: Some(in_use),
+            memory_put_away: Some(0),
+            put_away_room: Some(file),
+            overcommit: Some(proto::Overcommit {
+                most: Some(proto::overcommit::Most::Times(4.0)),
+            }),
+            memory_kept: kept,
+            ..Default::default()
+        })),
+    ));
+    state
+}
+
+/// How many machines of `memory` bytes "w" of `state` takes, placed one by
+/// one, and what the record says of the next one.
+fn taken_one_by_one(mut state: State, memory: u64) -> (u32, Option<String>) {
+    let mut placed = 0;
+    loop {
+        let member = crate::state::members::member_at(&state, 0).clone();
+        if place::short_of(&state, "w", &member, 1, memory, &place::Under::Nothing).is_some() {
+            break;
+        }
+        placed += 1;
+        let Ok(_) = state.put::<Machines>(proto::Placed {
+            id: format!("m{placed}"),
+            shape: Some(virtax_machine::proto::Shape {
+                cpus: 1,
+                memory,
+                ..Default::default()
+            }),
+            on: Some(String::from("w")),
+            phase: Phase::Running as i32,
+            wanted: Phase::Running as i32,
+            ..Default::default()
+        });
+        assert!(placed <= 64, "never more than fits");
+    }
+    let words = place::short_of_whom(&state, Some("w"), None, 1, memory, &place::Under::Nothing);
+    (placed, words)
+}
+
+const GIB: u64 = 1 << 30;
+
+/// From the fourteenth rules a worker that puts memory away is not asked to
+/// have a machine's whole memory free: what it gave, with the machine, must
+/// fit in what it lets its machines hold and its put-away file together,
+/// its ratio counted as before. The issue's own figures: machines may hold
+/// 3.8 GiB, with a file of 8 GiB, and machines of 2 GiB: five fit, and the
+/// sixth is refused, saying why.
+#[test]
+fn from_the_fourteenth_rules_a_worker_that_puts_memory_away_takes_what_fits_with_its_file() {
+    let state = putting_away(14, 38 * GIB / 10, GIB / 2, 8 * GIB, Some(38 * GIB / 10));
+    assert_eq!(
+        taken_one_by_one(state, 2 * GIB),
+        (
+            5,
+            Some(String::from(
+                "w has no room for it: it lacks memory with its put-away file"
+            ))
+        ),
+        "five of 2 GiB fit in 3.8 GiB and 8 GiB, and the sixth is refused, saying why"
+    );
+}
+
+/// The part of the memory counted is what the worker lets its machines
+/// hold, never the host's whole: on a host of 512 GiB that keeps 100 GiB for
+/// its machines and has no room to put more away, two machines of 50 GiB
+/// fit, not ten.
+#[test]
+fn from_the_fourteenth_rules_what_counts_is_the_memory_a_worker_lets_its_machines_hold() {
+    let state = putting_away(14, 512 * GIB, GIB, 0, Some(100 * GIB));
+    assert_eq!(taken_one_by_one(state, 50 * GIB).0, 2);
+}
+
+/// Below the fourteenth rules, and from them while the worker has not said
+/// what it lets its machines hold, a worker that puts memory away is asked
+/// to have the machine's whole memory free, as it reports it: with 0.5 GiB
+/// free it takes no machine of 2 GiB, which from the fourteenth, its keep
+/// said, it takes, its file having room.
+#[test]
+fn below_the_fourteenth_rules_a_worker_that_puts_memory_away_is_asked_its_free_memory() {
+    for (rules, kept, takes) in [
+        (13, Some(38 * GIB / 10), false),
+        (14, None, false),
+        (14, Some(38 * GIB / 10), true),
+    ] {
+        let state = putting_away(rules, 38 * GIB / 10, 33 * GIB / 10, 8 * GIB, kept);
+        let member = crate::state::members::member_at(&state, 0).clone();
+        let short = place::short_of(&state, "w", &member, 1, 2 * GIB, &place::Under::Nothing);
+        assert_eq!(
+            short.is_none(),
+            takes,
+            "at rules {rules}, keep {kept:?}: {short:?}"
+        );
     }
 }

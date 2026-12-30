@@ -101,6 +101,7 @@ fn made(seed: u64) -> (Vec<proto::Change>, usize) {
     let raised = log.len();
     log.push(proto::Change {
         change: Some(Change::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 10,
             judged: Vec::new(),
         })),

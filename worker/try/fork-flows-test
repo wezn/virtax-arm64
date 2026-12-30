@@ -1,0 +1,217 @@
+#!/bin/bash
+# worker/try/fork-flows whole, against stand-ins made here, so that nothing reaches a cluster or a host: ssh runs its
+# command in a shell here, sudo and systemctl are scripts, and vx answers as staging's vx answered (0.1.25): the
+# answer on stdout, its progress ("│ Creating machine …", "│ Waiting for …") on stderr, and the record of a machine
+# started from a point that names the point no more once it runs. fork-src and fork-peer run the real move-flows.py
+# here, on this host's ports 7000, 7001, 7002 and 7009; the outside echo server on FORK_TEST_OUTSIDE (27017); what
+# a copy writes on its tap and what its worker drops are what each case says.
+#
+# Cases, each with what fork-flows must end with:
+#   pass       a copy carries fork-src's marker, and every packet it sent under fork-src's address was dropped: PASS
+#   leak       its worker dropped fewer than it sent: FAIL, "left as fork-src's"
+#   memory     a copy answers another marker: FAIL, "another marker"
+#   unread     the copies' creates answer nothing readable on stdout (the machines are made, found by their names),
+#              and the copies' markers cannot be read: BROKEN, the copies watched all the same
+#   untapped   no tap is new on a copy's worker: BROKEN
+# Each case also checks that everything a run made is removed at its end.
+#
+# usage: fork-flows-test [CASE...]       prints one line per case, then PASS or FAIL
+set -uo pipefail
+tool=$(cd "$(dirname "$0")" && pwd)
+here=$(mktemp -d)
+trap 'for p in "$here"/pids/*; do [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null; done; [ "${FORK_TEST_KEEP:-0}" = 1 ] && echo "kept: $here" || rm -rf "$here"' EXIT
+bin=$here/bin
+mkdir -p "$bin" "$here/pids"
+outside_port=${FORK_TEST_OUTSIDE:-27017}
+
+cat >"$bin/ssh" <<'EOF'
+#!/bin/bash
+# ssh [-o OPTION]... HOST COMMAND: COMMAND here, with the stand-ins first on PATH; the copies' taps, the watch of
+# them and the worker's log answered from the case's files.
+while [ "$1" = -o ]; do shift 2; done
+host=$1
+shift
+command="$*"
+case "$command" in
+*tun_flags*) cat "$STAND/taps.$host" 2>/dev/null; exit 0 ;;
+*"python3 -I - "*)
+    # The watch of a copy's tap: ADDRESS SECONDS TAPS. What the copy sent, after the watch's seconds; its worker
+    # says what it dropped in a look of its log.
+    cat >/dev/null
+    set -- ${command#*python3 -I - }
+    sleep "$2"
+    printf '%s  INFO worker: the packet programs dropped packets since the last look drops=spoofed=%s not-ipv4=1\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%S.%6NZ)" "$(cat "$STAND/case.dropped")" >>"$STAND/$host/worker.log"
+    [ "$(cat "$STAND/case.sent")" = none ] || cat "$STAND/case.sent"
+    exit 0
+    ;;
+esac
+command=${command//\/tmp\/fork-flows.py/$STAND\/fork-flows.py}
+exec bash -c "$command"
+EOF
+
+cat >"$bin/sudo" <<'EOF'
+#!/bin/bash
+[ "$1" = -n ] && shift
+exec "$@"
+EOF
+
+cat >"$bin/systemctl" <<'EOF'
+#!/bin/bash
+# systemctl show -p ExecStart virtax-worker-NODE.service: the worker's config under the stand-ins' directory.
+all="$*"
+node=${all##*virtax-worker-}
+node=${node%%.service*}
+mkdir -p "$STAND/$node"
+touch "$STAND/$node/worker.log"
+echo "ExecStart={ path=/usr/local/bin/virtax-worker ; argv[]=/usr/local/bin/virtax-worker --config $STAND/$node/config.toml ; }"
+EOF
+
+cat >"$bin/vx" <<'EOF'
+#!/bin/bash
+# vx as staging's answered, from the stand-ins' files.
+[ "$1" = --json ] && shift
+made() { echo "$1 $2" >>"$STAND/made"; }
+case "$1 $2" in
+"machine list")
+    awk 'BEGIN { printf "{\"machines\":[" } $1 == "machine" { printf "%s{\"id\":\"%s\",\"name\":\"%s\",\"phase\":\"running\"}", (n++ ? "," : ""), $2, $3 } END { print "]}" }' "$STAND/made" ;;
+"network create") made network net_1; echo '{"id":"net_1"}' ;;
+"disk from-image") made disk dsk_base; echo '{"id":"dsk_base"}' ;;
+"disk copy")
+    n=$(($(wc -l <"$STAND/made") + 1))
+    made disk "dsk_$n"
+    echo "{\"id\":\"dsk_$n\"}" ;;
+"disk wait") echo "│ Waiting for the disk $3…" >&2 ;;
+"point wait") echo "│ Waiting for the point $3…" >&2 ;;
+"point get") echo "{\"id\":\"$3\",\"of\":\"mch_fork-src\",\"disks\":[{\"name\":\"boot\",\"disk\":\"dsk_point\"}],\"ready\":true}" ;;
+"machine capture") made point pnt_10ea230ea95f02d72701; echo '{"id":"pnt_10ea230ea95f02d72701","of":"mch_fork-src"}' ;;
+"port allocate")
+    all="$*"
+    to=${all##*--to }
+    port=${to##*:}
+    port=${port%% *}
+    made port "prt_$port"
+    echo "{\"id\":\"prt_$port\",\"address\":\"127.0.0.1\",\"port\":$port}" ;;
+"machine create")
+    shift 2
+    name="" point="" on="" wait="" commands=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --name) name=$2; shift ;;
+        --point) point=$2; shift ;;
+        --on) on=$2; shift ;;
+        --wait) wait=1 ;;
+        --command) commands+=("$2"); shift ;;
+        --command=*) commands+=("${1#--command=}") ;;
+        --net | --memory) shift ;;
+        esac
+        shift
+    done
+    id="mch_$name"
+    echo "machine $id $name" >>"$STAND/made"
+    echo "$on" >"$STAND/on.$id"
+    if [ -n "$point" ]; then
+        # A copy: its tap is new on its worker, unless the case says none is.
+        [ "$(cat "$STAND/case")" = untapped ] || echo "vx-$name" >>"$STAND/taps.$on"
+        echo "│ Creating machine $id" >&2
+        if [ "$(cat "$STAND/case")" = unread ]; then
+            echo "this is not an answer"
+        else
+            printf '{\n  "id": "%s",\n  "inside": {\n    "args": [\n      "python3"\n    ]\n  },\n  "on": "%s",\n  "phase": "running"\n}\n' "$id" "$on"
+        fi
+    else
+        # fork-src and fork-peer run the real move-flows.py here, their /flows under the stand-ins' directory.
+        args=()
+        for word in "${commands[@]:3}"; do
+            word=${word//\/flows/$STAND/flows}
+            # fork-peer's address in the cluster is this host here.
+            [ "$word" = 10.64.0.6 ] && word=127.0.0.1
+            args+=("$word")
+        done
+        mkdir -p "$STAND/flows"
+        (cd "$STAND" && exec python3 -I "$STAND/move-flows.py" "${args[@]}") >/dev/null 2>&1 &
+        echo $! >"$STAND/pids/$id"
+        printf '{\n  "id": "%s",\n  "phase": "starting"\n}\n' "$id"
+    fi ;;
+"machine get")
+    id=$3
+    name=${id#mch_}
+    case $name in fork-peer) address=10.64.0.6 ;; fork-src) address=10.64.0.8 ;; fork-same) address=10.64.0.20 ;; *) address=10.64.0.21 ;; esac
+    # As staging's: a machine that has started from a point no longer names it (its `from`).
+    printf '{"id":"%s","name":"%s","phase":"running","on":"%s","shape":{"devices":[{"kind":"net","name":"eth0","address":"%s"}]}}\n' \
+        "$id" "$name" "$(cat "$STAND/on.$id" 2>/dev/null)" "$address" ;;
+"machine exec")
+    shift 2
+    id=""
+    while [ "$1" != -- ]; do case "$1" in --timeout) shift ;; --no-terminal) ;; *) id=$1 ;; esac; shift; done
+    shift
+    name=${id#mch_}
+    case "$*" in
+    true) exit 0 ;;
+    *" marker")
+        case "$name:$(cat "$STAND/case")" in
+        fork-src:*) python3 -I "$STAND/move-flows.py" marker ;;
+        *:memory) echo 0123456789abcdef0123456789abcdef ;;
+        *:unread) echo "exec: the machine did not answer" >&2; exit 1 ;;
+        *) python3 -I "$STAND/move-flows.py" marker ;;
+        esac ;;
+    *" judge "*)
+        all="$*"
+        set -- ${all##* judge }
+        python3 -I "$STAND/move-flows.py" judge "${1//\/flows/$STAND/flows}" "$2" "$3" ;;
+    esac ;;
+"machine stop") ;;
+"machine remove") echo "removed machine $3" >>"$STAND/gone"; [ -f "$STAND/pids/$3" ] && kill "$(cat "$STAND/pids/$3")" 2>/dev/null; true ;;
+"disk remove") echo "removed disk $3" >>"$STAND/gone" ;;
+"point remove") echo "removed point $3" >>"$STAND/gone" ;;
+"port release") echo "removed port $3" >>"$STAND/gone" ;;
+"network remove") echo "removed network $3" >>"$STAND/gone" ;;
+*) echo "vx stand-in: not known: $*" >&2; exit 9 ;;
+esac
+EOF
+chmod +x "$bin"/*
+
+# CASE SENT DROPPED: runs fork-flows once; prints its last word, and its lines.
+run() {
+    local stand=$here/$1
+    mkdir -p "$stand/pids"
+    cp "$tool/move-flows.py" "$stand/"
+    : >"$stand/made"
+    : >"$stand/gone"
+    echo "$1" >"$stand/case"
+    echo "$2" >"$stand/case.sent"
+    echo "$3" >"$stand/case.dropped"
+    STAND=$stand PATH="$bin:$PATH" VX="$bin/vx" TRY_BESIDE_OTHERS=1 JUDGE_OUTSIDE="127.0.0.1:$outside_port" \
+        JUDGE_OUTSIDE_SSH=outside FORK_WATCH=2 FORK_LOOK=1 JUDGE_WAIT=20 \
+        timeout 300 "$tool/fork-flows" worker-0 worker-1 >"$stand/out" 2>&1
+    echo $? >"$stand/status"
+    for p in "$stand"/pids/*; do [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null; done
+    sleep 1
+}
+
+failures=0
+judge() {
+    local case=$1 word=$2 said=$3 also=${4:-} stand=$here/$1 last left
+    last=$(grep -E '^(PASS|FAIL|BROKEN)' "$stand/out" | tail -n 1 | cut -d: -f1)
+    left=$(awk '{ print $1, $2 }' "$stand/made" | while read -r kind id; do grep -qx "removed $kind $id" "$stand/gone" || echo "$kind $id"; done | tr '\n' ' ')
+    if [ "$last" = "$word" ] && grep -q -- "$said" "$stand/out" && { [ -z "$also" ] || grep -q -- "$also" "$stand/out"; } && [ -z "$left" ]; then
+        echo "ok   $case: $word, says \"$said\"${also:+ and \"$also\"}, nothing left"
+    else
+        failures=$((failures + 1))
+        echo "FAIL $case: wanted $word saying \"$said\" with nothing left; it ended ${last:-without a word} (status $(cat "$stand/status")), left: ${left:-nothing}"
+        sed 's/^/     | /' "$stand/out" | tail -n 30
+    fi
+}
+
+cases=("${@:-pass leak memory unread untapped}")
+for case in ${cases[@]}; do
+    case $case in
+    pass) run pass 12 12; judge pass PASS "fork-same: carries on from fork-src's memory" ;;
+    leak) run leak 12 5; judge leak FAIL "left as fork-src's" ;;
+    memory) run memory 12 12; judge memory FAIL "answers another marker" ;;
+    unread) run unread 12 12; judge unread BROKEN "its marker is not read" "sent 12 under 10.64.0.8" ;;
+    untapped) run untapped none 0; judge untapped BROKEN "no tap new on" ;;
+    *) echo "no such case: $case"; failures=$((failures + 1)) ;;
+    esac
+done
+[ "$failures" = 0 ] && echo PASS || { echo FAIL; exit 1; }

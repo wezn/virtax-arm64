@@ -14,6 +14,7 @@ pub enum Reason {
     UnknownSource = reason::UNKNOWN_SOURCE,
     Rewriting = reason::REWRITING,
     Wrapping = reason::WRAPPING,
+    MachinesAddressFromOutside = reason::MACHINES_ADDRESS_FROM_OUTSIDE,
 }
 
 pub struct Outcome {

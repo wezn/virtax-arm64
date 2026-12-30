@@ -38,7 +38,7 @@ fn a_worker_with_invalid_telemetry_refuses_to_start_and_says_why() {
     let config = directory.path().join("node.toml");
     std::fs::write(
         &config,
-        "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"w\"\nat = \"10.0.0.2\"\n",
+        "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\nnode_key = \"node\"\n\n[own]\nname = \"w\"\nat = \"10.0.0.2\"\n",
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_virtax-worker"))

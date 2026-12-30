@@ -62,6 +62,7 @@ fn with(open: &str, segments: Vec<proto::Segment>) -> State {
             segments,
         ),
         vec![proto::Volume {
+            lost: None,
             captures: Vec::new(),
             name: String::from("d1"),
             size: 1 << 30,
@@ -204,6 +205,7 @@ fn a_named_place_of_another_layer_stays_that_layers_and_the_report_frees_nothing
     assert!(
         state
             .put::<crate::state::Volumes>(proto::Volume {
+                lost: None,
                 captures: Vec::new(),
                 name: String::from("d2"),
                 size: 1 << 30,
@@ -280,6 +282,7 @@ fn a_live_layer_written_by_two_workers_in_turn_is_sealed_whole_when_the_second_n
             vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
         ),
         vec![proto::Volume {
+            lost: None,
             captures: Vec::new(),
             name: String::from("d1"),
             size: 1 << 30,
@@ -442,6 +445,7 @@ fn point_with(segments: Vec<proto::Segment>) -> State {
     crate::apply::state_of(
         crate::state::points::holding(proto::State::default(), [point], []).with_places(segments),
         vec![proto::Volume {
+            lost: None,
             captures: Vec::new(),
             name: String::from("d2"),
             size: 1 << 30,
@@ -550,6 +554,7 @@ fn a_whole_naming_hundreds_of_places_among_thousands_of_segments_seals_as_a_smal
     assert!(
         state
             .put::<crate::state::Volumes>(proto::Volume {
+                lost: None,
                 captures: Vec::new(),
                 name: String::from("d2"),
                 size: 1 << 30,

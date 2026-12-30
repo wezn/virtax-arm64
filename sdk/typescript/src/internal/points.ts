@@ -2,7 +2,7 @@ import type { Cancel, Described, DiskId, Matching, NodeName, Ref } from "../comm
 import type { Machine } from "../machine.js";
 import type { Point, Points } from "../point.js";
 import { VirtaxError } from "../errors.js";
-import { describing, described, matching, needsOut, pinnedOut, present, ref } from "./convert.js";
+import { describing, described, matching, needsOut, pinnedOut, present, ref, time } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import { shapeOut } from "./machines.js";
 import type { Wire } from "./wire.js";
@@ -24,6 +24,7 @@ export function pointOut(wire: W): Point {
     ...(present(wire, "doubtful") && wire["doubtful"] !== "" ? { doubtful: wire["doubtful"] } : {}),
     needs: needsOut(wire["needs"]),
     ...pinnedOut(wire),
+    made: time(wire["made"]),
     kind: shape.kind,
   } as Point;
 }

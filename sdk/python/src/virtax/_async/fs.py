@@ -129,8 +129,9 @@ class AsyncFs:
     async def remove(
         self, machine: MachineRef, path: Path, *, recursive: bool | None = None, user: str | None = None
     ) -> builtins.bytes:
-        """Removes a file or a symlink inside the machine, or, with `recursive`, a directory and everything in it.
-        Answers the path removed."""
+        """Removes a file or a symlink inside the machine, or an empty directory; with `recursive`, a directory and
+        everything in it. Without `recursive` a directory with anything in it is refused as NotEmpty. Answers the path
+        removed."""
         request = fs_pb2.RemoveRequest(machine=ref(machine, "machine"), path=_path("path", path))
         if recursive is not None:
             request.recursive = _given.flag("recursive", recursive)

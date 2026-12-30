@@ -58,8 +58,18 @@ pub const LISTED_BEFORE_THE_CUT: usize = 150;
 /// more than was asked, as an init that is not one might.
 pub const MORE_THAN_ASKED: &str = ".more-than-asked";
 
+/// A file in the fake init's root that makes it a build from before
+/// `Forget` (UNIMPLEMENTED); each time it is asked, a line is put in
+/// FORGET_ASKED.
+pub const BEFORE_FORGET: &str = ".before-forget";
+
+/// The file in the fake init's root where it puts a line for each Forget it
+/// is asked, the name asked for, or `unknown` when it is of a build before.
+pub const FORGET_ASKED: &str = ".forget-asked";
+
 pub async fn start(address: IpAddr, root: PathBuf) -> SocketAddr {
     let before_open = root.join(BEFORE_OPEN);
+    let forgetting = root.clone();
     let init = Backend::fake(root).init(&MachineId::from("m1"));
     let inside = TcpListener::bind(SocketAddr::new(address, 0))
         .await
@@ -67,7 +77,10 @@ pub async fn start(address: IpAddr, root: PathBuf) -> SocketAddr {
     let init_at = inside.local_addr().unwrap();
     tokio::spawn(
         Server::builder()
-            .add_service(wire::init_server::InitServer::new(FakeInit(init.clone())))
+            .add_service(wire::init_server::InitServer::new(FakeInit(
+                init.clone(),
+                forgetting,
+            )))
             .add_service(wire_files::files_server::FilesServer::new(FakeFiles(
                 init.files(None),
                 before_open,
@@ -192,7 +205,19 @@ impl worker::reach_server::Reach for FakeWorker {
     }
 }
 
-struct FakeInit(Init);
+struct FakeInit(Init, PathBuf);
+
+impl FakeInit {
+    fn asked_to_forget(&self, line: &str) {
+        use std::io::Write;
+        let mut asked = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.1.join(FORGET_ASKED))
+            .expect("the fake init's root takes a file");
+        writeln!(asked, "{line}").expect("the line is written");
+    }
+}
 
 fn exec_status(failed: ExecFailed) -> Status {
     match failed {
@@ -235,6 +260,7 @@ fn pipe<M: Send + 'static>(
                     let chunk = wire::Chunk {
                         bytes: buffer[..read].to_vec(),
                         ended: false,
+                        cut: false,
                     };
                     if answer.send(Ok(chunk)).await.is_err() {
                         return;
@@ -259,6 +285,29 @@ fn place(place: Option<wire::Place>) -> Result<Place, Status> {
 
 #[tonic::async_trait]
 impl wire::init_server::Init for FakeInit {
+    async fn forget(
+        &self,
+        request: Request<wire::ForgetRequest>,
+    ) -> Result<Response<wire::ForgetAnswer>, Status> {
+        if self.1.join(BEFORE_FORGET).exists() {
+            self.asked_to_forget("unknown");
+            return Err(Status::unimplemented("no such method"));
+        }
+        let name = request.into_inner().exec;
+        self.asked_to_forget(&name);
+        match self.0.forget(&name).await {
+            virtax_ingress::gateway::inside::Forgot::Forgotten => {
+                Ok(Response::new(wire::ForgetAnswer { forgotten: true }))
+            }
+            virtax_ingress::gateway::inside::Forgot::Runs => {
+                Ok(Response::new(wire::ForgetAnswer { forgotten: false }))
+            }
+            _ => Err(Status::not_found(
+                "no command of that name is kept in the machine",
+            )),
+        }
+    }
+
     async fn exec(
         &self,
         request: Request<Streaming<wire::ExecRequest>>,
@@ -436,7 +485,8 @@ fn file_status(failed: FileFailed) -> Status {
         | FileFailed::NotRegular(_)
         | FileFailed::Busy(_)
         | FileFailed::CrossDevice(_)
-        | FileFailed::ReadOnly(_) => Status::failed_precondition(reason),
+        | FileFailed::ReadOnly(_)
+        | FileFailed::NoNewFile(_) => Status::failed_precondition(reason),
         FileFailed::Loop(_)
         | FileFailed::TooLong(_)
         | FileFailed::BadPath
@@ -593,7 +643,13 @@ impl wire_files::files_server::Files for FakeFiles {
             }
         });
         self.0
-            .write(first.path, first.mode, first.size, bytes)
+            .write(
+                first.path,
+                first.mode,
+                first.size,
+                first.new.unwrap_or(false),
+                bytes,
+            )
             .await
             .map(|written| Response::new(entry(written)))
             .map_err(file_status)

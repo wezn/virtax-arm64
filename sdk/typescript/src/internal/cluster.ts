@@ -8,9 +8,12 @@ import { VirtaxError } from "../errors.js";
 import { architectureOut, describing, interruptControllerOut, described, matching, present, ref, time, timestamp, word } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import { jsonOut, phaseOut, secretRefOut, type Machines$ } from "./machines.js";
-import { untilCut, type Wire } from "./wire.js";
+import { beside, readAgain, untilCut, type Wire } from "./wire.js";
 
 type W = Record<string, any>;
+
+/** How often a drain's wait reads the worker beside the events, as a machine's wait reads the machine. */
+const readEvery = 3_000;
 
 function appliesOut(wire: W | undefined): Applies | undefined {
   return wire ? { from: wire["from"] ?? 0, to: wire["to"] ?? 0 } : undefined;
@@ -118,22 +121,33 @@ export class Nodes$ implements Nodes {
   async drain(node: NodeName, options: { wait?: boolean } & Cancel = {}): Promise<Node> {
     const draining = memberOut(await this.wire.unary("Cluster", "Drain", { node }, options));
     if (options.wait === false || draining.membership === "drained") return draining;
-    // Followed until the worker is drained: a wait given up ends with the reason it was given up for, never as if the
-    // worker were drained, and events that end under the wait are followed again a moment later.
+    // Followed until the worker is drained, or serves again because someone has meanwhile undrained it: a wait given
+    // up ends with the reason it was given up for, never as if the worker were drained, and events that end under the
+    // wait are followed again a moment later. Beside the events the worker is read every few seconds, as a machine's
+    // wait reads the machine. A read that shows it serving ends the wait only once one has shown it draining: before,
+    // it may be answered by a control node that has not applied the drain yet.
+    let seenDraining = false;
+    const ended = (now: Node): boolean => {
+      if (now.membership === "drained" || (now.membership === "serving" && seenDraining)) return true;
+      seenDraining ||= now.membership === "draining";
+      return false;
+    };
     for (;;) {
       const stop = new AbortController();
       const signal = options.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal;
       const events = this.wire.stream("Cluster", "Events", { node, follow: true }, { signal });
       try {
-        const now = await this.get(node);
-        if (now.membership === "drained") return now;
-        for await (const event of untilCut(events, options.signal)) {
-          const out = eventOut(event);
-          if (out?.what === "node-membership" && out.node === node && out.to === "drained") break;
+        let now = await this.get(node);
+        if (ended(now)) return now;
+        for await (const event of beside(untilCut(events, options.signal), readEvery, stop)) {
+          if (event !== readAgain) {
+            const out = eventOut(event);
+            if (out?.what !== "node-membership" || out.node !== node) continue;
+          }
+          now = await this.get(node);
+          if (ended(now)) return now;
         }
         if (options.signal?.aborted) throw options.signal.reason;
-        const after = await this.get(node);
-        if (after.membership === "drained") return after;
       } finally {
         stop.abort();
       }

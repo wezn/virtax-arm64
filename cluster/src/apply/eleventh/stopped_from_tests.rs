@@ -42,6 +42,7 @@ fn a_machine_stopped_with_a_from_that_names_no_point_keeps_none_at_the_raise() {
     at_the_raise(
         &mut state,
         &crate::proto::RaiseRules {
+            controls: Vec::new(),
             to: 11,
             judged: Vec::new(),
         },

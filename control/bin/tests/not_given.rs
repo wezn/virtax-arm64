@@ -2090,6 +2090,72 @@ async fn a_join_under_a_name_longer_than_a_name_in_dns_is_refused_in_words() {
     assert_eq!((detail.length, detail.most), (254, 253));
 }
 
+/// A worker joins at an IPv4 address alone: the packet path to its
+/// machines is IPv4. An ingress node may be at a host name, and so may a
+/// control node.
+#[tokio::test]
+async fn a_worker_joins_at_an_ipv4_address_and_at_nothing_else() {
+    use cluster::cluster_client::ClusterClient;
+    let bench = bench().await;
+    let mut cs = ClusterClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    for at in ["worker-9.example", "2001:db8::9", "10.0.0.9:7400"] {
+        let refused = cs
+            .join(cluster::JoinRequest {
+                node: Some(cl::Learner {
+                    kind: Some(cl::learner::Kind::Worker(cl::Worker {
+                        name: s("w-9"),
+                        at: s(at),
+                    })),
+                }),
+                applies: None,
+            })
+            .await
+            .expect_err("a worker at no IPv4 address is refused");
+        assert_eq!(refused.code(), Code::InvalidArgument, "{at}");
+        assert!(
+            refused
+                .message()
+                .starts_with("a worker joins at an IPv4 address"),
+            "{at}: {}",
+            refused.message()
+        );
+        let detail: cl::WorkerNotAtAnIpv4Address =
+            virtax_program::failure_detail(&refused, "virtax.cluster.WorkerNotAtAnIpv4Address")
+                .expect("the refusal says the address");
+        assert_eq!(detail.at, at);
+    }
+    let ingress = cs
+        .join(cluster::JoinRequest {
+            node: Some(cl::Learner {
+                kind: Some(cl::learner::Kind::Ingress(cl::Ingress {
+                    name: s("in-9"),
+                    at: s("ingress-9.example"),
+                })),
+            }),
+            applies: Some(virtax_cluster::APPLIES),
+        })
+        .await;
+    assert!(
+        ingress.is_ok(),
+        "an ingress node at a host name joins: {ingress:?}"
+    );
+    let worker = cs
+        .join(cluster::JoinRequest {
+            node: Some(cl::Learner {
+                kind: Some(cl::learner::Kind::Worker(cl::Worker {
+                    name: s("w-9"),
+                    at: s("10.0.0.9"),
+                })),
+            }),
+            applies: Some(virtax_cluster::APPLIES),
+        })
+        .await;
+    assert!(
+        worker.is_ok(),
+        "a worker at an IPv4 address joins: {worker:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_join_under_a_control_node_s_name_is_refused_in_words() {
     use cluster::cluster_client::ClusterClient;

@@ -52,6 +52,24 @@ impl Api {
         self.cluster.repository().merged()
     }
 
+    /// Waits until this node's copy holds every change agreed before this was
+    /// asked, as far as the leader says the cluster has agreed. Only a leader
+    /// whose build does not answer that (Unimplemented) is not waited for:
+    /// until the roll is through, what is read is this node's copy as it is.
+    /// Anything else that leaves it unknown is NoLeader, and nothing is read.
+    pub async fn caught_up(&self) -> Result<(), Status> {
+        let at = match self.cluster.agreed_up_to().await {
+            Ok(at) => at,
+            Err(status) if status.code() == tonic::Code::Unimplemented => return Ok(()),
+            Err(_) => return Err(failure::no_leader()),
+        };
+        self.cluster
+            .repository()
+            .reached(at)
+            .await
+            .map_err(|held| Status::unavailable(held.to_string()))
+    }
+
     pub async fn propose<A: Message + Default>(&self, change: change::Change) -> Result<A, Status> {
         self.propose_at(change).await.map(|(_, answer)| answer)
     }
@@ -61,6 +79,22 @@ impl Api {
         &self,
         change: change::Change,
     ) -> Result<(virtax_cluster::Position, A), Status> {
+        self.proposed_at(change).await.map_err(Unproposed::status)
+    }
+
+    /// As [`Api::propose`], saying of a change not answered done whether
+    /// the cluster may still take it.
+    pub async fn propose_known<A: Message + Default>(
+        &self,
+        change: change::Change,
+    ) -> Result<A, Unproposed> {
+        self.proposed_at(change).await.map(|(_, answer)| answer)
+    }
+
+    async fn proposed_at<A: Message + Default>(
+        &self,
+        change: change::Change,
+    ) -> Result<(virtax_cluster::Position, A), Unproposed> {
         let (at, outcome) = self
             .cluster
             .proposer()
@@ -68,19 +102,50 @@ impl Api {
                 change: Some(change),
             })
             .await
-            .map_err(|error| failure::not_proposed(&error))?;
+            .map_err(|error| {
+                let status = failure::not_proposed(&error);
+                match error {
+                    virtax_cluster::NotProposed::Unknown(_) => Unproposed::Unknown(status),
+                    virtax_cluster::NotProposed::NoLeader
+                    | virtax_cluster::NotProposed::TooLarge { .. }
+                    | virtax_cluster::NotProposed::KeyTooLong { .. } => Unproposed::Not(status),
+                }
+            })?;
+        // Agreed from here on: whatever follows, the change is made.
         self.cluster
             .repository()
             .reached(at)
             .await
-            .map_err(|held| Status::unavailable(held.to_string()))?;
+            .map_err(|held| Unproposed::Unknown(Status::unavailable(held.to_string())))?;
         match outcome {
             Some(Outcome::Done(answer)) => answer
                 .decode::<A>()
                 .map(|answer| (at, answer))
-                .map_err(|error| Status::internal(error.to_string())),
-            Some(Outcome::Refused(refusal)) => Err(failure::of_refusal(refusal)),
-            None => Err(Status::internal("the change was agreed without an answer")),
+                .map_err(|error| Unproposed::Unknown(Status::internal(error.to_string()))),
+            Some(Outcome::Refused(refusal)) => Err(Unproposed::Not(failure::of_refusal(refusal))),
+            None => Err(Unproposed::Unknown(Status::internal(
+                "the change was agreed without an answer",
+            ))),
+        }
+    }
+}
+
+/// Why a change was not answered done, and whether the cluster holds it or
+/// may yet.
+#[derive(Debug)]
+pub enum Unproposed {
+    /// It was never put to the control nodes, or they agreed it and refused
+    /// it: the cluster holds nothing of it.
+    Not(Status),
+    /// It may be made, or was made but not answered: as far as this node
+    /// knows, the cluster may hold it.
+    Unknown(Status),
+}
+
+impl Unproposed {
+    pub fn status(self) -> Status {
+        match self {
+            Self::Not(status) | Self::Unknown(status) => status,
         }
     }
 }
@@ -90,6 +155,10 @@ impl Api {
 /// agreement, which decides.
 pub trait Agrees: Sync {
     fn state(&self) -> Arc<virtax_cluster::state::State>;
+
+    /// Waits until [`Agrees::state`] holds every change agreed before this
+    /// was asked.
+    fn caught_up(&self) -> impl Future<Output = Result<(), Status>> + Send;
 
     /// Proposes `change`; once answered, [`Agrees::state`] has reached it.
     fn propose<A: Message + Default + Send>(
@@ -101,6 +170,10 @@ pub trait Agrees: Sync {
 impl Agrees for Api {
     fn state(&self) -> Arc<virtax_cluster::state::State> {
         Api::state(self)
+    }
+
+    fn caught_up(&self) -> impl Future<Output = Result<(), Status>> + Send {
+        Api::caught_up(self)
     }
 
     fn propose<A: Message + Default + Send>(

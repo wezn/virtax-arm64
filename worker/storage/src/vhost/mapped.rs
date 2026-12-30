@@ -7,6 +7,11 @@ use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion, MemoryRe
 #[derive(Default)]
 struct Held {
     memory: Option<Arc<GuestMemoryMmap>>,
+    /// Memory of an earlier table that a request in flight may still hold:
+    /// let go with the newest when the session ends, so that no request
+    /// writes the machine's memory after it. Each is forgotten once nothing
+    /// but this holds it.
+    before: Vec<Arc<GuestMemoryMmap>>,
     gone: bool,
 }
 
@@ -118,7 +123,10 @@ impl Mapped {
             replace(&memory);
             return false;
         }
-        held.memory = Some(memory);
+        held.before.retain(|before| Arc::strong_count(before) > 1);
+        if let Some(earlier) = held.memory.replace(memory) {
+            held.before.push(earlier);
+        }
         true
     }
 
@@ -171,14 +179,16 @@ impl Mapped {
     /// memory of its own, and none writes it to the disk.
     pub fn let_go(&self) {
         let _letting_go = self.reading.write().unwrap_or_else(PoisonError::into_inner);
-        let memory = {
+        let memories = {
             let mut held = locked(&self.held);
             held.gone = true;
-            held.memory.clone()
+            let mut memories = std::mem::take(&mut held.before);
+            memories.extend(held.memory.clone());
+            memories
         };
         self.ended.store(true, std::sync::atomic::Ordering::Release);
-        if let Some(memory) = memory {
-            replace(&memory);
+        for memory in &memories {
+            replace(memory);
         }
     }
 }
@@ -240,6 +250,49 @@ impl Drop for Landed<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One page of guest memory mapped from a file of `byte`s, as a vmm
+    /// gives it.
+    fn memory_of(byte: u8) -> Arc<GuestMemoryMmap> {
+        use std::io::Write as _;
+        let mut file = tempfile::tempfile().expect("a file");
+        file.write_all(&[byte; 4096]).expect("the page");
+        let region = vm_memory::MmapRegion::from_file(vm_memory::FileOffset::new(file, 0), 4096)
+            .expect("mapped");
+        let region =
+            vm_memory::GuestRegionMmap::new(region, vm_memory::GuestAddress(0)).expect("a region");
+        Arc::new(GuestMemoryMmap::from_regions(vec![region]).expect("the memory"))
+    }
+
+    fn first_byte(memory: &GuestMemoryMmap) -> u8 {
+        use vm_memory::Bytes as _;
+        memory
+            .read_obj::<u8>(vm_memory::GuestAddress(0))
+            .expect("a read")
+    }
+
+    /// A memory table given again while a request of a ring on the one
+    /// before is still in flight: when the session ends, the memory that
+    /// request holds is let go too, as the newest is, and reads as the
+    /// storage server's own from then on.
+    #[test]
+    fn every_memory_a_request_may_still_hold_is_let_go_at_the_end() {
+        let mapped = Mapped::default();
+        let before = memory_of(0xab);
+        assert!(mapped.hold(Arc::clone(&before)));
+        let in_flight = Arc::clone(&before);
+        drop(before);
+        let newest = memory_of(0xcd);
+        assert!(mapped.hold(Arc::clone(&newest)));
+        assert_eq!(first_byte(&in_flight), 0xab, "the machine's memory");
+        mapped.let_go();
+        assert_eq!(
+            first_byte(&in_flight),
+            0,
+            "the memory a request still held is let go"
+        );
+        assert_eq!(first_byte(&newest), 0, "and the newest");
+    }
 
     #[test]
     fn a_copy_that_panics_leaves_nothing_counted() {

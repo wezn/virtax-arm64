@@ -4,7 +4,7 @@ use std::sync::{Arc, mpsc};
 
 use super::EngineError;
 use super::cluster::{AnyLayer, NodeName, PoolName, Segment, Use};
-use super::format::{BLOCK, BLOCK_U64, PIECE, SegmentHeader, SegmentKind};
+use super::format::{BLOCK, BLOCK_U64, PIECE, SegmentHeader, SegmentKind, tag};
 use super::pool::{LetGo, PoolFailure, PoolIo};
 
 #[derive(Clone)]
@@ -130,6 +130,10 @@ pub struct Found {
     /// header of it: a grant whose header was never written, which still
     /// carries a former owner's header or none. They are not the layer's.
     pub strays: Vec<(PoolName, u64)>,
+    /// Of `strays`, those whose header read as never written after the
+    /// pool's patience: a grant whose header was never made safe, or one the
+    /// store hides. This worker's own copy tells which it is.
+    pub unread: Vec<(PoolName, u64)>,
     pub held_here: usize,
     pub held_elsewhere: usize,
     pub sealed: usize,
@@ -475,16 +479,63 @@ impl Pools {
             asked += 1;
         }
         drop(sender);
+        let mut read: Vec<(PoolPlace, Vec<u8>)> = Vec::with_capacity(asked);
         for _ in 0..asked {
-            let (place, read) = receiver
+            let (place, block) = receiver
                 .recv()
                 .map_err(|_| PoolFailure("a read of a segment header was dropped".to_owned()))?;
-            let block = read?;
+            read.push((place, block?));
+        }
+        // No header where the record holds the segment for this layer, its
+        // bytes read as never written: a store that may answer that an
+        // object is not there a while is asked again within its patience
+        // before that is taken, every such place together, against one
+        // deadline.
+        let absent_here = |place: &PoolPlace, block: &[u8]| {
+            let key = (place.name.to_string(), place.at);
+            block.iter().all(|byte| *byte == 0)
+                && (held_here.contains(&key) || sealed.contains(&key))
+                && place.pool.patience().is_some()
+        };
+        let waited: Vec<usize> = (0..read.len())
+            .filter(|index| absent_here(&read[*index].0, &read[*index].1))
+            .collect();
+        headers_again(&mut read, &waited)?;
+        for (place, block) in read {
+            let key = (place.name.to_string(), place.at);
+            let absent = block.iter().all(|byte| *byte == 0);
+            let patience = place.pool.patience();
             let header = match SegmentHeader::decode(&block) {
                 Ok(header) => header,
+                // A sealed segment was written whole: one with no header of
+                // this layer is never taken as none.
+                Err(error) if sealed.contains(&key) => {
+                    return Err(EngineError::Corrupt(
+                        layer.clone(),
+                        format!(
+                            "a segment the cluster has sealed for it, at {place:?}, has no header in the pool: {error}"
+                        ),
+                    ));
+                }
                 Err(error) => {
-                    tracing::debug!(%layer, ?place, %error, "a segment of the layer has no header of it yet");
-                    if held_here.contains(&(place.name.to_string(), place.at)) {
+                    if held_here.contains(&key) && absent && patience.is_some() {
+                        // What stands behind the header is this layer's (a
+                        // batch, a map's or a checkpoint's head, a state's or
+                        // a memory's): written, and never taken as nothing.
+                        if holds_layer_after_header(&place, tag(layer.as_str()))? {
+                            return Err(EngineError::Corrupt(
+                                layer.clone(),
+                                format!(
+                                    "a segment the cluster holds for it here, at {place:?}, has no header in the pool, though what stands behind it is this layer's: {error}"
+                                ),
+                            ));
+                        }
+                        tracing::warn!(%layer, ?place, %error, "a segment the cluster holds for this layer here reads as never written in the pool after the pool's patience: taken as one whose header was never made safe");
+                        found.unread.push((place.name.clone(), place.at));
+                    } else {
+                        tracing::debug!(%layer, ?place, %error, "a segment of the layer has no header of it yet");
+                    }
+                    if held_here.contains(&key) {
                         found.strays.push((place.name.clone(), place.at));
                     }
                     continue;
@@ -543,6 +594,10 @@ impl Pools {
                 SegmentKind::Checkpoint => &mut found.checkpoint,
             };
             found.read.insert((place.name.clone(), place.at));
+            // Its header was read, so it is in the pool: a write into its
+            // first piece after a start (a checkpoint slot's, a map's, written
+            // again in place) never takes that piece as empty.
+            place.pool.written(place.at, BLOCK_U64);
             if header.kind == SegmentKind::Checkpoint && kind.contains_key(&header.ordinal) {
                 found.checkpoint_twice.push((header.ordinal, place));
                 continue;
@@ -603,6 +658,14 @@ pub struct Stream {
 impl Stream {
     pub fn room(&self) -> u64 {
         self.segment - BLOCK_U64
+    }
+
+    /// The most bytes a stream can have whole in `places`: each place one
+    /// segment's room.
+    pub fn held(&self, places: &BTreeMap<u32, PoolPlace>) -> u64 {
+        u64::try_from(places.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(self.room())
     }
 
     pub fn segments_for(&self, bytes: u64) -> u32 {
@@ -750,9 +813,84 @@ pub fn flush_all(places: &[&PoolPlace], since: Mark) -> Result<(), PoolFailure> 
     }
 }
 
+/// The header blocks of the places `waited` names in `read`, read again
+/// together until each holds anything or the most patience of their pools
+/// has passed, against one deadline: each block as last read.
+fn headers_again(read: &mut [(PoolPlace, Vec<u8>)], waited: &[usize]) -> Result<(), EngineError> {
+    let Some(patience) = waited
+        .iter()
+        .filter_map(|index| read[*index].0.pool.patience())
+        .max()
+    else {
+        return Ok(());
+    };
+    let ends = std::time::Instant::now() + patience;
+    let mut left: Vec<usize> = waited.to_vec();
+    while !left.is_empty() && std::time::Instant::now() < ends {
+        std::thread::sleep(HEADER_AGAIN_AFTER);
+        for index in &left {
+            let (place, block) = &mut read[*index];
+            place.pool.read(place.at, block)?;
+        }
+        left.retain(|index| read[*index].1.iter().all(|byte| *byte == 0));
+    }
+    Ok(())
+}
+
+/// Whether the block after `place`'s header holds what `layer_tag`'s layer
+/// writes there first: a batch of its log, a map's or a checkpoint's head,
+/// a state's or a memory's header.
+fn holds_layer_after_header(place: &PoolPlace, layer_tag: u64) -> Result<bool, EngineError> {
+    let mut block = vec![0; BLOCK];
+    place.pool.read(place.at + BLOCK_U64, &mut block)?;
+    Ok(
+        super::format::Descriptor::decode(&block).is_ok_and(|found| found.tag == layer_tag)
+            || super::format::MapHeader::decode(&block).is_ok_and(|found| found.tag == layer_tag)
+            || super::format::StateHeader::decode(&block).is_ok_and(|found| found.tag == layer_tag)
+            || super::format::MemoryIndex::decode_header(&block)
+                .is_ok_and(|found| found.tag == layer_tag),
+    )
+}
+
+/// How long apart a header read as never written is read again.
+const HEADER_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
+
 #[cfg(test)]
 mod every_answer_tests {
     use super::*;
+
+    /// Places whose headers read as never written are read again together,
+    /// against one deadline: two that never come back cost one patience, not
+    /// two.
+    #[test]
+    fn headers_read_again_wait_one_patience_together() {
+        const MIB: u64 = 1 << 20;
+        let objects = Arc::new(crate::bucket::MemoryObjects::default());
+        let mut settings = crate::bucket::Settings::new("test/pool-a", 64 * MIB, 4 * MIB);
+        settings.patience = std::time::Duration::from_secs(2);
+        let pool: Arc<dyn PoolIo> = Arc::new(crate::bucket::BucketPool::new(
+            Arc::new(Arc::clone(&objects)),
+            settings,
+        ));
+        let mut read: Vec<(PoolPlace, Vec<u8>)> = (0..2u64)
+            .map(|index| {
+                let place =
+                    PoolPlace::local(Arc::clone(&pool), PoolName::from("pool-a"), index * 4 * MIB);
+                (place, vec![0; BLOCK])
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        headers_again(&mut read, &[0, 1]).expect("read again");
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "one patience for both: {took:?}"
+        );
+        assert!(
+            read.iter()
+                .all(|(_, block)| block.iter().all(|byte| *byte == 0))
+        );
+    }
 
     #[test]
     fn a_failed_write_is_answered_only_once_every_other_write_has_landed() {

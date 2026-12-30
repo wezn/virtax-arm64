@@ -164,9 +164,10 @@ fn current(
     repository: &Repository,
     kek: Option<&SecretKey>,
     ranges: &[RangeConfig],
+    machines: Option<Machines>,
     made: &mut Made,
 ) -> View {
-    let (at, _) = repository.agreed();
+    let (at, agreed) = repository.agreed();
     let merged = repository.merged();
     match made.from.take() {
         Some(before) => made.forget_written(&before, &merged),
@@ -174,7 +175,57 @@ fn current(
     }
     let view = made_view(&merged, kek, made);
     made.from = Some(merged);
-    configured(View { at: at.0, ..view }, ranges)
+    // Judged on the agreed state alone: the header begins at the raise, and
+    // never before every control node can read it.
+    let carries_callers = virtax_cluster::rules::fourteenth(&agreed);
+    fenced(
+        configured(
+            View {
+                at: at.0,
+                carries_callers,
+                ..view
+            },
+            ranges,
+        ),
+        machines,
+    )
+}
+
+/// What tells the cluster's own machines' calls from a packet from outside
+/// that bears one of their addresses: the block the machines are given
+/// theirs from, and whether this node is a single node's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Machines {
+    pub block: AddressBlock,
+    pub single_node: bool,
+}
+
+/// `view` with what `from` says judged as the cluster's machines' calls
+/// arrive. On a cluster of several nodes a machine's call arrives under its
+/// worker's address, never one of the machines' block: an entry of `from`
+/// inside that block lets nothing in, and is taken out, a list it empties
+/// letting no one in. On a single node a machine's call arrives with its own
+/// address: the entry stays, and the edge's programs let in by it only what
+/// a worker handed across.
+pub fn fenced(view: View, machines: Option<Machines>) -> View {
+    let Some(machines) = machines.filter(|machines| !machines.single_node) else {
+        return view;
+    };
+    let fence = |from: &mut Option<Vec<AddressBlock>>| {
+        if let Some(blocks) = from {
+            blocks.retain(|block| !block.within(&machines.block));
+        }
+    };
+    let mut view = view;
+    view.hosts.iter_mut().for_each(|host| fence(&mut host.from));
+    view.own_names
+        .iter_mut()
+        .for_each(|own| fence(&mut own.from));
+    view.gateways
+        .iter_mut()
+        .for_each(|gateway| fence(&mut gateway.from));
+    view.ports.iter_mut().for_each(|port| fence(&mut port.from));
+    view
 }
 
 pub fn configured(view: View, ranges: &[RangeConfig]) -> View {
@@ -208,6 +259,7 @@ pub fn learn(
     repository: Arc<Repository>,
     kek: Option<SecretKey>,
     ranges: Vec<RangeConfig>,
+    machines: Option<Machines>,
     stop: CancellationToken,
 ) -> Learned {
     let mut made = Made::default();
@@ -216,6 +268,7 @@ pub fn learn(
         &repository,
         kek.as_ref(),
         &ranges,
+        machines,
         &mut made,
     )));
     let Some(mut moves) = moves else {
@@ -229,7 +282,7 @@ pub fn learn(
                     return;
                 },
             }
-            let view = current(&repository, kek.as_ref(), &ranges, &mut made);
+            let view = current(&repository, kek.as_ref(), &ranges, machines, &mut made);
             tracing::info!(
                 at = view.at,
                 hosts = view.hosts.len(),
@@ -290,6 +343,8 @@ fn made_view(
         own_names: made.own_names.made::<OwnNames>(state, own_name),
         at: 0,
         keyed: virtax_cluster::rules::fifth(state),
+        // Judged on the agreed state alone, by `current`.
+        carries_callers: false,
         names: Names::default(),
     }
 }
@@ -306,7 +361,7 @@ fn own_name(own: &proto::OwnName) -> Option<OwnName> {
                 .parse()
                 .map_err(|error: NotAName| error.to_string())?,
             certificate: CertificateId::from(own.certificate.as_str()),
-            from: from(&own.from).map_err(|error| error.to_string())?,
+            from: from(&own.from, "own name", &own.hostname),
         })
     })();
     skipped("own name", &own.hostname, read)
@@ -343,7 +398,7 @@ fn port(port: &proto::PublicPort) -> Option<PublicPort> {
                     })
                 })
                 .transpose()?,
-            from: from(&port.from).map_err(|error| error.to_string())?,
+            from: from(&port.from, "public port", &port.id),
         })
     })();
     skipped("public port", &port.id, read)
@@ -358,11 +413,33 @@ fn blocks(written: &[String]) -> Result<Vec<AddressBlock>, crate::addresses::Not
     written.iter().map(|block| block.parse()).collect()
 }
 
-fn from(written: &[String]) -> Result<Option<Vec<AddressBlock>>, crate::addresses::NotABlock> {
-    match written {
-        [] => Ok(None),
-        written => blocks(written).map(Some),
+/// A record's `from` as this node serves it: each block as written. One
+/// whose address is not its block's first, as a cluster agreed before such a
+/// block was refused where it is given, is read as its network, and said.
+/// One that cannot be read at all lets no one in on the record's own name,
+/// and is said: the record is never left out for its `from`, so that no
+/// wider name takes its callers.
+fn from(written: &[String], what: &str, id: &str) -> Option<Vec<AddressBlock>> {
+    if written.is_empty() {
+        return None;
     }
+    let mut blocks = Vec::with_capacity(written.len());
+    for text in written {
+        match text.parse::<AddressBlock>() {
+            Ok(block) => blocks.push(block),
+            Err(_) => match AddressBlock::network_of(text) {
+                Some(block) => {
+                    tracing::warn!(what, id, written = %text, read = %block, "a block of its from whose address is not the block's first is read as its network: write it so");
+                    blocks.push(block);
+                }
+                None => {
+                    tracing::warn!(what, id, written = %text, "a block of its from cannot be read: it lets no one in");
+                    return Some(Vec::new());
+                }
+            },
+        }
+    }
+    Some(blocks)
 }
 
 fn address(written: &str) -> Result<IpAddr, String> {
@@ -421,7 +498,7 @@ fn worker(member: &proto::Member) -> Option<Worker> {
 /// cluster's own scope alone. A net of a connected network is reached
 /// through its fabric and never through an ingress node, which finds a net
 /// by its address alone.
-fn machine(placed: &proto::Placed) -> Machine {
+pub(crate) fn machine(placed: &proto::Placed) -> Machine {
     let nets: Vec<&virtax_machine::proto::NetDevice> = placed
         .shape
         .iter()
@@ -450,6 +527,7 @@ fn machine(placed: &proto::Placed) -> Machine {
             virtax_machine::proto::Phase::Paused => Phase::Paused,
             virtax_machine::proto::Phase::Hibernated => Phase::Hibernated,
         }),
+        waiting: placed.waiting.clone(),
         nets: nets
             .iter()
             .map(|net| Net {
@@ -496,7 +574,7 @@ fn host(host: &proto::Host) -> Option<Host> {
                     })
                 })
                 .transpose()?,
-            from: from(&host.from).map_err(|error| error.to_string())?,
+            from: from(&host.from, "host", &host.id),
             proxy_protocol: host.proxy_protocol.unwrap_or(false),
             wakes: host.wakes,
         })
@@ -689,7 +767,7 @@ fn gateway(kept: &proto::KeptGateway, kek: Option<&SecretKey>) -> Option<Gateway
             port: u16::try_from(described.port)
                 .map_err(|_| format!("not a port: {}", described.port))?,
             to: described.to.as_deref().map(MachineId::from),
-            from: from(&described.from).map_err(|error| error.to_string())?,
+            from: from(&described.from, "gateway", &described.id),
             host_key: opened(kek, &kept.host_key)?,
             keys: described
                 .keys
@@ -710,6 +788,14 @@ mod nothing_tests;
 
 #[cfg(test)]
 mod made_tests;
+
+#[cfg(test)]
+#[path = "cluster/fenced_tests.rs"]
+mod fenced_tests;
+
+#[cfg(test)]
+#[path = "cluster/from_tests.rs"]
+mod from_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1009,7 +1095,7 @@ mod tests {
             }))
             .await;
         }
-        let view = current(cluster.repository(), None, &[], &mut Made::default());
+        let view = current(cluster.repository(), None, &[], None, &mut Made::default());
         assert_eq!(
             view.machines
                 .iter()

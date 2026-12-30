@@ -1,0 +1,238 @@
+#!/bin/bash
+# How fast a machine started from a point writes its memory for the first time, on one worker of a live cluster,
+# through the control API with vx: the figure of issue 2412, taken on the host module the worker has loaded. For each
+# processor count, a machine of that many processors fills FILL MiB of its memory (one file a processor, in a tmpfs
+# of its own, /fw, of FILL and 64 MiB: the machine's /dev/shm takes half its memory, less than FILL) with what is not
+# zeros, is captured, and is removed; then machines are started from the point on the same worker, and each
+# writes every page of that file once, one writer to each processor over its own slice: one writes at once ("write
+# only"), one reads its slice first and then writes it ("read then write", the copy-up that unmaps the page it read).
+# Each prints the pages a second its writers made together; the line names the worker's module (its srcversion and
+# virtax_source, read over ssh), so that a run with each module gives the before and the after. Everything it made is
+# removed at the end. Then the machine that runs on after its capture (issue 3051): it fills, is captured, runs on,
+# and writes every page with no read before, or reads then writes, with KVM's flushes and faults a page; whether the
+# refill puts back after a capture on the worker is said with it. The last line says PASS (every figure taken) or FAIL.
+#
+#   worker/try/first-writes WORKER [CONTROL_HOST]
+#
+# WORKER is the worker every machine goes on (vx machine create --on); it must take machines (not excluded, draining
+# or held) and run no machine but this script's, which it checks. VIRTAX_TRY_CPUS: the processor counts, "1 2 4 8 16"
+# unless set. VIRTAX_TRY_FILL_MIB: what each machine fills and writes, 1024 unless set. VIRTAX_TRY_ROUNDS: machines
+# from each point for each way, 3 unless set. VIRTAX_TRY_WORKER_SSH: where ssh reaches WORKER, WORKER unless set.
+# VIRTAX_API, VIRTAX_API_KEY and VX as worker/try/hibernation takes them, and its alone check (TRY_BESIDE_OTHERS=1 to
+# run while machines of others are on other workers).
+set -uo pipefail
+export PATH="$HOME/.cargo/bin:$PATH"
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../.." && pwd)
+worker=${1:?usage: worker/try/first-writes WORKER [CONTROL_HOST]}
+control_host=${2:-ctl-0}
+image=${VIRTAX_TRY_IMAGE:-docker.io/library/alpine:3.21}
+patience=${VIRTAX_TRY_PATIENCE:-300}
+counts=${VIRTAX_TRY_CPUS:-1 2 4 8 16}
+fill=${VIRTAX_TRY_FILL_MIB:-1024}
+rounds=${VIRTAX_TRY_ROUNDS:-3}
+worker_ssh=${VIRTAX_TRY_WORKER_SSH:-$worker}
+tag=try-fw-$(date +%s)-$$
+began=$(date +%s.%N)
+failures=()
+machines=()
+disks=()
+points=()
+network=""
+tunnel=""
+since() { awk -v from="$1" -v to="$(date +%s.%N)" 'BEGIN { printf "%.2f", to - from }'; }
+say() { echo "$(date -u +%T) $*"; }
+fail() { failures+=("$*"); say "FAILED: $*"; }
+if [ -z "${VX:-}" ]; then
+    (cd "$repository" && cargo build -q --release --package virtax-cli) || { echo "virtax-try first-writes: FAIL (vx does not build)"; exit 1; }
+    VX=$repository/target/release/vx
+fi
+if [ -z "${VIRTAX_API_KEY:-}" ]; then
+    VIRTAX_API_KEY=$(ssh "$control_host" 'cat /var/tmp/virtax-run-key') || { echo "virtax-try first-writes: FAIL (no API key from $control_host)"; exit 1; }
+fi
+if [ -z "${VIRTAX_API:-}" ]; then
+    at=$(ssh "$control_host" "grep -o 'at *= *\"[^\"]*\"' /var/tmp/virtax-control/$control_host.toml" | head -1 | cut -d'"' -f2)
+    local_at=127.74.$((($$ / 250) % 250)).$(($$ % 250 + 1))
+    ssh -N -o ExitOnForwardFailure=yes -L "$local_at:7400:${at:-127.0.0.1}:7400" "$control_host" &
+    tunnel=$!
+    for _ in $(seq 50); do (exec 3<>"/dev/tcp/$local_at/7400") 2>/dev/null && break; sleep 0.2; done
+    VIRTAX_API=$local_at
+fi
+export VIRTAX_API VIRTAX_API_KEY
+vx() { timeout "$patience" "$VX" "$@"; }
+json() { timeout "$patience" "$VX" --json "$@"; }
+# A machine that is not there answers nothing, which jq turns into nothing: that is "gone" too.
+phase() {
+    local now
+    now=$(json machine get "$1" 2>/dev/null | jq -r '.phase // empty' 2>/dev/null)
+    echo "${now:-gone}"
+}
+until_phase() {
+    local machine=$1 wanted=$2 now="" deadline=$((SECONDS + patience))
+    while [ $SECONDS -lt $deadline ]; do
+        now=$(phase "$machine")
+        [ "$now" = "$wanted" ] && return 0
+        sleep 0.2
+    done
+    fail "$machine is $now, not $wanted, after $patience s"
+    return 1
+}
+gone() {
+    local kind=$1 id=$2
+    for _ in $(seq 300); do
+        json "$kind" get "$id" >/dev/null 2>&1 || return 0
+        sleep 0.2
+    done
+    return 1
+}
+remove_machine() {
+    vx machine stop "$1" --force >/dev/null 2>&1
+    for _ in $(seq 150); do
+        case "$(phase "$1")" in stopped | gone) break ;; esac
+        sleep 0.2
+    done
+    vx machine remove "$1" >/dev/null 2>&1
+    gone machine "$1" || return 1
+    # Removed: the clean-up at the end has nothing of it left to wait for.
+    local kept=() machine
+    for machine in "${machines[@]}"; do [ "$machine" = "$1" ] || kept+=("$machine"); done
+    machines=("${kept[@]}")
+}
+cleanup() {
+    local left=() machine point disk
+    for machine in "${machines[@]}"; do remove_machine "$machine" || left+=("$machine"); done
+    for point in "${points[@]}"; do vx point remove "$point" >/dev/null 2>&1; gone point "$point" || left+=("$point"); done
+    for disk in "${disks[@]}"; do vx disk remove "$disk" >/dev/null 2>&1; gone disk "$disk" || left+=("$disk"); done
+    if [ -n "$network" ]; then
+        vx network remove "$network" >/dev/null 2>&1
+        gone network "$network" || left+=("$network")
+    fi
+    [ ${#left[@]} -eq 0 ] || fail "left behind: ${left[*]}"
+    [ -n "$tunnel" ] && kill "$tunnel" 2>/dev/null
+    if [ ${#failures[@]} -eq 0 ]; then
+        echo "virtax-try first-writes: PASS in $(since "$began") s"
+    else
+        echo "virtax-try first-writes: FAIL in $(since "$began") s: ${failures[0]}$([ ${#failures[@]} -gt 1 ] && echo " (and $((${#failures[@]} - 1)) more)")"
+        exit 1
+    fi
+}
+. "$here/alone.sh"
+alone_or_refuse first-writes json machine list
+others=$(json machine list | jq -er --arg worker "$worker" '.machines | map(select(.on == $worker) | (.name // .id)) | join(" ")') ||
+    { echo "virtax-try first-writes: the cluster's machines cannot be read, so it makes nothing"; exit 2; }
+[ -z "$others" ] || { echo "virtax-try first-writes: $worker runs machines of others ($others): a figure beside them is not its own"; exit 2; }
+module=$(ssh "$worker_ssh" 'echo "srcversion=$(cat /sys/module/virtax_host/srcversion) virtax_source=$(modinfo -F virtax_source virtax_host)"') ||
+    { echo "virtax-try first-writes: FAIL (cannot read the host module on $worker over ssh)"; exit 1; }
+trap cleanup EXIT
+trap 'fail "interrupted"; exit 1' INT TERM
+say "worker $worker, module $module; $fill MiB a machine, processors $counts, $rounds rounds; image $image"
+network=$(json network create --name "$tag" | jq -r .id) || { fail "no network"; exit 1; }
+
+# The writer inside, one argument: "write" or "read". Each of the machine's processors has a file of its own, its
+# slice of the fill: a tmpfs write holds its file's inode lock while it copies, page faults and all, so writers of one
+# file would write one at a time whatever the host does. With read, every slice is read in full first, then the
+# writing is timed. dd writes in place (conv=notrunc), so each page of the files the point holds is written once.
+writer='
+way=$1
+n=$(grep -c ^processor /proc/cpuinfo)
+slice=$(($2 / n))
+if [ "$way" = read ]; then
+    for k in $(seq 0 $((n - 1))); do dd if=/fw/fill.$k of=/dev/null bs=1M count=$slice 2>/dev/null & done
+    wait
+fi
+began=$(cut -d" " -f1 /proc/uptime)
+for k in $(seq 0 $((n - 1))); do dd if=/dev/zero of=/fw/fill.$k bs=1M count=$slice conv=notrunc 2>/dev/null & done
+wait
+ended=$(cut -d" " -f1 /proc/uptime)
+echo "$n $((n * slice)) $(awk -v a="$began" -v b="$ended" '"'"'BEGIN { printf "%.0f", (b - a) * 1e9 }'"'"')"
+'
+
+memory=$(((fill + 512 + 1023) / 1024))G
+for cpus in $counts; do
+    disk=$(json disk from-image "$image" --name "$tag-$cpus" | jq -r .id) || { fail "no disk for $cpus processors"; continue; }
+    disks+=("$disk")
+    vx disk wait "$disk" >/dev/null || { fail "disk $disk is not ready"; continue; }
+    source=$(json machine create "$disk" --name "$tag-$cpus" --on "$worker" --cpus "$cpus" --memory "$memory" --net "eth0=$network" -- sleep infinity | jq -r .id) ||
+        { fail "no machine of $cpus processors on $worker"; continue; }
+    machines+=("$source")
+    until_phase "$source" running || continue
+    vx machine exec "$source" -- sh -c "mkdir -p /fw && mount -t tmpfs -o size=$((fill + 64))m tmpfs /fw && for k in \$(seq 0 $((cpus - 1))); do yes virtax-first-writes | head -c $(((fill / cpus) << 20)) > /fw/fill.\$k || exit 1; done && sync" ||
+        { fail "$source does not fill its memory"; continue; }
+    point=$(json machine capture "$source" --name "$tag-$cpus-point" | jq -r .id) || { fail "no capture of $source"; continue; }
+    points+=("$point")
+    vx point wait "$point" >/dev/null || { fail "point $point is not ready"; continue; }
+    remove_machine "$source" || fail "$source is not removed"
+    boot=$(json point get "$point" | jq -r '.. | strings | select(startswith("dsk_"))' | head -1)
+    for round in $(seq "$rounds"); do
+        for way in write read; do
+            copy=$(json disk copy "$boot" --name "$tag-$cpus-$way-$round" | jq -r .id) || { fail "no copy of $boot"; continue; }
+            disks+=("$copy")
+            vx disk wait "$copy" >/dev/null || { fail "copy $copy is not ready"; continue; }
+            started=$(date +%s.%N)
+            carried=$(timeout "$patience" "$VX" --json machine create "$copy" --point "$point" --on "$worker" --name "$tag-$cpus-$way-$round" --net "eth0=$network" --wait | jq -r .id)
+            if [ -z "$carried" ] || [ "$carried" = null ]; then
+                fail "no machine from $point on $worker"
+                continue
+            fi
+            machines+=("$carried")
+            say "$cpus processors, round $round, $way: started from the point in $(since "$started") s"
+            read -r n mib ns < <(vx machine exec "$carried" -- sh -c "$writer" sh "$way" "$fill")
+            if [ -z "${ns:-}" ] || [ "$ns" -le 0 ] 2>/dev/null; then
+                fail "$carried gives no time for its writes"
+            else
+                awk -v n="$n" -v mib="$mib" -v ns="$ns" -v way="$way" -v round="$round" -v module="$module" 'BEGIN {
+                    printf "virtax-try first-writes: %d processors, %s, round %d: %d MiB in %.3f s, %.0f pages/s (%s)\n",
+                        n, (way == "read" ? "read then write" : "write only"), round, mib, ns / 1e9, mib * 256 / (ns / 1e9), module }'
+            fi
+            remove_machine "$carried" || fail "$carried is not removed"
+        done
+    done
+done
+
+# The machine that runs on after its capture (issue 3051): it fills its memory, is captured and runs on; once the
+# vmm's refill would have put its memory back (5 s), it writes every page once with no read before ("write only"),
+# or reads and then writes it ("read then write"), each round after a capture of its own. KVM's own counts on the
+# worker (debugfs, over ssh with sudo: remote_tlb_flush and pf_taken, the worker running this machine alone) are
+# said a page. Whether the refill puts back after a capture there is the worker's own: not on a host that is itself
+# a guest (its hypervisor flag), so a run on each kind of host, or with each release, gives the before and after.
+kvm_count() { ssh "$worker_ssh" "sudo -n cat /sys/kernel/debug/kvm/$1 2>/dev/null" 2>/dev/null || echo ""; }
+nested=$(ssh "$worker_ssh" 'grep -qw hypervisor /proc/cpuinfo && echo yes || echo no')
+refills=$([ "$nested" = yes ] && echo "no (the worker is itself a guest)" || echo yes)
+say "runs on: the refill puts back after a capture on $worker: $refills"
+for cpus in $counts; do
+    disk=$(json disk from-image "$image" --name "$tag-on-$cpus" | jq -r .id) || { fail "no disk for $cpus processors"; continue; }
+    disks+=("$disk")
+    vx disk wait "$disk" >/dev/null || { fail "disk $disk is not ready"; continue; }
+    on=$(json machine create "$disk" --name "$tag-on-$cpus" --on "$worker" --cpus "$cpus" --memory "$memory" --net "eth0=$network" -- sleep infinity | jq -r .id) ||
+        { fail "no machine of $cpus processors on $worker"; continue; }
+    machines+=("$on")
+    until_phase "$on" running || continue
+    vx machine exec "$on" -- sh -c "mkdir -p /fw && mount -t tmpfs -o size=$((fill + 64))m tmpfs /fw" || { fail "$on makes no tmpfs"; continue; }
+    for round in $(seq "$rounds"); do
+        for way in write read; do
+            # Its pages are its own again: written, then captured, so that each is below it once more.
+            vx machine exec "$on" -- sh -c "for k in \$(seq 0 $((cpus - 1))); do yes virtax-first-writes | head -c $(((fill / cpus) << 20)) > /fw/fill.\$k || exit 1; done && sync" ||
+                { fail "$on does not fill its memory"; continue; }
+            point=$(json machine capture "$on" --name "$tag-on-$cpus-$way-$round" | jq -r .id) || { fail "no capture of $on"; continue; }
+            points+=("$point")
+            vx point wait "$point" >/dev/null || { fail "point $point is not ready"; continue; }
+            sleep 5
+            flushes=$(kvm_count remote_tlb_flush)
+            faults=$(kvm_count pf_taken)
+            read -r n mib ns < <(vx machine exec "$on" -- sh -c "$writer" sh "$way" "$fill")
+            flushes_after=$(kvm_count remote_tlb_flush)
+            faults_after=$(kvm_count pf_taken)
+            if [ -z "${ns:-}" ] || [ "$ns" -le 0 ] 2>/dev/null; then
+                fail "$on gives no time for its writes"
+                continue
+            fi
+            awk -v n="$n" -v mib="$mib" -v ns="$ns" -v way="$way" -v round="$round" -v refills="$refills" \
+                -v f0="$flushes" -v f1="$flushes_after" -v p0="$faults" -v p1="$faults_after" -v module="$module" 'BEGIN {
+                pages = mib * 256
+                counts = (f0 == "" || f1 == "" ? "KVM counts unread" : sprintf("%.2f flushes and %.2f faults a page", (f1 - f0) / pages, (p1 - p0) / pages))
+                printf "virtax-try first-writes: runs on, %d processors, %s, round %d: %d MiB in %.3f s, %.1f us a page, %s; refill after a capture: %s (%s)\n",
+                    n, (way == "read" ? "read then write" : "write only"), round, mib, ns / 1e9, ns / 1e3 / pages, counts, refills, module }'
+        done
+    done
+    remove_machine "$on" || fail "$on is not removed"
+done

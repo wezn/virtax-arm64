@@ -11,7 +11,7 @@ from typing import Generic, TypeVar, cast
 
 import grpc
 
-from .aio import OPTIONS, _addresses, _certificate
+from .aio import OPTIONS, PINGED, _addresses, _certificate
 
 Request = TypeVar("Request")
 Answer = TypeVar("Answer")
@@ -23,12 +23,13 @@ Metadata = tuple[tuple[str, str | bytes], ...]
 class Channel:
     """One connection to one place: a control node, or the API as the outside reaches it."""
 
-    def __init__(self, target: str, credentials: grpc.ChannelCredentials | None) -> None:
+    def __init__(self, target: str, credentials: grpc.ChannelCredentials | None, *, pinged: bool) -> None:
         self.target = target
+        options = PINGED if pinged else OPTIONS
         if credentials is None:
-            self._channel = grpc.insecure_channel(target, options=OPTIONS)
+            self._channel = grpc.insecure_channel(target, options=options)
         else:
-            self._channel = grpc.secure_channel(target, credentials, options=OPTIONS)
+            self._channel = grpc.secure_channel(target, credentials, options=options)
 
     def ready(self, within: float) -> bool:
         future = grpc.channel_ready_future(self._channel)

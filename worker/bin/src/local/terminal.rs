@@ -90,7 +90,7 @@ async fn shell(service: &Service, id: &str, ws: &mut WebSocket) -> Result<()> {
         tokio::select! {
             frame = ws.recv() => {
                 let typed = match frame.transpose()? {
-                    Some(Message::Binary(chunk)) => Typed::Chunk(init::Chunk { bytes: chunk.to_vec(), ended: false }),
+                    Some(Message::Binary(chunk)) => Typed::Chunk(init::Chunk { bytes: chunk.to_vec(), ended: false, cut: false }),
                     Some(Message::Text(json)) => {
                         let size = Size::parse(&json)?;
                         Typed::Resize(init::Resize {columns:size.columns, rows:size.rows})

@@ -36,6 +36,7 @@ fn sent(bytes: &[u8]) -> TunnelRequest {
         sent: Some(Chunk {
             bytes: bytes.to_vec(),
             ended: false,
+            cut: false,
         }),
         r#as: None,
         halves: None,
@@ -49,6 +50,7 @@ fn ended() -> TunnelRequest {
         sent: Some(Chunk {
             bytes: Vec::new(),
             ended: true,
+            cut: false,
         }),
         r#as: None,
         halves: None,
@@ -273,6 +275,7 @@ async fn accept(
             sent: Some(Chunk {
                 bytes: bytes.to_vec(),
                 ended: false,
+                cut: false,
             }),
             halves: None,
         })
@@ -1194,6 +1197,7 @@ async fn what_the_caller_sends_after_an_accepted_peer_closed_its_sending_side_re
                 sent: Some(Chunk {
                     bytes: piece.to_vec(),
                     ended: false,
+                    cut: false,
                 }),
                 halves: None,
             })
@@ -1296,6 +1300,7 @@ async fn a_tunnel_whose_caller_is_cut_resets_the_service_s_connection() {
         sent: Some(Chunk {
             bytes: b"some".to_vec(),
             ended: false,
+            cut: false,
         }),
         r#as: None,
         halves: Some(true),
@@ -1313,6 +1318,55 @@ async fn a_tunnel_whose_caller_is_cut_resets_the_service_s_connection() {
         .expect("the service hears of it")
         .expect("the service ends");
     let error = heard.expect_err("a reset, not a clean end");
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");
+    drop(running);
+}
+
+/// A caller that says its side was cut, its stream still open, is a failure
+/// as well: the service sees its connection reset, never an end.
+#[tokio::test]
+async fn a_tunnel_whose_caller_says_a_cut_resets_the_service_s_connection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port to listen on");
+    let port = listener.local_addr().expect("a bound port").port();
+    let service = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("a connection");
+        let mut heard = Vec::new();
+        let read = stream.read_to_end(&mut heard).await;
+        (heard, read)
+    });
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let start_tunnel = TunnelRequest {
+        to: Some(to_port(port)),
+        sent: Some(Chunk {
+            bytes: b"some".to_vec(),
+            ended: false,
+            cut: false,
+        }),
+        r#as: None,
+        halves: Some(true),
+    };
+    let cut = TunnelRequest {
+        sent: Some(Chunk {
+            bytes: Vec::new(),
+            ended: false,
+            cut: true,
+        }),
+        ..Default::default()
+    };
+    let _answers = InitClient::new(channel)
+        .tunnel(tokio_stream::iter([start_tunnel, cut]).chain(tokio_stream::pending()))
+        .await
+        .expect("the tunnel is made")
+        .into_inner();
+    let (heard, read) = tokio::time::timeout(std::time::Duration::from_secs(10), service)
+        .await
+        .expect("the service hears of it")
+        .expect("the service ends");
+    assert_eq!(heard, b"some");
+    let error = read.expect_err("a reset, not a clean end");
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");
     drop(running);
 }
@@ -1417,6 +1471,7 @@ async fn the_last_bytes_sent_with_a_callers_end_reach_the_service() {
         sent: Some(Chunk {
             bytes: b"and the last".to_vec(),
             ended: true,
+            cut: false,
         }),
         r#as: None,
         halves: None,
@@ -1434,5 +1489,168 @@ async fn the_last_bytes_sent_with_a_callers_end_reach_the_service() {
         .expect("the service ends");
     assert_eq!(heard, b"first, and the last");
     drop(send);
+    drop(running);
+}
+
+/// How many connections of one listen wait at once to be taken, as the
+/// spec says it.
+const WAITING_MOST: usize = 64;
+
+/// A listen holds no more connections waiting to be taken than its most:
+/// one more arriving waits outside init until one of them is taken.
+#[tokio::test]
+async fn a_listen_holds_its_most_connections_waiting_and_takes_one_more_once_one_is_taken() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a port")
+        .local_addr()
+        .expect("a bound port")
+        .port();
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let mut said = InitClient::new(channel.clone())
+        .listen(ListenRequest {
+            at: Some(to_port(port)),
+            ..Default::default()
+        })
+        .await
+        .expect("the listen works")
+        .into_inner();
+    let mut clients = Vec::new();
+    for _ in 0..=WAITING_MOST {
+        clients.push(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("the connection is queued"),
+        );
+    }
+    let mut arrived = Vec::new();
+    for _ in 0..WAITING_MOST {
+        arrived.push(
+            said.message()
+                .await
+                .expect("the listen says connections")
+                .expect("a connection"),
+        );
+    }
+    let more = tokio::time::timeout(std::time::Duration::from_millis(500), said.message()).await;
+    assert!(more.is_err(), "one more than the most is said: {more:?}");
+    let taken = arrived.remove(0);
+    let client = tokio::spawn(answer(clients.remove(0)));
+    let came = accept(channel.clone(), taken.connection, &[b"x"])
+        .await
+        .expect("the accept works");
+    assert_eq!(came, b"from inside");
+    assert_eq!(client.await.expect("the client ends"), b"x");
+    said.message()
+        .await
+        .expect("the listen says connections")
+        .expect("the one that waited outside is said once one is taken");
+    drop(running);
+}
+
+/// How many connections of all of a machine's listens wait at once to be
+/// taken, as the spec says it.
+const WAITING_IN_A_MACHINE: usize = 256;
+
+async fn listening_on(
+    channel: &Channel,
+) -> (u16, tonic::Streaming<virtax_init_proto::init::ListenAnswer>) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a port")
+        .local_addr()
+        .expect("a bound port")
+        .port();
+    let said = InitClient::new(channel.clone())
+        .listen(ListenRequest {
+            at: Some(to_port(port)),
+            ..Default::default()
+        })
+        .await
+        .expect("the listen works")
+        .into_inner();
+    (port, said)
+}
+
+/// All of a machine's listens hold no more connections waiting than the
+/// machine's most: one more, to any listen, waits outside init until one of
+/// them is taken.
+#[tokio::test]
+async fn a_machine_s_listens_hold_its_most_connections_waiting_together() {
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let listens = WAITING_IN_A_MACHINE / WAITING_MOST;
+    let mut clients = Vec::new();
+    let mut arrived = Vec::new();
+    for _ in 0..listens {
+        let (port, mut said) = listening_on(&channel).await;
+        for _ in 0..WAITING_MOST {
+            clients.push(
+                tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .expect("the connection is queued"),
+            );
+        }
+        for _ in 0..WAITING_MOST {
+            arrived.push(
+                said.message()
+                    .await
+                    .expect("the listen says connections")
+                    .expect("a connection"),
+            );
+        }
+    }
+    let (port, mut said) = listening_on(&channel).await;
+    let outside = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("the connection is queued");
+    let more = tokio::time::timeout(std::time::Duration::from_millis(500), said.message()).await;
+    assert!(
+        more.is_err(),
+        "one more than the machine's most is said: {more:?}"
+    );
+    let taken = arrived.remove(0);
+    let client = tokio::spawn(answer(clients.remove(0)));
+    let came = accept(channel.clone(), taken.connection, &[b"x"])
+        .await
+        .expect("the accept works");
+    assert_eq!(came, b"from inside");
+    assert_eq!(client.await.expect("the client ends"), b"x");
+    said.message()
+        .await
+        .expect("the listen says connections")
+        .expect("the one that waited outside is said once one is taken");
+    drop((outside, clients, running));
+}
+
+/// With no address, the machine's own loopback is 127.0.0.1 and then ::1: a
+/// server that listens on ::1 alone, as one that listens on localhost may, is
+/// reached as one on 127.0.0.1 is.
+#[tokio::test]
+async fn a_tunnel_with_no_address_reaches_what_listens_on_the_ipv6_loopback_alone() {
+    let listener = tokio::net::TcpListener::bind("[::1]:0")
+        .await
+        .expect("a port on ::1 to listen on");
+    let port = listener.local_addr().expect("a bound port").port();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("a connection");
+        shout(stream).await;
+    });
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let came = tunnel(channel.clone(), to_port(port), &[b"hello"])
+        .await
+        .expect("the tunnel reaches ::1");
+    assert_eq!(came, b"HELLO");
+    peer.await.expect("the peer ends");
+    let free = std::net::TcpListener::bind("[::1]:0")
+        .expect("a port")
+        .local_addr()
+        .expect("a bound port")
+        .port();
+    nothing_listens(
+        &tunnel(channel, to_port(free), &[])
+            .await
+            .expect_err("nothing listens on either"),
+    );
     drop(running);
 }

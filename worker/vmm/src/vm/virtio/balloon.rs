@@ -318,4 +318,40 @@ mod tests {
         assert_ne!(balloon.features() & REPORTING, 0);
         assert_eq!(balloon.features() & PAGE_POISON, 0);
     }
+
+    /// A range given back that does not begin or end on a page gives back
+    /// only the whole pages within it: the bytes of a page it covers in part
+    /// are kept, as a guest's own memory beside what it said is free.
+    #[test]
+    fn memory_given_back_by_a_punch_is_whole_pages_and_keeps_the_rest_of_a_page_it_covers_in_part()
+    {
+        use std::os::unix::fs::FileExt;
+        let file = Arc::new(tempfile::tempfile().unwrap());
+        file.write_all_at(&[0x5a; 4 * 4096], 0).unwrap();
+        let giver = Giver::Punch(file.clone());
+        assert_eq!(
+            giver.give_back(100, 2 * 4096),
+            4096,
+            "the one whole page within"
+        );
+        let mut bytes = vec![0u8; 4 * 4096];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        assert!(
+            bytes[..4096].iter().all(|byte| *byte == 0x5a),
+            "the first page is kept whole"
+        );
+        assert!(
+            bytes[4096..8192].iter().all(|byte| *byte == 0),
+            "the page within is given back"
+        );
+        assert!(
+            bytes[8192..].iter().all(|byte| *byte == 0x5a),
+            "the page after is kept whole"
+        );
+        assert_eq!(
+            giver.give_back(4196, 100),
+            0,
+            "less than a page gives nothing back"
+        );
+    }
 }

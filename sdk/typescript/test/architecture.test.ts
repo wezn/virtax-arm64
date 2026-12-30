@@ -162,3 +162,17 @@ test("a worker says the interrupt controllers it gives", async () => {
   expect(pi!.has).toEqual({ architecture: "arm64", interruptControllers: ["gic-v2"] });
   expect(x86!.has).toEqual({ architecture: "x86-64" });
 });
+
+test("a machine of more than 64 processors, to start with or as its most, of either architecture, is refused and nothing is made", async () => {
+  const c = await serve();
+  const refused = (cpus: number) => ({ class: "invalid", code: "too-many-processors", cpus, message: "a machine has at most 64 processors" }) as const;
+  const x86 = await c.image.oci("docker.io/library/nginx:1.29");
+  const arm = await c.image.oci("docker.io/library/nginx:1.29", { architecture: "arm64" });
+  const before = (await c.machine.list()).length;
+  expect(await refusal(c.machine.create({ from: x86, cpus: 65, memory: GiB(1) }))).toEqual(refused(65));
+  expect(await refusal(c.machine.create({ from: x86, cpus: 1, most: { cpus: 128, memory: GiB(2) }, memory: GiB(1) }))).toEqual(refused(128));
+  expect(await refusal(c.machine.create({ from: arm, cpus: 2, most: { cpus: 65, memory: GiB(2) }, memory: GiB(1) }))).toEqual(refused(65));
+  expect((await c.machine.list()).length).toBe(before);
+  const most = await c.machine.create({ from: x86, cpus: 1, most: { cpus: 64, memory: GiB(2) }, memory: GiB(1) });
+  expect(most.shape.most?.cpus).toBe(64);
+});

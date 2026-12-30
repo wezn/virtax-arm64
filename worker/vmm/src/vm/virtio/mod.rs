@@ -117,6 +117,7 @@ pub struct Activation {
 pub struct Changes {
     raise: Arc<dyn Fn() + Send + Sync>,
     broken: Arc<dyn Fn() + Send + Sync>,
+    unjoined: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Changes {
@@ -124,6 +125,7 @@ impl Changes {
         Self {
             raise: Arc::new(raise),
             broken: Arc::new(|| {}),
+            unjoined: Arc::new(|| {}),
         }
     }
 
@@ -134,7 +136,17 @@ impl Changes {
         Self {
             raise: Arc::new(raise),
             broken: Arc::new(broken),
+            unjoined: Arc::new(|| {}),
         }
+    }
+
+    /// Has `unjoined` told that a device whose driver's start found its
+    /// backend out of reach waits to be started once it is back: unlike a
+    /// broken link, nothing it serves is restarted for it.
+    #[must_use]
+    pub fn with_unjoined(mut self, unjoined: impl Fn() + Send + Sync + 'static) -> Self {
+        self.unjoined = Arc::new(unjoined);
+        self
     }
 
     pub fn raise(&self) {
@@ -143,6 +155,10 @@ impl Changes {
 
     pub fn broken(&self) {
         (self.broken)();
+    }
+
+    pub fn unjoined(&self) {
+        (self.unjoined)();
     }
 }
 
@@ -186,8 +202,10 @@ pub trait Backend: Send {
     /// Tells the device's threads to stop and lets go of its queues: what
     /// is left to end (each thread, joined) is ended where no lock is held.
     fn reset(&mut self) -> Ending;
-    /// Ends the backend on removal, without requiring a driver reset.
-    fn shutdown(&mut self) -> Ending {
+    /// Ends the device for good, as its machine goes (a stop, forced or
+    /// not) or it is taken away: nothing of it is asked of what serves it,
+    /// which takes it as gone. As a reset unless the device says otherwise.
+    fn end(&mut self) -> Ending {
         self.reset()
     }
     fn watch(&mut self, _changes: Changes) {}
@@ -572,6 +590,9 @@ impl Transport {
         match offset {
             0x00 => self.device_feature_select = value as u32,
             0x08 => self.driver_feature_select = value as u32,
+            // What the driver asks for is fixed once FEATURES_OK is set: a
+            // write after it changes nothing the device runs with or saves.
+            0x0c if self.status & (FEATURES_OK | DRIVER_OK) != 0 => {}
             0x0c => match self.driver_feature_select {
                 0 => self.driver_features = low(self.driver_features),
                 1 => self.driver_features = high(self.driver_features),
@@ -620,6 +641,28 @@ impl Transport {
         }
         // A device that needs a reset says so until the driver gives it one.
         let mut status = status | (self.status & NEEDS_RESET);
+        // A driver clears no status bit but by a reset (the virtio rules):
+        // one that takes back a bit of a device it started, DRIVER_OK or
+        // FEATURES_OK among them, is served no more until it resets it. Its
+        // status keeps what it had, with NEEDS_RESET, so that a state taken
+        // afterwards holds it stopped and brings it back needing a reset. Read
+        // from what the driver wrote, before what the device does not offer
+        // is taken out of it below: a block whose link is down offers nothing.
+        let taken_back = self.status & !status & !NEEDS_RESET;
+        if self.begun && taken_back != 0 {
+            self.status |= status | NEEDS_RESET;
+            if self.started_again {
+                return;
+            }
+            tracing::warn!(device = %self.label.name, taken_back = format!("{taken_back:#x}"), "a driver takes back a status bit of a device it did not reset since it started it: the device needs a reset");
+            self.started_again = true;
+            self.unjoined = false;
+            self.held = None;
+            let ended = self.backend.reset();
+            self.ending = std::mem::take(&mut self.ending).and(ended);
+            self.config_changed();
+            return;
+        }
         if status & FEATURES_OK != 0 && self.driver_features & !self.backend.features() != 0 {
             status &= !FEATURES_OK;
         }
@@ -638,6 +681,16 @@ impl Transport {
             self.started_again = true;
             let ended = self.backend.reset();
             self.ending = std::mem::take(&mut self.ending).and(ended);
+            self.config_changed();
+            return;
+        }
+        if self.status & FEATURES_OK == 0 {
+            // A driver that asked for what the device does not offer, or
+            // never had FEATURES_OK, starts nothing: the device runs only
+            // with what it offers.
+            tracing::warn!(device = %self.label.name, features = format!("{:#x}", self.driver_features & !self.backend.features()), "a driver starts a device whose features it did not settle: the device needs a reset");
+            self.begun = true;
+            self.status |= NEEDS_RESET;
             self.config_changed();
             return;
         }
@@ -907,6 +960,10 @@ impl Transport {
             Err(Unstarted::Backend(error)) => {
                 tracing::debug!(error = format!("{error:#}"), device = %self.label.name, "a block its driver could not start waits still for its storage server");
                 self.status |= NEEDS_RESET;
+                // Whoever tried it (a mend, or a resume's repair while no mend
+                // could run, the machine held), a mend is asked again: nothing
+                // else starts it once its server is back.
+                self.backend.mend_later();
             }
         }
     }
@@ -939,6 +996,18 @@ impl Transport {
                 raised.push(setting.vector);
                 self.msix.trigger(setting.vector);
             }
+        }
+    }
+
+    /// The features a state holds: those settled whole (once FEATURES_OK is
+    /// set nothing beyond the offer was taken, and a block whose link is down
+    /// offers nothing at the save though its driver runs with them), and of
+    /// those not settled, only what the device offers, so that nothing
+    /// beyond it is ever in a state.
+    fn saved_features(&self) -> u64 {
+        match self.status & FEATURES_OK != 0 {
+            true => self.driver_features,
+            false => self.driver_features & self.backend.features(),
         }
     }
 
@@ -978,7 +1047,7 @@ impl Transport {
             transport: Some(saved::Transport {
                 device_feature_select: self.device_feature_select,
                 driver_feature_select: self.driver_feature_select,
-                driver_features: self.driver_features,
+                driver_features: self.saved_features(),
                 config_vector: u32::from(self.config_vector),
                 status: u32::from(self.status),
                 generation: u32::from(self.generation),
@@ -1035,11 +1104,18 @@ impl Transport {
             transport.queues.len(),
             self.settings.len()
         );
+        // Features settled (FEATURES_OK) that the device no longer offers
+        // are refused: its driver runs with them. Unsettled ones were never
+        // in force, and are left out (a state of a build before kept them).
+        let beyond = transport.driver_features & !self.backend.features();
+        let settled = transport.status & u32::from(FEATURES_OK) != 0;
         anyhow::ensure!(
-            transport.driver_features & !self.backend.features() == 0,
-            "{name} was using features {:#x} that it no longer offers",
-            transport.driver_features & !self.backend.features()
+            beyond == 0 || !settled,
+            "{name} was using features {beyond:#x} that it no longer offers"
         );
+        if beyond != 0 {
+            tracing::warn!(device = %name, features = format!("{beyond:#x}"), "a saved device holds features its driver asked for and never had: they are left out");
+        }
         self.config.restore(&device.config)?;
         self.msix.restore(
             device
@@ -1051,7 +1127,13 @@ impl Transport {
         let byte = |value: u32| u8::try_from(value).context("a saved number is out of range");
         self.device_feature_select = transport.device_feature_select;
         self.driver_feature_select = transport.driver_feature_select;
-        self.driver_features = transport.driver_features;
+        // Settled, they are taken whole: the check above refused any bit
+        // beyond the offer, and a block whose link is down offers nothing
+        // now though its driver runs with them.
+        self.driver_features = match settled {
+            true => transport.driver_features,
+            false => transport.driver_features & self.backend.features(),
+        };
         self.config_vector = narrow(transport.config_vector)?;
         self.status = byte(transport.status)?;
         self.begun = self.status & DRIVER_OK != 0;
@@ -1081,13 +1163,18 @@ impl Transport {
             );
         }
         self.place_notifications();
-        if self.label.kind == saved::Kind::Block
+        let left_by_its_link = self.label.kind == saved::Kind::Block
             && !self.started_again
-            && self.status & DRIVER_OK != 0
-            && self.status & NEEDS_RESET != 0
-        {
+            && self.status & (DRIVER_OK | FEATURES_OK) == DRIVER_OK | FEATURES_OK
+            && self.status & NEEDS_RESET != 0;
+        if left_by_its_link {
             tracing::info!(device = %name, "a block left needing a reset when its link went down goes on where its requests stood");
             self.status &= !NEEDS_RESET;
+        }
+        if self.status & (DRIVER_OK | FEATURES_OK) == DRIVER_OK {
+            // Started by a build before without its features settled: it
+            // comes back as this build answers such a start, needing a reset.
+            self.status |= NEEDS_RESET;
         }
         self.unusable = self.status & (DRIVER_OK | NEEDS_RESET) == DRIVER_OK | NEEDS_RESET
             && self.queues_from(Activated::FromState, &positions).is_err();
@@ -1111,6 +1198,16 @@ impl Transport {
                     self.unusable = true;
                     self.status |= NEEDS_RESET;
                     self.generation = self.generation.wrapping_add(1);
+                }
+                // A block its link left needing a reset, whose storage server
+                // is still out of reach: the machine comes back without it,
+                // and it is started once the server is back, as one whose
+                // driver's start found it so.
+                Err(Unstarted::Backend(error)) if left_by_its_link => {
+                    tracing::warn!(error = format!("{error:#}"), device = %name, "a block its link left needing a reset cannot be joined yet: the machine comes back, and the block is started once its storage server is back");
+                    self.status |= NEEDS_RESET;
+                    self.unjoined = true;
+                    self.backend.mend_later();
                 }
                 Err(Unstarted::Backend(error)) => {
                     return Err(error.context(format!("{name} cannot go on")));
@@ -1322,7 +1419,9 @@ impl Function for Transport {
 
 impl Drop for Transport {
     fn drop(&mut self) {
-        let _ended = self.backend.shutdown();
+        // The machine goes, or the device is taken away: it is ended, never
+        // reset, so that nothing waits on what serves it.
+        let _ended = self.backend.end();
         let wanted = self.registered;
         if let Some(old) = wanted {
             for (index, event) in self.notify.iter().enumerate() {

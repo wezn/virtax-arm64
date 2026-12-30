@@ -573,3 +573,86 @@ async fn a_write_given_a_piece_larger_than_a_message_arrives_whole() {
     );
     assert!(sent.concat() == whole);
 }
+
+#[derive(Debug)]
+struct Unread;
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the input could not be read")
+    }
+}
+
+impl std::error::Error for Unread {}
+
+/// How the fake saw each write's input end, once it has seen `count` of them.
+async fn ends(fake: &Fake, count: usize) -> Vec<&'static str> {
+    for _ in 0..200 {
+        let seen = fake::lock(&fake.state.writes_ended).clone();
+        if seen.len() >= count {
+            return seen;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    fake::lock(&fake.state.writes_ended).clone()
+}
+
+/// An input that fails is never taken for the file's end: try_write cuts the call and answers the input's own failure,
+/// where the same pieces through write, the failure left out as a stream of bytes must, end the call as if whole.
+#[tokio::test]
+async fn a_write_whose_input_fails_is_cut_never_ended() {
+    let (fake, client) = Fake::start().await;
+    fake.answer("Fs.Write", &entry(b"/f"));
+    let fs = client.machine("mch_1").fs();
+    let failing = tokio_stream::iter(vec![Ok(b"one".to_vec()), Ok(b"two".to_vec()), Err(Unread)]);
+    match fs.try_write("/f", failing, None, None).await {
+        Err(virtax::WriteFailed::Input(Unread)) => {}
+        other => panic!("the input's own failure, not {other:?}"),
+    }
+    assert_eq!(ends(&fake, 1).await, ["cut"]);
+    let sent: Vec<Vec<u8>> = fake
+        .asked::<api::WriteRequest>("Fs.Write")
+        .into_iter()
+        .filter_map(|request| match request.request {
+            Some(Write::Chunk(chunk)) => Some(chunk.bytes),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent.concat(), b"onetwo");
+
+    let unfailing = tokio_stream::iter(vec![b"one".to_vec(), b"two".to_vec()]);
+    fs.write("/f", unfailing, None, None).await.unwrap();
+    assert_eq!(ends(&fake, 2).await, ["cut", "ended"]);
+}
+
+#[tokio::test]
+async fn a_write_whose_input_does_not_fail_answers_as_write_does() {
+    let (fake, client) = Fake::start().await;
+    fake.answer("Fs.Write", &entry(b"/f"));
+    let whole = tokio_stream::iter(vec![Ok::<_, Unread>(b"one".to_vec())]);
+    let written = client
+        .machine("mch_1")
+        .fs()
+        .try_write("/f", whole, None, None)
+        .await;
+    assert_eq!(written.unwrap().path, b"/f");
+    assert_eq!(ends(&fake, 1).await, ["ended"]);
+    fake.fail("Fs.Write", Status::resource_exhausted("no space"));
+    let refused = client
+        .machine("mch_1")
+        .fs()
+        .try_write(
+            "/f",
+            tokio_stream::iter(vec![Ok::<_, Unread>(b"x".to_vec())]),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(virtax::WriteFailed::Write(Error::Exhausted(_)))
+        ),
+        "{refused:?}"
+    );
+}

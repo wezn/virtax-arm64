@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""The nightly's last stage: it keeps staging's logs small, after every other stage has taken from them what it
+reads, so that no log grows without bound and none needs a hand.
+
+    logs --out DIR --budget SECONDS --run RUN
+    logs --cleanup --run RUN          (nothing to undo: it makes nothing in the cluster)
+
+It touches nothing unless staging's lock is this run's (its owner on the control host says "nightly RUN since").
+On every staging host (the control host and each worker) it reads the logs of virtax's own programs from the
+programs themselves: every regular *.log a process of a virtax-* program holds as its standard output or error
+(a worker's storage.log and worker.log, control's and the ingress's logs on the control host). Then:
+  - a log of more than 1 GiB keeps its last 200 MiB as <name>.kept (replacing the one before) and is emptied in place
+    (truncate), its programs left running: only when every descriptor any process has of it is open with O_APPEND
+    (its flags in /proc/PID/fdinfo), so that each writes on at the new end; a log some holder has without O_APPEND is
+    left as it is, and said. What is written between the last read of it and the truncate, a moment, is lost. A copy
+    that fails is said, its partial .kept.new removed, and the log is not emptied. A live vmm's log is no part of
+    this (its vmm opens it without O_APPEND): one over the most is said;
+  - in each worker's vmm directory (vmm/ beside its worker.log), a vmm.ID.log older than 3 days with no vmm.ID.sock
+    beside it (its vmm is gone) is removed; a live vmm's log is never touched;
+  - a <name>.kept-DATE left beside a log (kept by hand) is removed once it is older than 7 days.
+Nothing under /etc/boxd, /var/lib/boxd or /mnt/boxd-data is touched.
+
+Checks: staging is held by this run, each host is reached, every log emptied kept its last bytes, and no big log is
+left for want of O_APPEND. Figures, per host H (its name with _ for
+-): logs_H_bytes_before and _after (the bytes of the logs it found, the .kept files apart), logs_H_vmm_logs_before
+and _after, logs_H_emptied (logs emptied), logs_H_vmm_logs_removed. NIGHTLY_LOGS_DRY=1 says what it would do and
+does nothing.
+"""
+
+import base64
+import os
+import shlex
+
+import nightly
+
+OVER = 1 << 30
+KEEP = 200 << 20
+VMM_DAYS = 3
+KEPT_DAYS = 7
+DRY = os.environ.get("NIGHTLY_LOGS_DRY") == "1"
+
+# Run as root on a host, read from its standard input (bash -s): each line it writes is one of these, the path last
+# so that a path may hold a space:
+#   log BYTES_BEFORE BYTES_AFTER emptied|small|dry|left|failed REASON PATH
+#   vmmbig BYTES PATH            (a live vmm's log over the most: said, never emptied, its vmm holding it as it opened it)
+#   vmm COUNT_BEFORE COUNT_AFTER REMOVED DIRECTORY
+#   kept removed|dry PATH
+HOST = r"""
+set -uo pipefail
+over=$1 keep=$2 vmm_days=$3 kept_days=$4 dry=$5
+untouched() { case "$1" in /etc/boxd/*|/var/lib/boxd/*|/mnt/boxd-data/*) return 0 ;; esac; return 1; }
+declare -A logs
+for fd in /proc/[0-9]*/fd/1 /proc/[0-9]*/fd/2; do
+    pid=${fd#/proc/}; pid=${pid%%/*}
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
+    case "${exe##*/}" in virtax-*) ;; *) continue ;; esac
+    path=$(readlink "$fd" 2>/dev/null) || continue
+    case "$path" in /*.log) ;; *) continue ;; esac
+    [ -f "$path" ] && [ ! -L "$path" ] && ! untouched "$path" && logs[$path]=1
+done
+# Every descriptor any process has of $1 that is not open with O_APPEND (02000 in fdinfo's octal flags).
+not_appending() {
+    local fd target flags
+    for fd in /proc/[0-9]*/fd/*; do
+        target=$(readlink "$fd" 2>/dev/null) || continue
+        [ "$target" = "$1" ] || continue
+        flags=$(awk '/^flags:/ { print $2 }' "${fd%/fd/*}/fdinfo/${fd##*/}" 2>/dev/null)
+        if [ -z "$flags" ] || [ $(( 8#$flags & 8#2000 )) -eq 0 ]; then
+            echo "${fd#/proc/}"
+        fi
+    done
+}
+# $1's last bytes, at most $keep, as $1.kept: those up to its size when it is read, then what it grew by meanwhile;
+# then it is emptied. Lines written between the second read and the truncate (a moment) are lost. dd reads by byte,
+# with no pipe whose reader may stop first; the copy must hold every byte it was to, or the log is not emptied (dd
+# says nothing of a short read). Whatever is at .kept.new is removed first, so that a link put there is never
+# written through.
+keep_and_empty() {
+    local path=$1 size grown start
+    rm -f "$path.kept.new" || return 1
+    size=$(stat -c %s "$path") || return 1
+    start=$(( size > keep ? size - keep : 0 ))
+    if dd if="$path" of="$path.kept.new" iflag=skip_bytes,count_bytes skip="$start" count=$(( size - start )) \
+            status=none \
+        && grown=$(stat -c %s "$path") \
+        && dd if="$path" of="$path.kept.new" iflag=skip_bytes,count_bytes skip="$size" count=$(( grown - size )) \
+            oflag=append conv=notrunc status=none \
+        && [ "$(stat -c %s "$path.kept.new")" -eq $(( grown - start )) ] \
+        && mv -f "$path.kept.new" "$path.kept" \
+        && truncate -s 0 "$path"; then
+        return 0
+    fi
+    rm -f "$path.kept.new"
+    return 1
+}
+for path in "${!logs[@]}"; do
+    before=$(stat -c %s "$path")
+    case "$path" in
+    */vmm/vmm.*.log)
+        [ "$before" -gt "$over" ] && echo "vmmbig $before $path"
+        continue ;;
+    esac
+    if [ "$before" -le "$over" ]; then
+        echo "log $before $before small - $path"
+    else
+        holders=$(not_appending "$path" | tr '\n' ',')
+        if [ -n "$holders" ]; then
+            echo "log $before $before left held-without-O_APPEND:${holders%,} $path"
+        elif [ "$dry" = 1 ]; then
+            echo "log $before $before dry - $path"
+        elif keep_and_empty "$path"; then
+            echo "log $before $(stat -c %s "$path") emptied - $path"
+        else
+            echo "log $before $(stat -c %s "$path") failed its-last-bytes-were-not-kept $path"
+        fi
+    fi
+    for kept in "$path".kept-*; do
+        if [ ! -f "$kept" ] || [ -L "$kept" ]; then continue; fi
+        if [ -n "$(find "$kept" -maxdepth 0 -type f -mtime +"$kept_days")" ]; then
+            if [ "$dry" = 1 ]; then echo "kept dry $kept"; else rm -f "$kept" && echo "kept removed $kept"; fi
+        fi
+    done
+    if [ "${path##*/}" = worker.log ] && [ -d "${path%/*}/vmm" ]; then
+        vmm=${path%/*}/vmm
+        count=$(find "$vmm" -maxdepth 1 -type f -name 'vmm.*.log' | wc -l)
+        removed=0
+        while IFS= read -r -d '' log; do
+            untouched "$log" && continue
+            [ -e "${log%.log}.sock" ] && continue
+            [ "$dry" = 1 ] || rm -f "$log"
+            removed=$((removed + 1))
+        done < <(find "$vmm" -maxdepth 1 -type f -name 'vmm.*.log' -mtime +"$vmm_days" -print0)
+        after=$count
+        [ "$dry" = 1 ] || after=$(find "$vmm" -maxdepth 1 -type f -name 'vmm.*.log' | wc -l)
+        echo "vmm $count $after $removed $vmm"
+    fi
+done
+"""
+# The lock run.py takes on the control host: its owner says "nightly RUN since TIME".
+LOCK_OWNER = os.environ.get("NIGHTLY_LOCK", "/var/tmp/virtax-staging.lock.d") + "/owner"
+
+
+def host_figure(host, what):
+    return f"logs_{host.replace('-', '_')}_{what}"
+
+
+def keep_small(stage, host):
+    script = base64.b64encode(HOST.encode()).decode()
+    # Root reads the script from its standard input: no file of it is made on the host.
+    command = (f"echo {script} | base64 -d | sudo -n bash -s -- {OVER} {KEEP} {VMM_DAYS} {KEPT_DAYS} "
+               f"{1 if DRY else 0}")
+    status, out, err = nightly.ssh(host, command, timeout=max(60, min(900, int(stage.left()))))
+    if status != 0:
+        stage.check(f"{host}'s logs are reached", False, f"exit {status}: {' '.join(err.split())[:300]}")
+        return
+    stage.check(f"{host}'s logs are reached", True)
+    before = after = vmm_before = vmm_after = emptied = removed = 0
+    left, failed = [], []
+    for line in out.splitlines():
+        kind = line.split(" ", 1)[0]
+        if kind == "log" and len(line.split(" ", 5)) == 6:
+            _, was, now, done, why, path = line.split(" ", 5)
+            before += int(was)
+            after += int(now)
+            emptied += done == "emptied"
+            if done == "left":
+                left.append(f"{path} ({why})")
+            if done == "failed":
+                failed.append(path)
+            if done != "small":
+                stage.say(f"{host}: {path}: {done} ({int(was) >> 20} MiB, now {int(now) >> 20} MiB)"
+                          + (f": {why}" if why != "-" else ""))
+        elif kind == "vmmbig" and len(line.split(" ", 2)) == 3:
+            _, size, path = line.split(" ", 2)
+            stage.say(f"{host}: {path}: a live vmm's log of {int(size) >> 20} MiB, over the most; left to its vmm")
+        elif kind == "vmm" and len(line.split(" ", 4)) == 5:
+            _, was, now, gone, directory = line.split(" ", 4)
+            vmm_before += int(was)
+            vmm_after += int(now)
+            removed += int(gone)
+            stage.say(f"{host}: {directory}: {was} vmm logs, {gone} of a gone vmm older than {VMM_DAYS} days "
+                      f"{'would go' if DRY else 'removed'}, {now} left")
+        elif kind == "kept" and len(line.split(" ", 2)) == 3:
+            stage.say(f"{host}: {line.split(' ', 2)[2]}: older than {KEPT_DAYS} days, "
+                      f"{'would be removed' if DRY else 'removed'}")
+    stage.check(f"every big log of {host} that was emptied kept its last bytes", not failed, "; ".join(failed))
+    stage.check(f"no big log of {host} is left for want of O_APPEND", not left, "; ".join(left))
+    for what, value, unit in (("bytes_before", before, "bytes"), ("bytes_after", after, "bytes"),
+                              ("vmm_logs_before", vmm_before, "logs"), ("vmm_logs_after", vmm_after, "logs"),
+                              ("emptied", emptied, "logs"), ("vmm_logs_removed", removed, "logs")):
+        stage.figure(host_figure(host, what), value, unit, None)
+
+
+def holds_the_lock(stage):
+    """Whether staging's lock is this run's, as run.py took it; said as a check when it is not."""
+    status, out, _ = nightly.ssh(nightly.CONTROL, f"cat {shlex.quote(LOCK_OWNER)} 2>/dev/null", timeout=60)
+    owner = " ".join(out.split())
+    held = status == 0 and owner.startswith(f"nightly {stage.run} since ")
+    stage.check("staging is held by this run", held, f"the lock's owner is {owner!r}" if owner else
+                f"{nightly.CONTROL} has no {LOCK_OWNER}")
+    return held
+
+
+def body(stage):
+    if DRY:
+        stage.notes.append("A dry run: what it would do is said, and nothing is done; the lock is not asked.")
+    elif not holds_the_lock(stage):
+        stage.notes.append("Staging is not held by this run: nothing is touched.")
+        return
+    for host in [nightly.CONTROL, *nightly.WORKERS]:
+        keep_small(stage, host)
+
+
+if __name__ == "__main__":
+    nightly.main("logs", 60, body)

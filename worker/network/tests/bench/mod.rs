@@ -465,6 +465,18 @@ impl Bench {
     }
 
     pub fn run(&mut self, program: Program, packet: &[u8], context: &SkBuff) -> Run {
+        self.run_times(program, packet, context, 1).0
+    }
+
+    /// Runs `program` on `packet` `repeat` times: the last run, and the
+    /// kernel's mean of them in nanoseconds.
+    pub fn run_times(
+        &mut self,
+        program: Program,
+        packet: &[u8],
+        context: &SkBuff,
+        repeat: u32,
+    ) -> (Run, u32) {
         let ebpf = if program.on_the_edge() {
             &mut self.edge
         } else {
@@ -490,7 +502,7 @@ impl Bench {
             size_out: u32::try_from(out.len()).expect("a buffer size"),
             data_in: packet.as_ptr() as u64,
             data_out: out.as_mut_ptr() as u64,
-            repeat: 1,
+            repeat,
             context_size_in: u32::try_from(size_of::<SkBuff>()).expect("a context size"),
             context_in: (&raw const *context) as u64,
             ..TestRun::default()
@@ -508,11 +520,14 @@ impl Bench {
         let trace = array::<Trace>(ebpf, names::TRACE)
             .get(&0, 0)
             .expect("trace");
-        Run {
-            action: attr.retval.cast_signed(),
-            packet: out,
-            trace,
-        }
+        (
+            Run {
+                action: attr.retval.cast_signed(),
+                packet: out,
+                trace,
+            },
+            attr.duration,
+        )
     }
 
     /// A packet from the outside arriving at the ingress node's card.
@@ -593,6 +608,24 @@ impl Bench {
         context.cb[3] = u32::from_be_bytes(public.0);
         context.cb[4] = u32::from(public.1);
         self.run(Program::FromOtherHosts, packet, &context)
+    }
+
+    /// [`Self::sent_to_the_worker`] `runs` times: the last run, and the
+    /// kernel's mean in nanoseconds.
+    pub fn timed_to_the_worker(
+        &mut self,
+        packet: &[u8],
+        wrapper: Address,
+        wrapping: u32,
+        public: (Address, u16),
+        runs: u32,
+    ) -> (Run, u32) {
+        let mut context = SkBuff::default();
+        context.cb[0] = u32::from_be_bytes(wrapper);
+        context.cb[1] = wrapping;
+        context.cb[3] = u32::from_be_bytes(public.0);
+        context.cb[4] = u32::from(public.1);
+        self.run_times(Program::FromOtherHosts, packet, &context, runs)
     }
 }
 

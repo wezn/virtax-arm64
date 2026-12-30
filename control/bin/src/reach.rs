@@ -242,7 +242,8 @@ impl Api {
             .workers
             .to(&at, virtax_cluster::ports::WORKERS)
             .map_err(|_| unreachable(machine))?;
-        let proof = NodeProof::new(self.cluster.common().node_key.as_ref());
+        let proof = NodeProof::new(Some(&self.cluster.common().node_key))
+            .map_err(|refused| Status::internal(refused.to_string()))?;
         Ok((ReachClient::with_interceptor(channel, proof.carry()), at))
     }
 
@@ -288,7 +289,8 @@ impl Api {
             async move {
                 let channel = virtax_program::tcp_channel(&address, virtax_cluster::ports::WORKERS)
                     .map_err(|error| Status::unavailable(format!("{error:#}")))?;
-                let proof = NodeProof::new(key.as_ref());
+                let proof = NodeProof::new(Some(&key))
+                    .map_err(|refused| Status::internal(refused.to_string()))?;
                 let mut reach = ReachClient::with_interceptor(channel, proof.carry());
                 ask_runs(&mut reach, machine, at, keep).await
             }
@@ -346,7 +348,8 @@ impl Api {
             .workers
             .to(&at, virtax_cluster::ports::WORKERS)
             .map_err(|_| unreachable(machine))?;
-        let proof = NodeProof::new(self.cluster.common().node_key.as_ref());
+        let proof = NodeProof::new(Some(&self.cluster.common().node_key))
+            .map_err(|refused| Status::internal(refused.to_string()))?;
         Ok((
             tonic::client::Grpc::new(InterceptedService::new(channel, proof.carry())),
             at,

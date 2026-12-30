@@ -198,19 +198,39 @@ pub fn names(names: &[String]) -> Result<Vec<String>, Status> {
         .collect()
 }
 
-/// The refusal of the first of `from`'s blocks that the apply would not read
-/// as a block of addresses, named as given.
+/// The refusal of the first of `from`'s blocks that is no block of
+/// addresses, named as given: one the apply would not read, and one whose
+/// address is not the block's first (10.50.0.6/24, where 10.50.0.0/24 or
+/// 10.50.0.6/32 is meant), which an ingress node would not read as written.
 pub fn blocks(from: Option<&AddressBlocks>) -> Result<(), Status> {
     match from
         .into_iter()
         .flat_map(|from| &from.blocks)
-        .find(|block| virtax_cluster::apply::Block::parse(block).is_none())
+        .find(|block| virtax_cluster::apply::Block::parse(block).is_none() || !its_first(block))
     {
         Some(block) => Err(failure::refused(&NotABlock {
             block: block.clone(),
         })),
         None => Ok(()),
     }
+}
+
+/// Whether a block's address, as written, is its first: no bit of it under
+/// the prefix is set. An address alone is a block of one.
+fn its_first(block: &str) -> bool {
+    let Some((address, prefix)) = block.split_once('/') else {
+        return true;
+    };
+    let (Ok(address), Ok(prefix)) = (address.parse::<IpAddr>(), prefix.parse::<u32>()) else {
+        return false;
+    };
+    let (number, bits): (u128, u32) = match address {
+        IpAddr::V4(address) => (u128::from(u32::from(address)), 32),
+        IpAddr::V6(address) => (u128::from(address), 128),
+    };
+    let under = bits.saturating_sub(prefix);
+    let mask = u128::MAX.checked_shr(128 - under).unwrap_or(0);
+    under <= bits && number & mask == 0
 }
 
 pub fn from(from: Option<&AddressBlocks>) -> Result<(), Status> {
@@ -286,6 +306,38 @@ mod tests {
     use virtax_machine::proto::{PortOrRange, PortRange, Rules, port_or_range};
 
     use super::*;
+
+    fn from(blocks: &[&str]) -> AddressBlocks {
+        AddressBlocks {
+            blocks: blocks.iter().map(|block| (*block).to_owned()).collect(),
+        }
+    }
+
+    /// A block's address is its first: 10.50.0.6/24 is refused, named as
+    /// given, as an ingress node would not read it as written; the block it
+    /// might mean either way, and an address alone, are taken.
+    #[test]
+    fn a_block_whose_address_is_not_its_first_is_refused() {
+        let refused = blocks(Some(&from(&["10.50.0.0/24", "10.50.0.6/24"]))).unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+        assert!(
+            String::from_utf8_lossy(refused.details()).contains("10.50.0.6/24"),
+            "named as given: {refused:?}"
+        );
+        for taken in [
+            "10.50.0.0/24",
+            "10.50.0.6/32",
+            "10.50.0.6",
+            "0.0.0.0/0",
+            "2001:db8::/32",
+            "2001:db8::5/128",
+        ] {
+            assert!(blocks(Some(&from(&[taken]))).is_ok(), "{taken}");
+        }
+        for refused in ["2001:db8::5/64", "10.50.0.1/31", "10.50.0.0/33"] {
+            assert!(blocks(Some(&from(&[refused]))).is_err(), "{refused}");
+        }
+    }
 
     fn port(port: u32) -> PortOrRange {
         PortOrRange {

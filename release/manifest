@@ -34,7 +34,7 @@ manifest = {
     "guest_source": source,
     "guest_files": files,
     "guest_change": change,
-    "knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after", "common.usage_reports", "own.evpn", "common.reserved", "own.api_listen"],
+    "knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after", "common.usage_reports", "own.evpn", "common.reserved", "own.api_listen", "common.registry_token_hosts"],
     "applies": json.loads(os.environ["VIRTAX_APPLIES"]),
 }
 # The C library the programs need at the least (release/glibc-needed), when the build says it.

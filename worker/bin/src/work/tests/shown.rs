@@ -174,47 +174,20 @@ async fn a_worker_whose_processors_show_as_much_or_more_takes_the_machine() {
 }
 
 /// A worker whose KVM does not take an MSR the machine's state carries
-/// refuses the machine at once, naming each it lacks: the move ends before the
-/// machine is held still, where its restore there would have failed after.
+/// takes the machine all the same: what the state carries is the host's
+/// list, not the machine's, and an MSR left at its reset value is left out
+/// of the restore, whose answer decides.
 #[tokio::test]
-async fn a_worker_whose_kvm_lacks_an_msr_the_machine_carries_refuses_it_before_it_is_held_still() {
-    let Handed {
-        expected,
-        stayed,
-        pauses,
-        state,
-        ..
-    } = hand_over_ending(
+async fn a_worker_whose_kvm_lacks_an_msr_the_machine_carries_takes_it_and_its_restore_decides() {
+    let Handed { expected, .. } = hand_over_named(
         "msrs-lacking",
         Some(vmm::AsBuilt {
             msrs: CARRIED.to_vec(),
             ..built("")
         }),
-        "worker-0",
     )
     .await;
-    assert!(
-        expected.is_empty(),
-        "worker-1 keeps nothing for the machine: {expected:?}"
-    );
-    assert_eq!(pauses, 0, "the machine is never held still");
-    let [why] = stayed.as_slice() else {
-        panic!("the move ends once, and says why: {stayed:?}");
-    };
-    for named in [
-        "worker-1 can never run the machine",
-        "MSR",
-        "0x1db",
-        "0x1dc",
-    ] {
-        assert!(why.contains(named), "it names {named}: {why}");
-    }
-    assert!(
-        !why.contains("0x10,") && !why.ends_with("0x10"),
-        "what worker-1 takes is not named: {why}"
-    );
-    let machine = &state.machines[&MachineId::from("msrs-lacking")];
-    assert_eq!(machine.on, Some("worker-0".into()));
+    assert_eq!(expected.len(), 1, "worker-1 expects it: {expected:?}");
 }
 
 /// A worker whose KVM takes every MSR the machine's state carries takes it.
@@ -305,5 +278,27 @@ fn a_worker_of_a_build_before_reads_what_the_machine_is_shown_as_nothing() {
                 assets: Some("a".into()),
             }),
         }
+    );
+}
+
+/// A worker whose processors cannot show the machine what it is shown says so
+/// at the Expect, and is not asked again in that run of the machine: a
+/// second move to it, as a drain that picks it again asks, is called off at
+/// once, holding nothing.
+#[tokio::test]
+async fn a_second_move_to_a_worker_whose_processors_show_less_is_called_off_at_once() {
+    let handed = hand_over_ending("shows-less-moved-again", Some(built(SHOWN)), "worker-0").await;
+    let (pauses_before, _, took) = handed.twice.expect("moved twice");
+    assert_eq!(handed.pauses, pauses_before, "never held still");
+    assert!(
+        took < Duration::from_secs(2),
+        "called off at once: {took:?}"
+    );
+    let [.., last] = handed.stayed.as_slice() else {
+        panic!("the moves end, each saying why: {:?}", handed.stayed);
+    };
+    assert!(
+        last.contains("worker-1 can never run the machine, as it said before in this run of it"),
+        "{last}"
     );
 }

@@ -182,6 +182,9 @@ struct Writing {
     /// What the client asked to change that is not the file's bytes or mode:
     /// its times and its owner, set once it is written at its close.
     then: Settings,
+    /// Opened for a new file (exclusive): written at the close only where
+    /// nothing is then, and refused if anything is.
+    new: bool,
 }
 
 /// A directory opened to be listed: its path until the first READDIR, then
@@ -279,8 +282,10 @@ fn home_if_empty(path: SftpString) -> FilePath {
     }
 }
 
+/// A name as the client is given it: its bytes as the machine has them,
+/// UTF-8 or not, so that two names are never made one.
 fn text(bytes: &[u8]) -> SftpString {
-    SftpString::from(String::from_utf8_lossy(bytes).into_owned())
+    SftpString::from(bytes)
 }
 
 fn length_of(size: usize) -> u64 {
@@ -423,6 +428,7 @@ impl Answering {
             change,
             charge,
             then: Settings::default(),
+            new: flags.contains(OpenFlags::EXCLUDE),
         })))
     }
 
@@ -484,6 +490,7 @@ impl Answering {
             change,
             charge,
             then,
+            new,
             ..
         } = writing;
         if change == Change::Unchanged {
@@ -503,11 +510,21 @@ impl Answering {
             }
         };
         let (written, ()) = tokio::join!(
-            self.init.write(path.clone(), mode, Some(size), arrive),
+            self.init.write(path.clone(), mode, Some(size), new, arrive),
             sending
         );
         drop(charge);
         written.map_err(|failed| refused(&failed))?;
+        // An owner given clears the set-id bits of the mode just written:
+        // the mode goes again in the last set, with the owner, which init
+        // sets first, so that the file keeps the mode it was given.
+        let then = match (then.uid.is_some() || then.gid.is_some(), mode) {
+            (true, Some(mode)) => Settings {
+                mode: Some(mode),
+                ..then
+            },
+            _ => then,
+        };
         self.set_then(path, then).await
     }
 
@@ -820,8 +837,14 @@ impl Handler for Answering {
     }
 
     async fn remove(&mut self, id: u32, filename: SftpString) -> Answer<Status> {
+        let path = home_if_empty(filename);
+        // A file or a symlink alone, as sftp's remove is: a directory, even
+        // an empty one, goes by rmdir.
+        if self.entry(path.clone()).await?.kind == EntryType::Directory {
+            return Err(failure("this is a directory"));
+        }
         self.init
-            .remove(home_if_empty(filename), false)
+            .remove(path, false)
             .await
             .map_err(|failed| refused(&failed))?;
         Ok(ok(id))
@@ -916,6 +939,45 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    /// Far past any wait that succeeds, however slow the machine: a wait
+    /// that reaches it never would have.
+    const NEVER: Duration = Duration::from_secs(30);
+
+    /// Waits until `done`, which a session's work done in the background
+    /// (a file closed as it is dropped, a session that ended) brings about.
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed() < NEVER, "{what} never came");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Whether the file at `path` holds `contents` now.
+    fn holds(path: &std::path::Path, contents: &[u8]) -> bool {
+        std::fs::read(path).is_ok_and(|now| now == contents)
+    }
+
+    /// Opens `path` once a file closed by being dropped has been closed: the
+    /// close goes in the background, and until it is done the open is
+    /// refused as one too many.
+    async fn opened_once_closed(sftp: &SftpSession, path: &str) {
+        let started = std::time::Instant::now();
+        loop {
+            match sftp.open(path).await {
+                Ok(_) => return,
+                Err(refused) if refused.to_string().contains("Too many open files") => {
+                    assert!(
+                        started.elapsed() < NEVER,
+                        "the file dropped was never closed"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(refused) => panic!("{refused}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_file_written_through_sftp_is_read_back_listed_renamed_and_removed() {
         let root = tempfile::tempdir().unwrap();
@@ -926,11 +988,8 @@ mod tests {
         file.write_all(b"hello, machine").await.unwrap();
         file.shutdown().await.unwrap();
         drop(file);
-        settle().await;
-        assert_eq!(
-            std::fs::read(root.path().join("notes/a.txt")).unwrap(),
-            b"hello, machine"
-        );
+        let written = root.path().join("notes/a.txt");
+        until("the file's close", || holds(&written, b"hello, machine")).await;
 
         let mut read = String::new();
         sftp.open("/notes/a.txt")
@@ -959,6 +1018,84 @@ mod tests {
         sftp.remove_dir("/notes").await.unwrap();
         assert!(!root.path().join("notes").exists());
         assert_eq!(sftp.canonicalize(".").await.unwrap().as_bytes(), b"/");
+    }
+
+    /// A name is taken and given as its bytes: two files whose names differ
+    /// only in a byte that is no UTF-8 arrive as two, are listed under their
+    /// own names, and are fetched, resolved and followed by them.
+    #[tokio::test]
+    async fn names_that_are_not_utf8_pass_as_their_bytes() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let sftp = session(root.path()).await;
+        sftp.create_dir("/mine").await.unwrap();
+        let names: [&[u8]; 2] = [b"caf\xe8.txt", b"caf\xe9.txt"];
+        for name in names {
+            let path = [&b"/mine/"[..], name].concat();
+            let mut file = sftp.create(path.as_slice()).await.unwrap();
+            file.write_all(name).await.unwrap();
+            file.shutdown().await.unwrap();
+        }
+        until("both files' close", || {
+            names.iter().all(|name| {
+                holds(
+                    &root
+                        .path()
+                        .join("mine")
+                        .join(std::ffi::OsStr::from_bytes(name)),
+                    name,
+                )
+            })
+        })
+        .await;
+        let mut on_disk: Vec<Vec<u8>> = std::fs::read_dir(root.path().join("mine"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().as_bytes().to_vec())
+            .collect();
+        on_disk.sort();
+        assert_eq!(
+            on_disk,
+            names.map(<[u8]>::to_vec),
+            "two files, under their own names"
+        );
+
+        let mut listed: Vec<Vec<u8>> = sftp
+            .read_dir("/mine")
+            .await
+            .unwrap()
+            .map(|entry| entry.file_name().into_bytes())
+            .collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            names.map(<[u8]>::to_vec),
+            "listed under their own names"
+        );
+
+        for name in names {
+            let path = [&b"/mine/"[..], name].concat();
+            let mut read = Vec::new();
+            sftp.open(path.as_slice())
+                .await
+                .unwrap()
+                .read_to_end(&mut read)
+                .await
+                .unwrap();
+            assert_eq!(read, name, "fetched under its own name");
+            assert_eq!(
+                sftp.canonicalize(path.as_slice()).await.unwrap().as_bytes(),
+                path.as_slice(),
+                "resolved under its own name"
+            );
+        }
+        let link = root.path().join(std::ffi::OsStr::from_bytes(b"link\xff"));
+        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(b"mine/caf\xe8.txt"), &link)
+            .unwrap();
+        assert_eq!(
+            sftp.read_link(&b"/link\xff"[..]).await.unwrap().as_bytes(),
+            b"mine/caf\xe8.txt",
+            "followed to its own name"
+        );
     }
 
     /// A file fetched is one file from its opening to its end: a new file
@@ -1017,6 +1154,163 @@ mod tests {
         let raw = russh_sftp::client::RawSftpSession::new(client);
         raw.init().await.unwrap();
         raw
+    }
+
+    /// A file written through the gateway keeps the mode it was given, its
+    /// set-id bits among it, whatever owner it is given: the owner given
+    /// while it is written does not take them at its close.
+    #[tokio::test]
+    async fn a_written_file_keeps_its_set_id_bits_whatever_owner_it_is_given() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let (own, group) = {
+            let root = std::fs::metadata(root.path()).unwrap();
+            (root.uid(), root.gid())
+        };
+        let raw = raw(Backend::fake(root.path().to_path_buf())).await;
+        let handle = raw
+            .open(
+                "/tool",
+                OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE,
+                FileAttributes::empty(),
+            )
+            .await
+            .unwrap()
+            .handle;
+        raw.write(handle.clone(), 0, b"#!/bin/sh\n".to_vec())
+            .await
+            .unwrap();
+        raw.fsetstat(
+            handle.clone(),
+            asked(|attrs| {
+                attrs.permissions = Some(0o4755);
+                attrs.uid = Some(own);
+                attrs.gid = Some(group);
+            }),
+        )
+        .await
+        .unwrap();
+        raw.close(handle).await.unwrap();
+        let written = std::fs::metadata(root.path().join("tool")).unwrap();
+        assert_eq!(written.permissions().mode() & 0o7777, 0o4755);
+        assert_eq!((written.uid(), written.gid()), (own, group));
+    }
+
+    /// An sftp open that asks for a new file is refused, and writes nothing,
+    /// if anything is at the path when the file is written at its close:
+    /// of two such opens the second close is refused, and a file made at the
+    /// path meanwhile is kept.
+    #[tokio::test]
+    async fn an_open_for_a_new_file_writes_only_where_nothing_is_at_its_close() {
+        let root = tempfile::tempdir().unwrap();
+        let one = raw(Backend::fake(root.path().to_path_buf())).await;
+        let other = raw(Backend::fake(root.path().to_path_buf())).await;
+        let new = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE;
+        let first = one
+            .open("/lock", new, FileAttributes::empty())
+            .await
+            .unwrap()
+            .handle;
+        let second = other
+            .open("/lock", new, FileAttributes::empty())
+            .await
+            .unwrap()
+            .handle;
+        one.write(first.clone(), 0, b"one".to_vec()).await.unwrap();
+        other
+            .write(second.clone(), 0, b"other".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(code_of(one.close(first).await), StatusCode::Ok);
+        assert_ne!(code_of(other.close(second).await), StatusCode::Ok);
+        assert_eq!(std::fs::read(root.path().join("lock")).unwrap(), b"one");
+
+        let late = one
+            .open("/late", new, FileAttributes::empty())
+            .await
+            .unwrap()
+            .handle;
+        one.write(late.clone(), 0, b"from sftp".to_vec())
+            .await
+            .unwrap();
+        std::fs::write(root.path().join("late"), b"from the machine").unwrap();
+        assert_ne!(code_of(one.close(late).await), StatusCode::Ok);
+        assert_eq!(
+            std::fs::read(root.path().join("late")).unwrap(),
+            b"from the machine"
+        );
+        let left: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 2, "nothing else is left: {left:?}");
+
+        // A link put at the path after the open is something there too:
+        // nothing is written through it.
+        let linked = one
+            .open("/linked", new, FileAttributes::empty())
+            .await
+            .unwrap()
+            .handle;
+        one.write(linked.clone(), 0, b"through".to_vec())
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink("elsewhere", root.path().join("linked")).unwrap();
+        assert_ne!(code_of(one.close(linked).await), StatusCode::Ok);
+        assert!(root.path().join("elsewhere").symlink_metadata().is_err());
+    }
+
+    /// What stands in for init where the gateway is tried answers remove as
+    /// init does: the files API's own cases, the same ones init's test runs.
+    #[tokio::test]
+    async fn the_stand_in_for_init_answers_each_case_of_remove_as_init_does() {
+        use virtax_init_proto::remove_cases::{Answer, CASES, lay};
+        let root = tempfile::tempdir().unwrap();
+        let init = Backend::fake(root.path().to_path_buf())
+            .init(&MachineId::from("m"))
+            .files(None);
+        for (n, case) in CASES.iter().enumerate() {
+            let name = format!("case-{n}");
+            let at = root.path().join(&name);
+            lay(case.laid, &at);
+            let answer = init
+                .remove(format!("/{name}").into_bytes(), case.recursive)
+                .await;
+            match (case.answer, answer) {
+                (Answer::Removed, Ok(_)) => {
+                    assert!(at.symlink_metadata().is_err(), "{case:?}");
+                }
+                (Answer::NotEmpty, Err(FileFailed::NotEmpty(_))) => {
+                    assert!(at.exists(), "{case:?}");
+                }
+                (Answer::NotFound, Err(FileFailed::NotFound(_))) => {}
+                (_, answer) => panic!("{case:?}: {answer:?}"),
+            }
+        }
+    }
+
+    /// An sftp rmdir removes an empty directory and refuses one that is
+    /// not; an sftp remove takes a file or a symlink, never a directory.
+    #[tokio::test]
+    async fn rmdir_removes_an_empty_directory_and_remove_no_directory() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("empty")).unwrap();
+        std::fs::create_dir_all(root.path().join("full/deeper")).unwrap();
+        std::fs::write(root.path().join("full/deeper/leaf"), b"x").unwrap();
+        std::fs::create_dir(root.path().join("kept")).unwrap();
+        std::os::unix::fs::symlink("kept", root.path().join("to-kept")).unwrap();
+        let raw = raw(Backend::fake(root.path().to_path_buf())).await;
+
+        assert_eq!(code_of(raw.remove("/kept").await), StatusCode::Failure);
+        assert!(root.path().join("kept").is_dir());
+        assert_eq!(code_of(raw.remove("/to-kept").await), StatusCode::Ok);
+        assert!(root.path().join("to-kept").symlink_metadata().is_err());
+        assert!(root.path().join("kept").is_dir());
+
+        assert_eq!(code_of(raw.rmdir("/empty").await), StatusCode::Ok);
+        assert!(!root.path().join("empty").exists());
+        assert_ne!(code_of(raw.rmdir("/full").await), StatusCode::Ok);
+        assert!(root.path().join("full/deeper/leaf").exists());
     }
 
     fn asked(change: impl FnOnce(&mut FileAttributes)) -> FileAttributes {
@@ -1346,8 +1640,7 @@ mod tests {
             "{refused}"
         );
         drop(held.pop());
-        settle().await;
-        sftp.open("/f").await.expect("one closed, another opened");
+        opened_once_closed(&sftp, "/f").await;
     }
 
     /// A file written through sftp is one file from its opening to its close:
@@ -1363,11 +1656,8 @@ mod tests {
         file.write_all(&vec![b'A'; 1 << 20]).await.unwrap();
         file.shutdown().await.unwrap();
         drop(file);
-        settle().await;
-        assert_eq!(
-            std::fs::read(root.path().join("put")).unwrap(),
-            vec![b'A'; 2 << 20]
-        );
+        let put = root.path().join("put");
+        until("the file's close", || holds(&put, &vec![b'A'; 2 << 20])).await;
     }
 
     #[tokio::test]
@@ -1381,8 +1671,8 @@ mod tests {
         file.write_all(b"ab").await.unwrap();
         file.shutdown().await.unwrap();
         drop(file);
-        settle().await;
-        assert_eq!(std::fs::read(root.path().join("f")).unwrap(), b"0123ab6789");
+        let f = root.path().join("f");
+        until("the file's close", || holds(&f, b"0123ab6789")).await;
     }
 
     /// MOST_HELD is the most handles a session has open, of every kind
@@ -1409,8 +1699,7 @@ mod tests {
         too_many(sftp.open("/f").await.err().expect("refused"));
         too_many(sftp.read_dir("/").await.err().expect("refused"));
         drop(open.pop());
-        settle().await;
-        sftp.open("/f").await.expect("one closed, another opened");
+        opened_once_closed(&sftp, "/f").await;
 
         let init = Backend::fake_without_open(root.path().to_path_buf())
             .init(&MachineId::from("m"))
@@ -1478,8 +1767,8 @@ mod tests {
     async fn a_session_keeps_at_most_so_much_for_its_files_open_for_writing() {
         const BOUND: u64 = 1 << 20;
         let root = tempfile::tempdir().unwrap();
-        let sftp =
-            session_within(root.path(), Budget::new(BOUND), Budget::new(MOST_BUFFERED)).await;
+        let kept = Budget::new(BOUND);
+        let sftp = session_within(root.path(), kept.clone(), Budget::new(MOST_BUFFERED)).await;
         let mut first = sftp.create("/first").await.unwrap();
         first
             .seek(std::io::SeekFrom::Start(BOUND - 1))
@@ -1508,7 +1797,10 @@ mod tests {
         written(&mut second, &[b'y'; 1 << 10]).await.unwrap();
         first.shutdown().await.unwrap();
         drop(first);
-        settle().await;
+        until("the first file's close", || {
+            kept.used.load(Ordering::Acquire) <= BOUND / 2
+        })
+        .await;
         let mut third = sftp.create("/third").await.unwrap();
         third
             .write_all(&vec![b'z'; (BOUND / 2) as usize])
@@ -1516,15 +1808,12 @@ mod tests {
             .unwrap();
         third.shutdown().await.unwrap();
         second.shutdown().await.unwrap();
-        settle().await;
-        assert_eq!(
-            std::fs::metadata(root.path().join("first")).unwrap().len(),
-            BOUND / 2
-        );
-        assert_eq!(
-            std::fs::read(root.path().join("third")).unwrap().len() as u64,
-            BOUND / 2
-        );
+        let length =
+            |name: &str| std::fs::metadata(root.path().join(name)).map_or(0, |file| file.len());
+        until("the files' closes", || {
+            length("first") == BOUND / 2 && length("third") == BOUND / 2
+        })
+        .await;
     }
 
     /// Every session on a node keeps at most so much together: what one
@@ -1547,12 +1836,10 @@ mod tests {
         larger(written(&mut waiting, b"y").await.expect_err("refused"));
         drop(filled);
         drop(one);
-        settle().await;
-        assert_eq!(
-            node.used.load(Ordering::Acquire),
-            0,
-            "the ended session gave it back"
-        );
+        until("the ended session's giving back", || {
+            node.used.load(Ordering::Acquire) == 0
+        })
+        .await;
         written(&mut waiting, b"y").await.unwrap();
     }
 
@@ -1629,8 +1916,10 @@ mod tests {
                 }
                 false => {
                     larger(opened.err().expect("refused"));
-                    settle().await;
-                    assert_eq!(session.used.load(Ordering::Acquire), 0);
+                    until("the refused file's giving back", || {
+                        session.used.load(Ordering::Acquire) == 0
+                    })
+                    .await;
                 }
             }
         }

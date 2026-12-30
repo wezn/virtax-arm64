@@ -11,7 +11,7 @@
 #
 #   installer/try/hosts-proof-test RELEASE_DIRECTORY
 # run, judge and failures are the tool's own, read and set across the source below.
-# shellcheck disable=SC2154,SC2034,SC2317
+# shellcheck disable=SC2154,SC2034,SC2317,SC2030,SC2031
 set -uo pipefail
 [ $# -eq 1 ] || { sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2; exit 2; }
 here=$(mktemp -d)
@@ -260,6 +260,74 @@ check "a count still empty after its tries says so" "[ \"\$(cat '$here/acked-emp
 check "a kill passes when the count grows on a later read, past an empty one" "[ -e '$here/kill-ok.rc' ] && grep -q 'ok: storage server killed under the writer (3 of 3) on W1: back in .* the writer went on .* (500 -> 600)' '$here/kill-ok.out'"
 check "a kill whose count stays empty fails, saying the read was empty" "[ -e '$here/kill-empty.rc' ] && grep -q \"FAILED: storage server killed (3 of 3) on W1: the unit active after .*; the writer's count before: 500; after .*: empty: the exec answered with nothing, 2 times\" '$here/kill-empty.out'"
 
+# The network's checks (reach) judged against stand-in machines: as a node that answers each call the way it came,
+# every check passes; as 0.1.21, whose direct answer after a public call from the same port leaves for the ingress
+# node, exactly the three cases of issue 2070 fail, and nothing else.
+reach_node() {
+    local node=$1
+    (
+        run=$here/reach-$node
+        mkdir -p "$run"
+        failures=0
+        build_reach() { echo /bin/true; }
+        new_disk() { echo "dsk_$1"; }
+        new_machine() { echo "mch_$2"; }
+        until_in() { echo 0; }
+        sleep() { :; }
+        address_of() { case $1 in mch_reach-a) echo 10.64.0.2 ;; mch_reach-b) echo 10.64.0.3 ;; esac; }
+        vxq() {
+            case "$*" in
+            "--json port allocate ports tcp"*) echo '{"id":"prt_t"}' ;;
+            "--json port allocate ports udp"*) echo '{"id":"prt_u"}' ;;
+            "--json port get prt_t") echo '{"port":30001}' ;;
+            "--json port get prt_u") echo '{"port":30002}' ;;
+            esac
+        }
+        # $2 is what runs in the machine: reach's calls answered as the node would.
+        in_m() {
+            local m=$1 words
+            read -r -a words <<<"$2"
+            case "${words[0]}" in
+            /reach) ;;
+            cat) [ "$2" = 'cat /tmp/late 2>/dev/null' ] && echo "seen from=10.64.0.3:$(cat "$run/late-port")"; return 0 ;;
+            *) return 0 ;;
+            esac
+            local verb=${words[1]} sp=${words[2]} to=${words[3]} from=10.64.0.3
+            [ "$m" = mch_reach-a ] && from=10.64.0.2
+            case "$verb" in
+            serve) return 0 ;;
+            bulk) echo "same seconds=0.120"; return 0 ;;
+            late)
+                echo "$sp" >"$run/late-port"
+                if [ "$node" = old ]; then echo "unanswered: the direct call after the public one: i/o timeout"; else echo "answered us=1"; fi
+                return 0
+                ;;
+            esac
+            if [ "$to" = 10.64.0.2:7000 ] && [ "$node" = old ] && [ -e "$run/public.$verb.$sp" ]; then
+                echo "unanswered: no answer from $to"
+                return 0
+            fi
+            [ "$to" = 10.64.0.2:7000 ] || touch "$run/public.$verb.$sp"
+            echo "answered from=$to seen=$from:$sp us=342"
+        }
+        prove_reach x86-64 net_web 192.0.2.10 198.51.100.10
+        echo "failures $(wc -l <"$run/failed" 2>/dev/null || echo 0)"
+    ) >"$here/reach-$node.out" 2>&1
+}
+reach_node new
+reach_node old
+check "on a node answering each call the way it came, every reach check passes" "grep -qx 'failures 0' '$here/reach-new.out' && [ \$(grep -c 'ok: reach: ' '$here/reach-new.out') = 11 ]"
+check "and its figures are said" "grep -q 'figure: reach_direct_after_public_tcp_us_median 342' '$here/reach-new.out' && grep -q 'figure: reach_direct_after_public_udp_us_worst 342' '$here/reach-new.out' && grep -q 'figure: own_port_round_trip_us 342' '$here/reach-new.out' && grep -q 'figure: own_port_4mib_seconds 0.120' '$here/reach-new.out'"
+check "on 0.1.21's answers exactly the cases of 2070 fail: TCP and UDP public then direct, and the late segment" "grep -qx 'failures 3' '$here/reach-old.out' && grep -q 'FAILED: reach: TCP, public then direct: call 1, then to 10.64.0.2:7000 from port 41001: unanswered' '$here/reach-old.out' && grep -q 'FAILED: reach: UDP, public then direct: call 1, then to 10.64.0.2:7000 from port 43001' '$here/reach-old.out' && grep -q 'FAILED: reach: TCP, a late segment: call 1 from port 45001: unanswered: the direct call after the public one' '$here/reach-old.out' && [ \$(grep -c 'ok: reach: ' '$here/reach-old.out') = 8 ]"
+check "the own port is asked at the host's public address too, the cases of 2070 at the ingress node's alone" "grep -q 'ok: reach: A reaches its own public port at the host.s public address by UDP, answered from 198.51.100.10:30002' '$here/reach-new.out' && ! grep -q 'public then direct.*198.51.100.10' '$here/reach-new.out'"
+check "the median and the worst" "[ \"\$(printf '5\n1\n3\n9\n7\n' | median_worst)\" = '5 9' ] && [ \"\$(median_worst </dev/null)\" = '? ?' ]"
+if command -v go >/dev/null; then
+    (run=$here/reach-build && mkdir -p "$run/bin" && build_reach x86-64 >/dev/null && build_reach arm64 >/dev/null) 2>"$here/reach-build.err"
+    check "reach builds here for both architectures, nothing fetched" "[ -x '$here/reach-build/bin/reach-amd64' ] && [ -x '$here/reach-build/bin/reach-arm64' ]"
+else
+    echo "skipped: reach's build needs go here"
+fi
+
 # Two calls in one second, as a stage's dry run and its run: each its own directory, the second's programs whole.
 tool=$(dirname "$0")/hosts-proof
 sed "s|^PROOF_DIR=.*|PROOF_DIR=$here/twice|" "$here/proof.env" >"$here/twice.env"
@@ -268,6 +336,35 @@ sed "s|^PROOF_DIR=.*|PROOF_DIR=$here/twice|" "$here/proof.env" >"$here/twice.env
 check "two calls in a row each say PASS" "tail -1 '$here/twice-1.out' | grep -q '^PASS' && tail -1 '$here/twice-2.out' | grep -q '^PASS'"
 check "two calls in a row get two directories" "[ \$(ls '$here/twice' | wc -l) = 2 ] && [ \"\$(grep -h \"run's files\" '$here/twice-1.out' | cut -d' ' -f4)\" != \"\$(grep -h \"run's files\" '$here/twice-2.out' | cut -d' ' -f4)\" ]"
 check "each has its own vx and virtax-install" "for d in '$here'/twice/*; do [ -x \"\$d/bin/vx\" ] && [ -x \"\$d/bin/virtax-install\" ] || exit 1; done"
+# A public port is asked again until it answers, for up to PORT_PATIENCE seconds, and how long it took is a figure:
+# an ingress node serves a port only once its hold is recorded, some seconds after `up`.
+port_with() {
+    echo 0 >"$here/curls"
+    refusals=$1
+    vxq() {
+        case "$*" in
+        *"port allocate"*) echo '{"id": "prt_1"}' ;;
+        *"port get"*) echo '{"port": 30228}' ;;
+        esac
+    }
+    curl() {
+        local n
+        n=$(($(cat "$here/curls") + 1))
+        echo "$n" >"$here/curls"
+        if [ "$n" -gt "$refusals" ]; then echo "page of m1"; else echo "curl: (7) Failed to connect"; return 7; fi
+    }
+    failures=0
+    rm -f "$run/failed" "$run/figures"
+    prove_port mch_m1 203.0.113.5 m1 >"$here/port.out" 2>&1
+}
+PORT_PATIENCE=30 port_with 2
+check "a public port refused twice and then answering passes, asked three times" "[ \$(cat '$here/curls') = 3 ] && grep -q 'ok: public port 30228 answers from here after [0-9]* ms: page of m1' '$here/port.out' && [ ! -e '$run/failed' ]"
+check "and how long it took is the figure port_answers_ms_m1, about two seconds" "awk '\$2 == \"port_answers_ms_m1\" && \$3 >= 1900 && \$3 < 10000 {found = 1} END {exit !found}' '$run/figures'"
+PORT_PATIENCE=2 port_with 1000
+check "one that never answers fails once its patience is gone, in curl's words, with the figure" "grep -q 'FAILED: public port 30228 of m1 answers, after [0-9]* ms of asking: curl: (7)' '$here/port.out' && [ \$(wc -l <'$run/failed') = 1 ] && grep -q '^figure: port_answers_ms_m1 ' '$run/figures' && [ \$(cat '$here/curls') -le 4 ]"
+unset -f curl
+PORT_PATIENCE=30
+
 # A fetch or an unpack that fails says which, in curl's or tar's own words.
 sed "s|^PROOF_RELEASE=.*|PROOF_RELEASE=http://127.0.0.1:9/releases/0.0.0-none|; s|^PROOF_DIR=.*|PROOF_DIR=$here/failing|" "$here/proof.env" >"$here/unreached.env"
 "$tool" single "$here/unreached.env" --dry-run >"$here/unreached.out" 2>&1

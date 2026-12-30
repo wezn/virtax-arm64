@@ -229,3 +229,68 @@ fn a_newer_reason_takes_an_older_one_s_place_and_grants_still_join_their_layer_s
     assert_eq!(shown, ["a:1", "waiting:latest", "a:2,3"]);
     assert_eq!(forgotten.get(), 1, "the older reason is forgotten");
 }
+
+/// Below the fourteenth rules the cluster refuses what the worker a machine
+/// arrives from says of why it waits (NotItsWorker), and that refusal is that
+/// report's alone: the others of its change are taken, and each is told its
+/// own outcome, as no refusal of one report drops another.
+#[test]
+fn a_waiting_line_refused_below_the_fourteenth_rules_drops_nothing_else_of_its_change() {
+    let mut agreed = virtax_cluster::state::State::default();
+    virtax_cluster::rules::fifth::raised(&mut agreed);
+    let _ = agreed.take_touched();
+    let mut agreed = agreed.with_rules(13);
+    for (id, on, arriving) in [("m-arriving", "w2", Some("w1")), ("m-here", "w1", None)] {
+        let mut placed = cluster::Placed {
+            id: id.into(),
+            on: Some(on.into()),
+            arriving: arriving.map(|from| cluster::Arriving { from: from.into() }),
+            ..Default::default()
+        };
+        placed.set_wanted(virtax_machine::proto::Phase::Running);
+        placed.set_phase(virtax_machine::proto::Phase::Running);
+        crate::machines_held::put(&mut agreed, placed);
+    }
+    let waits = |machine: &str, sequence: u64| cluster::Reported {
+        reported: Some(cluster::reported::Reported::Waiting(
+            cluster::reported::Waiting {
+                machine: machine.into(),
+                why: Some(format!("{machine} waits")),
+            },
+        )),
+        by: String::from("w1"),
+        incarnation: 1,
+        sequence,
+        made_of: None,
+    };
+    let outcome = virtax_cluster::apply::apply_to(
+        &mut agreed,
+        cluster::Change {
+            change: Some(cluster::change::Change::ReportedMany(
+                cluster::ReportedMany {
+                    reports: vec![waits("m-arriving", 1), waits("m-here", 2)],
+                },
+            )),
+        },
+    );
+    let each = each_outcome(Some(&outcome), 2);
+    match &each[0] {
+        Some(Outcome::Refused(refusal)) => {
+            assert_eq!(refusal.detail_type, "virtax.cluster.NotItsWorker")
+        }
+        other => panic!("the arriving machine's line is refused below 14: {other:?}"),
+    }
+    assert!(
+        matches!(each[1], Some(Outcome::Done(_))),
+        "the other report of the change is taken: {:?}",
+        each[1]
+    );
+    let waiting = |id: &str| {
+        agreed
+            .table::<virtax_cluster::state::Machines>()
+            .get(&String::from(id))
+            .and_then(|placed| placed.waiting.clone())
+    };
+    assert_eq!(waiting("m-arriving"), None);
+    assert_eq!(waiting("m-here").as_deref(), Some("m-here waits"));
+}

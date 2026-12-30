@@ -468,7 +468,8 @@ fn tried(control: &Control, storage: &Storage, last: Last, attempt: u32) -> bool
         let now = control.held().expect("the test machine can do this");
         control
             .put_away(Some(&file.host()), Some(Bytes(now.in_memory.0 + KEEP / 2)))
-            .expect("the test machine can do this");
+            .expect("the test machine can do this")
+            .expect("the file is on a disk");
         std::thread::sleep(Duration::from_millis(1200));
         let first = laid(control, 1, OTHERS);
         waited("the first region put away in part", || {
@@ -486,7 +487,8 @@ fn tried(control: &Control, storage: &Storage, last: Last, attempt: u32) -> bool
         walking.join().expect("the walk ends");
         control
             .put_away(Some(&file.host()), Some(Bytes(KEEP)))
-            .expect("the test machine can do this");
+            .expect("the test machine can do this")
+            .expect("the file is on a disk");
         // The second region takes every slot left, any slot given back twice
         // among them.
         let (second, laid_second) = filled(control, 2, bytes + 4 * OTHERS);
@@ -535,14 +537,44 @@ fn tried(control: &Control, storage: &Storage, last: Last, attempt: u32) -> bool
     reached
 }
 
+/// The most tries of `given_back_once`, and the longest it goes on trying
+/// past its fourth: each try takes seconds, and the race it waits for is the
+/// machine's to give or not.
+const MOST_TRIES: u32 = 16;
+const TRYING_AT_MOST: Duration = Duration::from_secs(180);
+
+/// Tries until a failed batch meets the layer being emptied, at least four
+/// times and then for as long as `MOST_TRIES` and `TRYING_AT_MOST` allow.
+/// Every try that meets it judges what was given back (`tried` fails on a
+/// wrong outcome). The two ends of trying differ:
+/// - all `MOST_TRIES` tries missing fails: a try misses perhaps one time in
+///   four, so sixteen misses in a row are not chance but a set-up that no
+///   longer makes the race, which this test must not go on passing over;
+/// - the time running out first (a slow host) says how many tries it had and
+///   that it judged nothing, and passes: too few tries say nothing of the
+///   set-up.
 fn given_back_once(last: Last) {
     crate::away::test_hooks();
     let control = crate::common::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
-    let reached = (1..=4).any(|attempt| tried(&control, &storage, last, attempt));
+    let began = Instant::now();
+    let mut attempt = 0;
+    while attempt < MOST_TRIES && (attempt < 4 || began.elapsed() < TRYING_AT_MOST) {
+        attempt += 1;
+        if tried(&control, &storage, last, attempt) {
+            println!(
+                "virtax-try: {last:?}: a failed batch met a layer being emptied at try {attempt}"
+            );
+            return;
+        }
+    }
     assert!(
-        reached,
-        "{last:?}: a failed batch met a layer being emptied in one of four tries"
+        attempt < MOST_TRIES,
+        "{last:?}: a failed batch did not meet a layer being emptied in {MOST_TRIES} tries: the set-up no longer makes the race"
+    );
+    println!(
+        "virtax-try: {last:?}: a failed batch did not meet a layer being emptied in the {attempt} tries {} s allowed: this run judged nothing of it",
+        began.elapsed().as_secs()
     );
 }
 

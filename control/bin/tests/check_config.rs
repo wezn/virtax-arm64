@@ -17,7 +17,7 @@ fn checked(text: &str) -> Output {
         .expect("control runs")
 }
 
-const CONTROL: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"ctl-0\"\nat = \"10.0.0.1\"\nkeep = \"KEEP\"\n";
+const CONTROL: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\nnode_key = \"node\"\n\n[own]\nname = \"ctl-0\"\nat = \"10.0.0.1\"\nkeep = \"KEEP\"\n";
 
 #[test]
 fn check_config_says_ok_for_a_configuration_control_starts_with_and_names_the_key_it_cannot_use() {
@@ -59,7 +59,7 @@ fn control_of(
     std::fs::write(
         &file,
         format!(
-            "[common]\ncontrols = [{{ name = \"ctl-0\", at = \"10.0.0.1\" }}, {{ name = \"ctl-1\", at = \"10.0.0.2\" }}]\n{reserved}\n\n[own]\nname = \"{name}\"\nat = \"{at}\"\nkeep = \"{}\"\n",
+            "[common]\ncontrols = [{{ name = \"ctl-0\", at = \"10.0.0.1\" }}, {{ name = \"ctl-1\", at = \"10.0.0.2\" }}]\nnode_key = \"node\"\n{reserved}\n\n[own]\nname = \"{name}\"\nat = \"{at}\"\nkeep = \"{}\"\n",
             directory.join(name).display()
         ),
     )

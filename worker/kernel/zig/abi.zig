@@ -19,6 +19,8 @@ pub const Failure = enum(u32) {
     layer_incomplete = 8,
     not_together = 9,
     no_room = 10,
+    in_memory = 11,
+    keep_too_small = 12,
 };
 
 pub const Is = enum(u32) {
@@ -35,14 +37,18 @@ pub const Layer = extern struct {
 
 pub const Region = extern struct {
     name: Name,
+    /// The region's size, in bytes: a whole number of pages.
     size: u64,
+    /// How many entries of `chain` are the region's layers, its own the last.
     depth: u32,
     reserved: u32,
     chain: [most_layers]Layer,
 };
 
 pub const Pages = extern struct {
+    /// Where the run begins, in bytes from the start of the region or layer: a whole number of pages.
     from: u64,
+    /// The run's length, in bytes: a whole number of pages.
     size: u64,
 };
 
@@ -54,7 +60,9 @@ pub const Import = extern struct {
 };
 
 pub const Create = extern struct {
+    /// The region's size, in bytes: a whole number of pages.
     size: u64,
+    /// How many entries of `over` are the layers it lies on, lowest first.
     depth: u32,
     failure: Failure,
     over: [most_layers]Name,
@@ -73,6 +81,7 @@ pub const Export = extern struct {
 pub const Map = extern struct {
     region: Name,
     into: Name,
+    /// Where the region lies in the memory, in bytes from its start: a whole number of pages.
     at: u64,
     failure: Failure,
     reserved: u32,
@@ -87,6 +96,7 @@ pub const Freeze = extern struct {
 
 pub const Merge = extern struct {
     failure: Failure,
+    /// How many entries of `layers` are merged.
     count: u32,
     layers: [most_layers]Name,
     as: Name,
@@ -96,11 +106,17 @@ pub const Merge = extern struct {
 
 pub const Read = extern struct {
     region: Name,
+    /// Where the read begins, in bytes from the start of the region: a whole number of pages.
     from: u64,
+    /// How much is read, in bytes: a whole number of pages.
     size: u64,
+    /// The address of the caller's buffer of `size` bytes the pages are copied to.
     buffer: u64,
+    /// The address of the caller's array of `capacity` Pages, where the runs read as zeros are named.
     zeros: u64,
+    /// How many Pages `zeros` has room for (a count of entries, not bytes).
     capacity: u64,
+    /// How many Pages the module wrote to `zeros` (a count of entries).
     count: u64,
     failure: Failure,
     reserved: u32,
@@ -108,9 +124,13 @@ pub const Read = extern struct {
 
 pub const Write = extern struct {
     region: Name,
+    /// Where the write begins, in bytes from the start of the region: a whole number of pages.
     from: u64,
+    /// How much is laid, in bytes: a whole number of pages.
     size: u64,
+    /// The address of the caller's `size` bytes to lay; 0 lays the zero page.
     buffer: u64,
+    /// How much was laid, in bytes.
     written: u64,
     failure: Failure,
     reserved: u32,
@@ -118,10 +138,15 @@ pub const Write = extern struct {
 
 pub const Written = extern struct {
     region: Name,
+    /// The address of the caller's array of `capacity` Pages the runs written are told in.
     runs: u64,
+    /// How many Pages `runs` has room for (a count of entries).
     capacity: u64,
+    /// How many Pages the module wrote to `runs` (a count of entries).
     count: u64,
+    /// The first page to look at, as a page's index in the region (in pages, not bytes), taken down to a multiple of 64.
     from: u64,
+    /// Where to ask from next, as a page's index in the region (in pages, not bytes); all ones when every page was told.
     next: u64,
     failure: Failure,
     reserved: u32,
@@ -129,6 +154,7 @@ pub const Written = extern struct {
 
 pub const Receive = extern struct {
     layer: Name,
+    /// The layer's size, in bytes: a whole number of pages.
     size: u64,
     failure: Failure,
     reserved: u32,
@@ -136,8 +162,11 @@ pub const Receive = extern struct {
 
 pub const Holds = extern struct {
     layer: Name,
+    /// The address of the caller's array of `capacity` Pages the layer's runs are told in.
     runs: u64,
+    /// How many Pages `runs` has room for (a count of entries).
     capacity: u64,
+    /// How many Pages the module wrote to `runs` (a count of entries).
     count: u64,
     failure: Failure,
     reserved: u32,
@@ -157,18 +186,26 @@ pub const Forget = extern struct {
 
 pub const PutAway = extern struct {
     into: Path,
+    /// The most of machines' memory held in memory, in bytes; all ones for no bound. A keep under two pages is refused.
     keep: u64,
+    /// What is kept now, in bytes; all ones for no bound.
     keeping: u64,
+    /// The room left in the file, in bytes.
     room: u64,
     failure: Failure,
     reserved: u32,
 };
 
 pub const Held = extern struct {
+    /// Machines' memory held in memory, in bytes.
     in_memory: u64,
+    /// Machines' memory put away in the file, in bytes.
     put_away: u64,
+    /// The room left in the file, in bytes.
     room: u64,
+    /// How many layers the module holds (a count).
     layers: u64,
+    /// How many regions the module holds (a count).
     regions: u64,
 };
 
@@ -179,36 +216,51 @@ pub const Listed = extern struct {
     region: Name,
     own: Name,
     memory: Name,
+    /// The region's size, in bytes.
     size: u64,
+    /// Its own layer's pages in memory, in PAGES (not bytes): times the page size for bytes.
     held: u64,
+    /// Its own layer's pages put away, in PAGES (not bytes): times the page size for bytes.
     away: u64,
+    /// 1 when the region's memory is taken (by a vmm or the worker), else 0.
     taken: u32,
+    /// 1 when any mapping of the region's memory exists, else 0.
     mapped: u32,
 };
 
 pub const Regions = extern struct {
+    /// The address of the caller's array of `capacity` Listed.
     entries: u64,
+    /// How many Listed `entries` has room for (a count of entries).
     capacity: u64,
+    /// The index of the first region to tell, counted from 0 among all the module holds.
     from: u64,
+    /// How many Listed the module wrote to `entries` (a count of entries).
     count: u64,
+    /// How many regions the module holds in all (a count).
     total: u64,
 };
 
 pub const Open = extern struct {
     layer: Name,
+    /// The layer's size, in bytes: a whole number of pages.
     size: u64,
     failure: Failure,
     reserved: u32,
 };
 
 pub const Runs = extern struct {
+    /// The address of the caller's array of `capacity` Pages.
     runs: u64,
+    /// How many Pages `runs` has room for (a count of entries).
     capacity: u64,
+    /// How many Pages the module wrote to `runs` (a count of entries).
     count: u64,
 };
 
 pub const Take = extern struct {
     memory: Name,
+    /// The memory's size, in bytes, as the module answers it.
     size: u64,
     failure: Failure,
     mode: u32,

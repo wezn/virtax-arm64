@@ -6,18 +6,30 @@ The runner's file (aws.py, --aws FILE) gives one x86-64 bare-metal `host` and no
 cluster up on it from the release under test (control, worker and ingress node on the one host, the pool a 64 GiB
 file on its disk) and proves it: a machine from an image (exec, DNS, a public port); resize seen inside; hibernate
 and wake under a counter; a point and a machine from it; a disk and a net plugged into a running machine; a plug
-right after create; a wake with both plugged; a stop and a start; and whatever else its single stage proves. Then it
+right after create; a wake with both plugged; a stop and a start; the network (installer/try/reach: machines
+answered the way they called, through a public port or directly from the same source port, a late segment of a
+public call, a machine at its own public port); and whatever else its single stage proves. Then it
 takes the host down and looks at it again: what is left but the installer's packages fails. Each of its "ok:" and
-"FAILED:" lines is a check here, and its verdict one more.
+"FAILED:" lines is a check here, and its verdict one more. Then the vmm's two tests of the MSRs a processor KVM makes
+anew holds run on the host's own KVM, under sudo, each a check: the table of reset values a restore leaves an MSR out
+at is proved so on this host's processor, Intel's, every night. Their binary is built here (cargo test --release
+--package virtax-vmm --lib --no-run), or NIGHTLY_VMM_TESTS names one built for the host already.
 
 Figures (judged night to night): up_seconds, cold_boot_ms (create to running), stop_start_ms, wake_ms (a running
-machine hibernated and woken), plug_after_create_ms, plug_disk_mounted_seconds. A figure hosts-proof does not print
-is left out, and fails nothing.
+machine hibernated and woken), plug_after_create_ms, plug_disk_mounted_seconds; and the network's:
+reach_direct_after_public_tcp_us_median and _worst, reach_direct_after_public_udp_us_median and _worst (a direct
+answer after a public call from the same port, of ten, in microseconds), own_port_round_trip_us (a machine at its own
+public port),
+own_port_4mib_seconds (4 MiB each way through it). A figure hosts-proof does not print, or prints as "?" (the
+direct cases when they failed), is left out, and fails nothing.
 
     single --out DIR --budget SECONDS --run RUN --aws FILE
     single --cleanup --run RUN --aws FILE     takes the host down when a run stopped before hosts-proof did
 """
 
+import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -32,8 +44,22 @@ FIGURES = {
     "wake_ms_a_running_machine": ("wake_ms", "ms", "lower"),
     "plug_after_create_ms": ("plug_after_create_ms", "ms", "lower"),
     "plug_disk_mounted_seconds": ("plug_disk_mounted_seconds", "s", "lower"),
+    "reach_direct_after_public_tcp_us_median": ("reach_direct_after_public_tcp_us_median", "us", "lower"),
+    "reach_direct_after_public_tcp_us_worst": ("reach_direct_after_public_tcp_us_worst", "us", "lower"),
+    "reach_direct_after_public_udp_us_median": ("reach_direct_after_public_udp_us_median", "us", "lower"),
+    "reach_direct_after_public_udp_us_worst": ("reach_direct_after_public_udp_us_worst", "us", "lower"),
+    "own_port_round_trip_us": ("own_port_round_trip_us", "us", "lower"),
+    "own_port_4mib_seconds": ("own_port_4mib_seconds", "s", "lower"),
 }
 NAMES = ("SINGLE",)
+
+# The vmm's tests of what a processor KVM makes anew holds, run on the host's own KVM: the table of reset values a
+# restore leaves an MSR out at is kept by them on every kind of host the nightly has (this one is Intel's).
+MSR_TESTS = (
+    "vm::arch::x86_64::state::tests::on_kvm_every_msr_of_a_new_processor_holds_its_reset_value_or_its_host_s",
+    "vm::arch::x86_64::state::tests::on_kvm_an_msr_this_host_lacks_is_left_out_at_its_reset_value_and_refuses_at_any_other",
+)
+REPOSITORY = Path(__file__).resolve().parents[3]
 
 
 def prepared(stage):
@@ -49,11 +75,62 @@ def prepared(stage):
     return path
 
 
+def vmm_tests(stage):
+    """The vmm's library tests, built here for the host (NIGHTLY_VMM_TESTS names one already built), or None."""
+    given = os.environ.get("NIGHTLY_VMM_TESTS")
+    if given:
+        return Path(given)
+    try:
+        built = subprocess.run(["cargo", "test", "--release", "--package", "virtax-vmm", "--lib", "--no-run",
+                                "--message-format=json"], cwd=REPOSITORY, capture_output=True, text=True,
+                               timeout=max(60, stage.left() - 120))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        stage.say(f"the vmm's tests are not built: {error}")
+        return None
+    for line in built.stdout.splitlines():
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if message.get("target", {}).get("kind") == ["lib"] and message.get("executable"):
+            return Path(message["executable"])
+    stage.say(f"the vmm's tests are not built: {built.stderr[-2000:]}")
+    return None
+
+
+def msrs(stage, file, host):
+    """The vmm's two MSR tests on the host's KVM, under sudo: a check for each, the host's processor in the notes."""
+    tests = vmm_tests(stage)
+    stage.check("the vmm's tests are built for the host", tests is not None)
+    if tests is None:
+        return
+    remote = "/tmp/virtax-vmm-tests"
+    copied = aws.copy_to_host(file, host, tests, remote)
+    stage.check("the vmm's tests are on the host", copied)
+    if not copied:
+        return
+    _, vendor = aws.host_command(file, host, "grep -m1 -E '^model name' /proc/cpuinfo | cut -d: -f2-", 60)
+    stage.notes.append(f"the MSR tests on{vendor.strip() and ' ' + vendor.strip()[:120]}.")
+    status, said = aws.host_command(
+        file, host, f"chmod +x {remote} && sudo -n {remote} --ignored --exact {' '.join(MSR_TESTS)} --test-threads 1",
+        max(60, min(600, stage.left())))
+    for line in said.splitlines():
+        stage.say(f"| {line}")
+    for test in MSR_TESTS:
+        passed = f"test {test} ... ok" in said
+        failure = next((line.strip() for line in said.splitlines()
+                        if "not as the table says" in line or "this host does not take" in line), "")
+        stage.check(f"on this host's KVM: {test.rsplit('::', 1)[-1]}", passed,
+                    "" if passed else failure or f"the tests ended with {status}")
+
+
 def body(stage):
     path = prepared(stage)
     figures, verdict, _ = aws.run(stage, ["single", str(path)], max(60, stage.left()))
     aws.keep(stage, figures, FIGURES)
     aws.finish(stage, path, NAMES, verdict)
+    file = aws.given(stage)
+    msrs(stage, file, aws.role(file, "host"))
 
 
 def cleanup(stage):

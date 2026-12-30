@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 aya.workspace = true
+flate2.workspace = true
 libc.workspace = true
 netlink-packet-core.workspace = true
 netlink-packet-route.workspace = true
@@ -15,6 +16,7 @@ thiserror.workspace = true
 tracing.workspace = true
 virtax-network-maps = { workspace = true, features = ["user"] }
 virtax-fabric-maps = { workspace = true, features = ["user"] }
+virtax-forward-path.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

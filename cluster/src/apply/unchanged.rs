@@ -83,6 +83,11 @@ fn drains_settle(state: &State) -> bool {
 
 fn waiting(state: &State, waiting: &proto::reported::Waiting) -> Option<Answer> {
     let machine = machine_of(state, &waiting.machine)?;
+    // From the fourteenth rules what each worker says while it arrives is
+    // kept apart, so its words are never taken as said already.
+    if crate::rules::fourteenth(state) && machine.arriving.is_some() {
+        return None;
+    }
     let why = waiting.why.as_ref().filter(|why| !why.is_empty());
     (machine.waiting.as_ref() == why).then(|| Answer::of(machine))
 }

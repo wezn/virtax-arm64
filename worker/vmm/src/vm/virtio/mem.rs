@@ -506,7 +506,15 @@ fn answer(
     let (Some(request), Some(response)) = (descriptors.first(), descriptors.last()) else {
         return 0;
     };
-    if descriptors.len() < 2 || !response.is_write_only() || response.len() < RESPONSE {
+    // A request the driver gave to be read and at least a request long, its
+    // response given to be written and at least a response long: any other
+    // chain is answered with nothing, no memory of the guest read for it.
+    if descriptors.len() < 2
+        || request.is_write_only()
+        || usize::try_from(request.len()).is_ok_and(|len| len < REQUEST)
+        || !response.is_write_only()
+        || response.len() < RESPONSE
+    {
         return 0;
     }
     let mut bytes = [0u8; REQUEST];
@@ -720,5 +728,80 @@ mod tests {
             (2 * BLOCK, 4 * BLOCK, false),
             "saved while growing: it goes on growing"
         );
+    }
+
+    const WRITES: u16 = virtio_bindings::virtio_ring::VRING_DESC_F_WRITE as u16;
+
+    /// A chain asking one block plugged at the region's start: the request at
+    /// 0x100, its response at 0x200 filled with 0xff first. What the device
+    /// said it wrote, what it left at the response, and what is plugged.
+    fn asked(
+        chain: &[virtio_queue::desc::split::Descriptor],
+    ) -> (u32, [u8; RESPONSE as usize + 2], u64) {
+        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        let mut request = [0u8; REQUEST];
+        request[8..16].copy_from_slice(&(4u64 << 30).to_le_bytes());
+        request[16..18].copy_from_slice(&1u16.to_le_bytes());
+        memory.write_slice(&request, GuestAddress(0x100)).unwrap();
+        memory
+            .write_slice(&[0xff; RESPONSE as usize + 2], GuestAddress(0x200))
+            .unwrap();
+        let plugged = plugged(4);
+        plugged.request(4 * BLOCK);
+        let written = answer(&memory, &plugged, chain);
+        let mut left = [0u8; RESPONSE as usize + 2];
+        memory.read_slice(&mut left, GuestAddress(0x200)).unwrap();
+        (written, left, plugged.plugged())
+    }
+
+    #[test]
+    fn a_plug_asked_in_a_readable_request_is_answered_in_a_writable_response() {
+        use virtio_queue::desc::split::Descriptor;
+        let (written, left, plugged) = asked(&[
+            Descriptor::new(0x100, REQUEST as u32, 0, 0),
+            Descriptor::new(0x200, RESPONSE, WRITES, 0),
+        ]);
+        assert_eq!(written, RESPONSE);
+        assert_eq!(left[..2], [0, 0], "acknowledged");
+        assert_eq!(
+            left[RESPONSE as usize..],
+            [0xff; 2],
+            "nothing past the response is written"
+        );
+        assert_eq!(plugged, BLOCK);
+    }
+
+    #[test]
+    fn a_chain_whose_request_is_too_short_or_given_to_be_written_is_answered_with_nothing() {
+        use virtio_queue::desc::split::Descriptor;
+        for (why, chain) in [
+            (
+                "a request of no bytes",
+                [
+                    Descriptor::new(0x100, 0, 0, 0),
+                    Descriptor::new(0x200, RESPONSE, WRITES, 0),
+                ],
+            ),
+            (
+                "a request shorter than a request",
+                [
+                    Descriptor::new(0x100, REQUEST as u32 - 6, 0, 0),
+                    Descriptor::new(0x200, RESPONSE, WRITES, 0),
+                ],
+            ),
+            (
+                "a request given to be written",
+                [
+                    Descriptor::new(0x100, REQUEST as u32, WRITES, 0),
+                    Descriptor::new(0x200, RESPONSE, WRITES, 0),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                asked(&chain),
+                (0, [0xff; RESPONSE as usize + 2], 0),
+                "{why}: nothing is plugged and nothing written"
+            );
+        }
     }
 }

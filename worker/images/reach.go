@@ -22,6 +22,9 @@ type reachJSON struct {
 	Registries []string `json:"registries"`
 	Denied     []string `json:"denied"`
 	Public     []string `json:"public"`
+	// TokenHosts is the cluster's registry_token_hosts: "any", or
+	// "own-domain" when not given.
+	TokenHosts string `json:"token_hosts"`
 }
 
 type reach struct {
@@ -33,6 +36,9 @@ type reach struct {
 	denied   []netip.Prefix
 	names    []string
 	public   map[netip.Addr]bool
+	// anyTokenHost: a registry's token endpoint may be on another domain
+	// than the registry's (registry_token_hosts = "any").
+	anyTokenHost bool
 }
 
 // notPublic says why an address was never asked.
@@ -84,10 +90,11 @@ func bare(addr netip.Addr) netip.Addr {
 // never is whether `addr` is one that no fetch reaches, a known registry's
 // included: loopback, link-local (the metadata address among them),
 // unspecified or multicast, or such an IPv4 address embedded in NAT64,
-// 6to4, IPv4-compatible or IPv4-translated form.
+// 6to4, IPv4-compatible or IPv4-translated form; and local-use NAT64 and
+// Teredo whole, which carry an IPv4 address in no fixed place.
 func never(addr netip.Addr) bool {
 	addr = bare(addr)
-	if neverItself(addr) {
+	if neverItself(addr) || localNat64.Contains(addr) || teredo.Contains(addr) {
 		return true
 	}
 	if embedded, ok := embeddedIPv4(addr); ok {
@@ -107,6 +114,8 @@ var (
 	sixToFour  = netip.MustParsePrefix("2002::/16")
 	compatible = netip.MustParsePrefix("::/96")
 	translated = netip.MustParsePrefix("::ffff:0:0:0/96")
+	localNat64 = netip.MustParsePrefix("64:ff9b:1::/48")
+	teredo     = netip.MustParsePrefix("2001::/32")
 )
 
 // embeddedIPv4 is the IPv4 address `addr` carries in NAT64 (64:ff9b::/96),
@@ -202,12 +211,13 @@ func urlReach(text string) (*reach, error) {
 func reachOf(text string) (*reach, error) {
 	var said reachJSON
 	if err := json.Unmarshal([]byte(text), &said); err != nil {
-		return nil, fmt.Errorf("what the fetch may reach does not read: %w", err)
+		return nil, oursf("what the fetch may reach does not read: %w", err)
 	}
+	anyTokenHost := said.TokenHosts == "any"
 	if said.Anywhere {
-		return &reach{key: "anywhere", anywhere: true}, nil
+		return &reach{key: "anywhere", anywhere: true, anyTokenHost: anyTokenHost}, nil
 	}
-	r := &reach{key: "image\n" + text, known: map[string]bool{}, public: map[netip.Addr]bool{}}
+	r := &reach{key: "image\n" + text, known: map[string]bool{}, public: map[netip.Addr]bool{}, anyTokenHost: anyTokenHost}
 	for _, registry := range said.Registries {
 		for _, key := range registryKeys(registry) {
 			r.known[key] = true
@@ -242,7 +252,7 @@ func (r *reach) allowed(addr netip.Addr, known bool) error {
 	for _, name := range r.names {
 		addrs, err := net.DefaultResolver.LookupNetIP(context.Background(), "ip", name)
 		if err != nil {
-			return fmt.Errorf("the cluster's node %s does not resolve, so no address can be told apart from it: %w", name, err)
+			return oursf("the cluster's node %s does not resolve, so no address can be told apart from it: %w", name, err)
 		}
 		for _, node := range addrs {
 			if bare(node) == addr {
@@ -271,7 +281,7 @@ func (r *reach) control(known bool) func(network, address string, _ syscall.RawC
 	return func(network, address string, _ syscall.RawConn) error {
 		dialed, err := netip.ParseAddrPort(address)
 		if err != nil {
-			return fmt.Errorf("the address %s does not read: %w", address, err)
+			return oursf("the address %s does not read: %w", address, err)
 		}
 		return r.allowed(dialed.Addr(), known)
 	}

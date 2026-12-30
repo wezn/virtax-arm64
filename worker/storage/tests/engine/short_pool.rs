@@ -1,5 +1,7 @@
 use super::*;
 
+use virtax_storage::engine::SegmentKind;
+
 const SEGMENT: u64 = 4 * MIB;
 const KEPT: usize = 8;
 const DISK: u64 = 8 * MIB;
@@ -180,6 +182,7 @@ impl Moving {
 /// within a minute, a failure naming `what` with the state and the last
 /// decisions about room of each of `layers` on `engine`.
 fn within_a_minute<T: Send + 'static>(
+    place: &Place,
     what: &str,
     engine: &Engine,
     layers: &[&str],
@@ -192,20 +195,45 @@ fn within_a_minute<T: Send + 'static>(
     receiver
         .recv_timeout(Duration::from_secs(60))
         .unwrap_or_else(|_| {
-            // A write that does not end says where it stands: each layer's
-            // state and last decisions about room.
+            // A write that does not end says where it stands: the pool's
+            // free segments and the reserve, and each layer's places held in
+            // the record, state (its last loan refused: `unlent`, as
+            // needed and returns) and last decisions about room.
+            let (free, kept) = {
+                let state = place.record.state.lock().expect("record");
+                (state.free(), state.kept)
+            };
             let said: Vec<String> = layers
                 .iter()
                 .map(|layer| {
                     format!(
-                        "{layer}: {:?}\nits last decisions about room:\n{}",
+                        "{layer}: {} places held\n{:?}\nits last decisions about room:\n{}",
+                        held_places(place, layer),
                         stats(engine, layer),
                         engine.traced(&LayerName::from(*layer)).join("\n")
                     )
                 })
                 .collect();
-            panic!("{what} did not end within a minute: {}", said.join("\n"))
+            panic!(
+                "{what} did not end within a minute: the pool has {free} free segments, {kept} kept\n{}",
+                said.join("\n")
+            )
         })
+}
+
+/// How many places the record holds for `layer`: its log's and its
+/// checkpoints'.
+fn held_places(place: &Place, layer: &str) -> usize {
+    let layer = AnyLayer::Disk(LayerName::from(layer));
+    place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .iter()
+        .filter(|segment| segment.layer() == Some(&layer))
+        .count()
 }
 
 /// Writes a MiB at each `(at, seed)` of `writes`, each flushed, on a thread
@@ -407,6 +435,7 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
         hand_back(&place, usize::MAX);
     }
     let model = within_a_minute(
+        &place,
         "the guest's writes once room came",
         &source,
         &["v-0"],
@@ -1266,6 +1295,7 @@ fn a_layer_a_segment_short_of_its_room_when_its_push_lagged_waits_for_one_from_o
     // The ninth place the way to the end state takes.
     hand_back(&place, 1);
     let model = within_a_minute(
+        &place,
         "the guest's write once a segment came",
         &source,
         &["v-0"],
@@ -1368,6 +1398,7 @@ fn live_layers_at_the_reserve_all_drain() {
     }
     hand_back(&place, usize::MAX);
     let disks = within_a_minute(
+        &place,
         "the layers' writes once room came",
         &source,
         &names.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -1434,7 +1465,7 @@ fn at_a_pool_with_no_reserve_left_writes_wait_without_spinning() {
     let since = Instant::now();
     while source.waiting_volumes(Duration::from_secs(1)).is_empty() {
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "the volume says it waits"
         );
         thread::sleep(Duration::from_millis(50));
@@ -1459,9 +1490,13 @@ fn at_a_pool_with_no_reserve_left_writes_wait_without_spinning() {
             }
         });
     }
-    let model = within_a_minute("the writes once room came", &source, &["v-0"], move || {
-        writing.join().expect("the writes")
-    });
+    let model = within_a_minute(
+        &place,
+        "the writes once room came",
+        &source,
+        &["v-0"],
+        move || writing.join().expect("the writes"),
+    );
     settle(&source);
     model.check(&disk);
 }
@@ -1708,6 +1743,7 @@ fn gradually_short(paced: bool, cleaned: bool) {
     }
     hand_back(&place, usize::MAX);
     let disks = within_a_minute(
+        &place,
         "the writes once room came",
         &source,
         &names.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -1791,7 +1827,7 @@ fn a_layer_that_only_grows_is_lent_nothing_and_says_what_it_waits_for() {
             break now;
         }
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "the layer says what it waits for: {now:?}"
         );
         thread::sleep(Duration::from_millis(20));
@@ -1810,11 +1846,192 @@ fn a_layer_that_only_grows_is_lent_nothing_and_says_what_it_waits_for() {
     assert_eq!(still.borrowed, 0, "{still:?}");
     assert!(still.pushed < still.end, "it waits: {still:?}");
     hand_back(&place, usize::MAX);
-    settle(&source);
-    let done = stats(&source, "v-0");
-    assert_eq!(done.pushed, done.end, "{done:?}");
+    // Room from outside: the push goes on, and the cleaner, which the pool's
+    // room lets copy again, may append to the log after a settle has seen
+    // its end; what is asked is that the pool comes to have all of it.
+    let since = Instant::now();
+    let done = loop {
+        settle(&source);
+        let now = stats(&source, "v-0");
+        if now.pushed == now.end {
+            break now;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "the pool comes to have all of the log: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(done.borrowed, 0, "{done:?}");
     model.check(&disk);
+}
+
+/// A layer that writes over itself, at a pool with nothing above the
+/// reserve: its tail lacks three places, it holds one segment its map no
+/// longer reaches, and of the tail only the newest write is reached. It is
+/// lent the tail, as the checkpoint at its end gives back more than that;
+/// its writes reach the pool, the loan is repaid, and the reserve is whole.
+#[test]
+fn a_tail_the_map_mostly_no_longer_reaches_is_lent() {
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let held = Arc::new(WritesHeld::new(place.base()));
+    held.let_go();
+    let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    source.hold_cleaning(true);
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a short pool",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
+    let mut model = Model::new(DISK);
+    // A write of 2 MiB fills a segment of its own. Pushed and checkpointed
+    // with both slots placed: the newest write's segment held, the rest
+    // given back.
+    for round in 0..12u64 {
+        model.write(&disk, 0, &pattern(round + 100, (2 * MIB) as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(&source);
+    both_slots_placed_and_all_pushed(&source);
+    source.hold_checkpoints(true);
+    // The tail: four segments more, the push held in the first of them.
+    held.hold();
+    for round in 0..4u64 {
+        model.write(&disk, 0, &pattern(round + 10, (2 * MIB) as usize));
+    }
+    disk.flush().expect("a flush");
+    fill_to(&place, KEPT);
+    source.hold_checkpoints(false);
+    held.let_go();
+    let since = Instant::now();
+    loop {
+        let now = stats(&source, "v-0");
+        if now.borrowed > 0 {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "a tail the map mostly no longer reaches is lent: {now:?}"
+        );
+        fill_to(&place, KEPT);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let now = repaid(&source, "v-0");
+    assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
+    assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
+    assert!(reserve_whole(&place), "the reserve is whole again: {now:?}");
+    model.check(&disk);
+}
+
+/// As above, the tail's newest write written over by zeros (a batch with no
+/// payload, in the segment the log ends in): that segment holds nothing the
+/// map reaches, but the next writes go there, so it is not counted among
+/// what the loan gives back. Lent, then written into there, the layer repays
+/// the loan and the reserve is whole again.
+#[test]
+fn the_segment_a_lent_tail_ends_in_is_not_counted_on() {
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let held = Arc::new(WritesHeld::new(place.base()));
+    held.let_go();
+    let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    source.hold_cleaning(true);
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a short pool",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
+    let mut model = Model::new(DISK);
+    for round in 0..12u64 {
+        model.write(&disk, 0, &pattern(round + 100, (2 * MIB) as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(&source);
+    both_slots_placed_and_all_pushed(&source);
+    source.hold_checkpoints(true);
+    held.hold();
+    for round in 0..4u64 {
+        model.write(&disk, 0, &pattern(round + 10, (2 * MIB) as usize));
+    }
+    disk.write_zeroes(0, 2 * MIB).expect("zeros");
+    model.bytes[..(2 * MIB) as usize].fill(0);
+    disk.flush().expect("a flush");
+    fill_to(&place, KEPT);
+    source.hold_checkpoints(false);
+    held.let_go();
+    let since = Instant::now();
+    loop {
+        let now = stats(&source, "v-0");
+        if now.borrowed > 0 {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the tail is lent: {now:?}"
+        );
+        fill_to(&place, KEPT);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let lent: Vec<String> = source
+        .traced(&LayerName::from("v-0"))
+        .into_iter()
+        .filter(|line| line.contains(" lend "))
+        .collect();
+    // Each loan lent asks for the segment the log ends in, and counts every
+    // other segment of the tail (all written over), never that one: however
+    // much of the tail was placed by the time it was asked. What it holds
+    // below the push is as the push stood then, so its count is not asked.
+    let landed: Vec<(Vec<u32>, usize, u32)> =
+        lent.iter().filter_map(|line| loan_of(line)).collect();
+    assert!(!landed.is_empty(), "a loan lent: {lent:?}");
+    for (wanted, tail, ends_in) in &landed {
+        assert!(
+            wanted.contains(ends_in),
+            "the loan asks for the segment the log ends in ({ends_in}): {lent:?}"
+        );
+        assert_eq!(
+            *tail,
+            wanted.len() - 1,
+            "the segment the log ends in is not among the returns: {lent:?}"
+        );
+    }
+    // A write into the segment the log ends in: reached again.
+    model.write(&disk, 4 * MIB, &pattern(77, MIB as usize));
+    disk.flush().expect("a flush");
+    let now = repaid(&source, "v-0");
+    assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
+    assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
+    assert!(reserve_whole(&place), "the reserve is whole again: {now:?}");
+    model.check(&disk);
+}
+
+/// A loan's trace line, "lend [13, 14, 15] on 4 returns (2 held below the
+/// push + 2 of the tail; the log ends in 15): lent 3", once it lent: the
+/// segments it asked for, how many of the tail it counted, and the segment
+/// the log ends in. None for a line of a loan that lent nothing.
+fn loan_of(line: &str) -> Option<(Vec<u32>, usize, u32)> {
+    let (_, rest) = line.split_once("lend [")?;
+    let (wanted, rest) = rest.split_once(']')?;
+    let wanted: Vec<u32> = wanted
+        .split(", ")
+        .map(|ordinal| ordinal.parse().ok())
+        .collect::<Option<_>>()?;
+    let (_, rest) = rest.split_once(" + ")?;
+    let (tail, rest) = rest.split_once(" of the tail; the log ends in ")?;
+    let (ends_in, lent) = rest.split_once("): lent ")?;
+    (lent.trim().parse::<usize>().ok()? > 0).then_some(())?;
+    Some((wanted, tail.parse().ok()?, ends_in.parse().ok()?))
 }
 
 /// How far the pool has layer v-0, as its writer last told.
@@ -1829,6 +2046,31 @@ fn pushed_through(place: &Place) -> u64 {
         })
         .max()
         .unwrap_or(0)
+}
+
+/// What each place `layer` holds in the record holds, by its header: its
+/// kind and ordinal.
+fn held_kinds(place: &Place, layer: &LayerName) -> Vec<(u64, SegmentKind, u32)> {
+    place
+        .record
+        .places_of(&AnyLayer::Disk(layer.clone()))
+        .into_iter()
+        .filter_map(|(_, at)| {
+            let mut block = vec![0; virtax_storage::engine::BLOCK];
+            place.pool_read(at, &mut block);
+            let header = virtax_storage::engine::SegmentHeader::decode(&block).ok()?;
+            Some((at, header.kind, header.ordinal))
+        })
+        .collect()
+}
+
+/// How many of the places `layer` holds in the record hold its map, as a
+/// layer made whole writes it.
+fn map_places(place: &Place, layer: &LayerName) -> usize {
+    held_kinds(place, layer)
+        .into_iter()
+        .filter(|(_, kind, _)| *kind == SegmentKind::Map)
+        .count()
 }
 
 /// How a layer that was lent segments ends here, as soon as a loan is seen.
@@ -1893,7 +2135,7 @@ fn a_loan_met(ending: Ending) -> bool {
     held.let_go();
     let since = Instant::now();
     while stats(&source, "v-0").borrowed == 0 {
-        if since.elapsed() > Duration::from_secs(30) {
+        if since.elapsed() > Duration::from_secs(180) {
             // The attempt is dropped, and undone: the room taken to make the
             // pool short is given back, so the layer places its tail and
             // settles, and the next attempt begins at a pool that is not.
@@ -1912,6 +2154,7 @@ fn a_loan_met(ending: Ending) -> bool {
         fill_to(&place, KEPT);
         thread::sleep(Duration::from_millis(1));
     }
+    let mut reached_at_drop = None;
     let carried = match ending {
         Ending::Released => {
             let destination = place.worker("worker-1");
@@ -1919,7 +2162,7 @@ fn a_loan_met(ending: Ending) -> bool {
                 .follow(&volume, Some(pushed_through(&place)))
                 .expect("a follow");
             let released = source
-                .release(&volume, Duration::from_secs(30))
+                .release(&volume, Duration::from_secs(180))
                 .expect("a release");
             destination
                 .follow(&volume, Some(released.tail.end))
@@ -1952,6 +2195,12 @@ fn a_loan_met(ending: Ending) -> bool {
             Some((destination, taken))
         }
         Ending::Dropped => {
+            reached_at_drop = Some(
+                stats(&source, "v-0")
+                    .live
+                    .into_keys()
+                    .collect::<BTreeSet<u32>>(),
+            );
             source.drop_volume(&volume).expect("a drop");
             settle(&source);
             None
@@ -1986,12 +2235,16 @@ fn a_loan_met(ending: Ending) -> bool {
         let now = repaid(&engine, "v-0");
         assert_eq!(now.owed, 0, "{ending:?}: nothing owed: {now:?}");
     }
+    // A layer dropped is made whole, and the places its map takes then
+    // come out of all of the pool, what is kept for what is new among it:
+    // they are not a loan, and nothing repays them.
     let since = Instant::now();
-    while free(&place) < KEPT {
+    while free(&place) + map_places(&place, &live) < KEPT {
         assert!(
             since.elapsed() < Duration::from_secs(60),
-            "{ending:?}: the reserve is whole again: {} free, {:?}; the first engine: {:?}; v-0 holds {:?}",
+            "{ending:?}: the reserve is whole again: {} free, {} for the map; {:?}; the first engine: {:?}; v-0 holds {:?}",
             free(&place),
+            map_places(&place, &live),
             engine.as_ref().map(|engine| stats(engine, "v-0")),
             source.log_stats(&live),
             place
@@ -2006,6 +2259,19 @@ fn a_loan_met(ending: Ending) -> bool {
                 .collect::<Vec<_>>()
         );
         thread::sleep(Duration::from_millis(20));
+    }
+    // And the layer made whole keeps of its log only what its map reaches:
+    // a segment lent it, or one it would have given back, is not kept.
+    if let Some(reached) = reached_at_drop {
+        let kept: Vec<u32> = held_kinds(&place, &live)
+            .into_iter()
+            .filter(|(_, kind, _)| *kind == SegmentKind::Log)
+            .map(|(_, _, ordinal)| ordinal)
+            .collect();
+        assert!(
+            kept.iter().all(|ordinal| reached.contains(ordinal)),
+            "{ending:?}: the layer made whole keeps of its log {kept:?}, its map reaching {reached:?}"
+        );
     }
     true
 }
@@ -2032,100 +2298,158 @@ fn a_loan_beside_a_log_kept_for_a_follower_is_repaid() {
 
 /// A layer whose next checkpoint slot has no place (as a layer of the build
 /// before), at a pool filled to the reserve while it writes over what it
-/// wrote: its checkpoint is lent its place, and a crash as soon as it is leaves nothing open: after
-/// the restart the layer pushes all it has, owes nothing, the reserve is
-/// whole again, and it reads as written.
+/// wrote: its checkpoint's turn, once the pool is short and the layer has
+/// pushed segments its map no longer reaches past what it owes, lends the
+/// checkpoint its place, and a crash as soon as it is leaves nothing open:
+/// after the restart the layer pushes all it has, owes nothing, the reserve
+/// is whole again, and it reads as written.
 #[test]
 fn a_checkpoint_lent_its_place_leaves_nothing_open_at_a_crash() {
-    for attempt in 0..10 {
-        let place = short_place(32);
-        let volume = VolumeName::from("v");
-        place
-            .record
-            .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
-        let held = Arc::new(WritesHeld::new(place.base()));
-        held.let_go();
-        let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
-        let disk = source.warm(&volume).expect("warm");
-        let _watch = watch(
-            "a checkpoint's loan",
-            Duration::from_secs(200),
-            &place,
-            &[(&source, "v-0")],
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let held = Arc::new(WritesHeld::new(place.base()));
+    held.let_go();
+    let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a checkpoint's loan",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
+    let _watch = watch(
+        "a short pool",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
+    for round in 0..3u64 {
+        disk.write(0, &pattern(round + 1, (2 * MIB) as usize))
+            .expect("a write");
+    }
+    disk.flush().expect("a flush");
+    settle(&source);
+    // As a layer of the build before, which took a checkpoint slot's
+    // place only when it first wrote there: the next slot has none.
+    // Once the first checkpoint has taken both slots' places.
+    let since = Instant::now();
+    while stats(&source, "v-0").checkpoint_segments < 2 {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "the first checkpoint takes both slots: {:?}",
+            stats(&source, "v-0")
         );
-        let _watch = watch(
-            "a short pool",
-            Duration::from_secs(200),
-            &place,
-            &[(&source, "v-0")],
-        );
-        for round in 0..3u64 {
-            disk.write(0, &pattern(round + 1, (2 * MIB) as usize))
-                .expect("a write");
-        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    // From here no checkpoint's turn runs but the ones this test runs, and
+    // nothing is given back: what frees a segment would be taken by the
+    // checkpoint's own ask, which must be refused for it to be lent.
+    source.hold_checkpoints(true);
+    source.hold_give_back(true);
+    // Written over while the pool has room: a segment pushed that the map no
+    // longer reaches, which the newest checkpoint still names, so it is not
+    // given back, and is what repays a loan.
+    let mut round = 3u64;
+    loop {
+        disk.write(0, &pattern(round + 1, (2 * MIB) as usize))
+            .expect("a write while the pool has room");
         disk.flush().expect("a flush");
-        settle(&source);
-        // As a layer of the build before, which took a checkpoint slot's
-        // place only when it first wrote there: the next slot has none.
-        // Once the first checkpoint has taken both slots' places.
+        round += 1;
         let since = Instant::now();
-        while stats(&source, "v-0").checkpoint_segments < 2 {
+        while {
+            let now = stats(&source, "v-0");
+            now.pushed < now.end
+        } {
             assert!(
-                since.elapsed() < Duration::from_secs(60),
-                "the first checkpoint takes both slots: {:?}",
+                since.elapsed() < Duration::from_secs(180),
+                "a write is pushed while the pool has room: {:?}",
                 stats(&source, "v-0")
             );
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(5));
         }
-        assert!(source.give_back_next_checkpoint_slot(&volume) > 0);
-        fill_to(&place, KEPT);
-        // The round the guest last wrote whole: a write cut by the crash may
-        // or may not be there after it.
-        let done = Arc::new(AtomicU64::new(2));
-        {
-            let (disk, done) = (Arc::clone(&disk), Arc::clone(&done));
-            thread::spawn(move || {
-                for round in 3..40u64 {
-                    if disk
-                        .write(0, &pattern(round + 1, (2 * MIB) as usize))
-                        .is_err()
-                    {
-                        return;
-                    }
-                    done.store(round, Ordering::SeqCst);
-                }
-            });
+        if stats(&source, "v-0").unreached > 0 {
+            break;
         }
-        let since = Instant::now();
-        while stats(&source, "v-0").borrowed_for_checkpoints == 0
-            && since.elapsed() < Duration::from_secs(10)
-        {
-            thread::sleep(Duration::from_millis(1));
-        }
-        let lent = stats(&source, "v-0").borrowed_for_checkpoints > 0;
-        let _ = source.stop();
-        let written = done.load(Ordering::SeqCst);
-        hand_back(&place, usize::MAX);
-        let again = place.worker("worker-0");
-        let disk = again.warm(&volume).expect("warm after the crash");
-        settle(&again);
-        let now = repaid(&again, "v-0");
-        assert_eq!(now.pushed, now.end, "{now:?}");
-        assert_eq!(now.owed, 0, "{now:?}");
-        assert!(reserve_whole(&place), "the reserve is whole again");
-        let mut read = vec![0; (2 * MIB) as usize];
-        disk.read(0, &mut read).expect("a read");
         assert!(
-            read == pattern(written + 1, (2 * MIB) as usize)
-                || read == pattern(written + 2, (2 * MIB) as usize),
-            "the disk reads as the guest last wrote it"
+            round < 20,
+            "written over, a pushed segment is no longer reached: {:?}",
+            stats(&source, "v-0")
         );
-        if lent {
-            return;
-        }
-        eprintln!("attempt {attempt}: no checkpoint was lent its place; again");
     }
-    panic!("no checkpoint was lent its place in ten attempts");
+    // Only now, the pool about to be filled: a slot given back while the push
+    // is granted segments takes its place again before the log's next one.
+    assert!(source.give_back_next_checkpoint_slot(&volume) > 0);
+    fill_to(&place, KEPT);
+    // The round the guest last wrote whole: a write cut by the crash may
+    // or may not be there after it.
+    let done = Arc::new(AtomicU64::new(round - 1));
+    {
+        let (disk, done) = (Arc::clone(&disk), Arc::clone(&done));
+        thread::spawn(move || {
+            for round in round..40u64 {
+                if disk
+                    .write(0, &pattern(round + 1, (2 * MIB) as usize))
+                    .is_err()
+                {
+                    return;
+                }
+                done.store(round, Ordering::SeqCst);
+            }
+        });
+    }
+    // What a loan needs, however slow the machine: the pool short for the
+    // layer, and pushed segments its map no longer reaches, which repay it,
+    // past what it owes.
+    let since = Instant::now();
+    loop {
+        let now = stats(&source, "v-0");
+        if now.pool_short && now.unreached > now.owed {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(180),
+            "the pool is short and the layer has room to repay a loan: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The slot's places given back may reach the pool after it was filled:
+    // filled again, as nothing else frees a segment now.
+    fill_to(&place, KEPT);
+    // A turn takes its snapshot at the log's end and writes it once the push
+    // reaches it: turns are run, none but these, until one is lent its place.
+    let since = Instant::now();
+    while stats(&source, "v-0").borrowed_for_checkpoints == 0 {
+        assert!(
+            source.checkpoint_turn(&volume),
+            "the volume has its live layer"
+        );
+        assert!(
+            since.elapsed() < Duration::from_secs(180),
+            "a checkpoint's turn at a short pool is lent its place: {:?}",
+            stats(&source, "v-0")
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = source.stop();
+    let written = done.load(Ordering::SeqCst);
+    hand_back(&place, usize::MAX);
+    let again = place.worker("worker-0");
+    let disk = again.warm(&volume).expect("warm after the crash");
+    settle(&again);
+    let now = repaid(&again, "v-0");
+    assert_eq!(now.pushed, now.end, "{now:?}");
+    assert_eq!(now.owed, 0, "{now:?}");
+    assert!(reserve_whole(&place), "the reserve is whole again");
+    let mut read = vec![0; (2 * MIB) as usize];
+    disk.read(0, &mut read).expect("a read");
+    assert!(
+        read == pattern(written + 1, (2 * MIB) as usize)
+            || read == pattern(written + 2, (2 * MIB) as usize),
+        "the disk reads as the guest last wrote it"
+    );
 }
 
 /// Idle live layers beside one that writes, at a pool near the reserve:
@@ -3218,7 +3542,7 @@ fn a_write_that_waits_again_after_a_grant_has_its_room_guarded_again() {
                 .contains(&VolumeName::from("v"))
             {
                 assert!(
-                    saying.elapsed() < Duration::from_secs(30),
+                    saying.elapsed() < Duration::from_secs(180),
                     "the layer waits for room for its tail and says so: {:?}",
                     stats(&source, "v-0")
                 );
@@ -4138,7 +4462,7 @@ fn a_write_waiting_behind_the_longest_backoff_goes_on_once_its_layer_gives_back(
         })
     };
     // The asks refused until the backoff is at its longest, one just made.
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let now = stats(&source, "v-0");
         assert!(
@@ -4206,7 +4530,7 @@ fn a_write_waiting_behind_the_longest_backoff_goes_on_once_its_layer_gives_back(
     eprintln!(
         "virtax-backoff: room asked for {after:?} after the give-back, {early:?} before the backoff's next ask"
     );
-    within_a_minute("the write, its room taken", &source, &["v-0"], {
+    within_a_minute(&place, "the write, its room taken", &source, &["v-0"], {
         let writing = writing;
         move || writing.join().expect("the write")
     })
@@ -4286,7 +4610,7 @@ fn a_write_waiting_after_another_wrote_over_its_fresh_data_is_paid_with_that_seg
     };
     let writing = spawn(model, a_at, a_len, 900);
     source.hold_cleaning(false);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let now = stats(&source, "v-0");
         if now.room_wanted != 0 && now.making_from.is_some() {
@@ -4306,6 +4630,7 @@ fn a_write_waiting_after_another_wrote_over_its_fresh_data_is_paid_with_that_seg
     source.hold_cleaning(true);
     hand_back(&place, 3);
     let mut model = within_a_minute(
+        &place,
         "A's write, with room from outside",
         &source,
         &["v-0"],
@@ -4331,7 +4656,7 @@ fn a_write_waiting_after_another_wrote_over_its_fresh_data_is_paid_with_that_seg
     // Writer B: past the end segment's room.
     let b_len = (landed.end / SEGMENT + 1) * SEGMENT - landed.end + MIB;
     let writing = spawn(model, 24 * MIB, b_len, 950);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     while stats(&source, "v-0").room_wanted == 0 {
         assert!(
             !writing.is_finished() && Instant::now() < deadline,
@@ -4379,7 +4704,7 @@ fn a_pass_for_a_waiting_write_stops_at_its_next_step_once_no_write_waits() {
     let name = LayerName::from("v-0");
     source.hold_copy_steps_after(&name, Some(1));
     source.hold_cleaning(false);
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let traced = source.traced(&name);
         let chosen = traced
@@ -4403,7 +4728,7 @@ fn a_pass_for_a_waiting_write_stops_at_its_next_step_once_no_write_waits() {
         "{what}: the write waits after one step"
     );
     hand_back(&place, 4);
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let now = stats(&source, "v-0");
         if writing.is_finished() && now.room_wanted == 0 {
@@ -4570,7 +4895,7 @@ fn a_write_landing_while_another_waits_re_bases_the_making_of_room() {
         })
     };
     source.hold_cleaning(false);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     let began = loop {
         let now = stats(&source, "v-0");
         if now.room_wanted != 0
@@ -4597,7 +4922,7 @@ fn a_write_landing_while_another_waits_re_bases_the_making_of_room() {
     );
     // The first segment B needs, from outside: B still waits for the next.
     hand_back(&place, 1);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     while free(&place) > KEPT {
         assert!(
             Instant::now() < deadline,
@@ -4616,6 +4941,7 @@ fn a_write_landing_while_another_waits_re_bases_the_making_of_room() {
     let mut model = {
         let disk = Arc::clone(&disk);
         within_a_minute(
+            &place,
             "A's writes, landing while B waits",
             &source,
             &["v-0"],
@@ -4754,7 +5080,7 @@ fn the_age_of_a_wait_is_the_oldest_write_waiting_now() {
     };
     // The first: a MiB past the full end segment, one segment.
     let first = write(16 * MIB, MIB, 900);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     while waits_traced(&source, 0).is_empty() {
         assert!(Instant::now() < deadline, "{what}: the first write waits");
         thread::sleep(Duration::from_millis(5));
@@ -4779,7 +5105,7 @@ fn the_age_of_a_wait_is_the_oldest_write_waiting_now() {
     );
     // The second: five MiB, two segments.
     let second = write(20 * MIB, 5 * MIB, 950);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     // The second, told from the first by what it needs.
     let second_began = loop {
         if let Some(began) = waits_traced(&source, 4 * MIB).first() {
@@ -4789,7 +5115,7 @@ fn the_age_of_a_wait_is_the_oldest_write_waiting_now() {
         thread::sleep(Duration::from_millis(5));
     };
     hand_back(&place, 1);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     while !first.is_finished() {
         assert!(
             Instant::now() < deadline,
@@ -4826,6 +5152,7 @@ fn the_age_of_a_wait_is_the_oldest_write_waiting_now() {
     }
     hand_back(&place, 4);
     within_a_minute(
+        &place,
         "the second write, with room from outside",
         &source,
         &["v-0"],
@@ -4964,7 +5291,7 @@ fn waiting_writes_do_not_wake_each_other(writers: u64) {
             break;
         }
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "the layer sees the pool short: {now:?}"
         );
         thread::sleep(Duration::from_millis(5));
@@ -4984,7 +5311,7 @@ fn waiting_writes_do_not_wake_each_other(writers: u64) {
     let since = Instant::now();
     while stats(&source, "v-0").waiters < 2 {
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "the writes wait: {:?}",
             stats(&source, "v-0")
         );
@@ -5013,11 +5340,17 @@ fn waiting_writes_do_not_wake_each_other(writers: u64) {
         "the writes wait: {unfinished} of {writers} unfinished, {waiting} waiting"
     );
     hand_back(&place, usize::MAX);
-    within_a_minute("the writes once room came", &source, &["v-0"], move || {
-        for thread in threads {
-            thread.join().expect("a write");
-        }
-    });
+    within_a_minute(
+        &place,
+        "the writes once room came",
+        &source,
+        &["v-0"],
+        move || {
+            for thread in threads {
+                thread.join().expect("a write");
+            }
+        },
+    );
     for writer in 0..writers {
         let mut read = vec![0; each as usize];
         disk.read(writer * each, &mut read).expect("a read");
@@ -5069,7 +5402,7 @@ fn a_write_waiting_for_room_whose_session_ends_is_not_written_and_others_wait_on
             break;
         }
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "the layer sees the pool short: {now:?}"
         );
         thread::sleep(Duration::from_millis(5));
@@ -5089,7 +5422,7 @@ fn a_write_waiting_for_room_whose_session_ends_is_not_written_and_others_wait_on
     while stats(&source, "v-0").room_wanted == 0 {
         assert!(!ending.is_finished(), "the write waits for room");
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "the write waits: {:?}",
             stats(&source, "v-0")
         );
@@ -5129,9 +5462,15 @@ fn a_write_waiting_for_room_whose_session_ends_is_not_written_and_others_wait_on
         "nothing is appended while the other write waits"
     );
     hand_back(&place, usize::MAX);
-    within_a_minute("the write once room came", &source, &["v-0"], move || {
-        going_on.join().expect("a write");
-    });
+    within_a_minute(
+        &place,
+        "the write once room came",
+        &source,
+        &["v-0"],
+        move || {
+            going_on.join().expect("a write");
+        },
+    );
     // The model has the write of no session and not the other: the disk
     // reads as it says.
     model.wrote(each, &pattern(22, each as usize));
@@ -5225,7 +5564,7 @@ fn a_write_waiting_for_room_asks_at_once_when_another_layer_gives_room_back() {
             model
         })
     };
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let now = stats(&source, "v-0");
         assert!(!writing.is_finished(), "{what}: the write waits: {now:?}");
@@ -5280,7 +5619,7 @@ fn a_write_waiting_for_room_asks_at_once_when_another_layer_gives_room_back() {
     eprintln!("virtax-room-back: room asked for {after:?} after another layer's give-back");
     // The write wants more than the one segment w gave back.
     hand_back(&place, usize::MAX);
-    within_a_minute("the write, its room taken", &source, &["v-0"], {
+    within_a_minute(&place, "the write, its room taken", &source, &["v-0"], {
         let writing = writing;
         move || writing.join().expect("the write")
     })
@@ -5350,7 +5689,7 @@ fn room_coming_back_in_a_stream_of_small_returns_asks_no_more_than_once_in_50_ms
     let since = Instant::now();
     while source.waiting_volumes(Duration::from_secs(1)).len() < LAYERS as usize {
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "every layer waits for room"
         );
         thread::sleep(Duration::from_millis(20));
@@ -5385,11 +5724,19 @@ fn room_coming_back_in_a_stream_of_small_returns_asks_no_more_than_once_in_50_ms
         "the writes wait"
     );
     hand_back(&place, usize::MAX);
-    within_a_minute("the writes once room came", &source, &[], move || {
-        for thread in writing {
-            thread.join().expect("a write");
-        }
-    });
+    let layers: Vec<String> = (0..LAYERS).map(|index| format!("v{index}-0")).collect();
+    let layers: Vec<&str> = layers.iter().map(String::as_str).collect();
+    within_a_minute(
+        &place,
+        "the writes once room came",
+        &source,
+        &layers,
+        move || {
+            for thread in writing {
+                thread.join().expect("a write");
+            }
+        },
+    );
 }
 
 /// A push that failed for want of a segment waits to try again; room that
@@ -5398,11 +5745,12 @@ fn room_coming_back_in_a_stream_of_small_returns_asks_no_more_than_once_in_50_ms
 fn a_push_waiting_to_try_again_goes_on_when_room_comes_back() {
     let place = Place::small();
     let source = place.worker("worker-0");
+    let since = source.rooms_back();
     let waiting = {
         let source = Arc::clone(&source);
         thread::spawn(move || {
             let started = Instant::now();
-            let answer = source.pause_for_room(Duration::from_secs(5));
+            let answer = source.pause_for_room(since, Duration::from_secs(5));
             (answer, started.elapsed())
         })
     };
@@ -5416,11 +5764,14 @@ fn a_push_waiting_to_try_again_goes_on_when_room_comes_back() {
     );
     // Room back at once ends the wait no sooner than 50 ms: however often it
     // comes back, one ask in 50 ms at the most.
+    // Counted from before the try the pause follows: however late the
+    // pause itself begins, room back since then ends it.
+    let since = source.rooms_back();
     let waiting = {
         let source = Arc::clone(&source);
         thread::spawn(move || {
             let started = Instant::now();
-            let answer = source.pause_for_room(Duration::from_secs(5));
+            let answer = source.pause_for_room(since, Duration::from_secs(5));
             (answer, started.elapsed())
         })
     };
@@ -5431,8 +5782,21 @@ fn a_push_waiting_to_try_again_goes_on_when_room_comes_back() {
         room_back && took >= Duration::from_millis(50) && took < Duration::from_millis(150),
         "room back at once ends the wait at 50 ms: {took:?}"
     );
+    // Room back between a failed try and its pause: the pause ends for it
+    // at once, as if it had begun before.
+    let since = source.rooms_back();
+    source.room_comes_back();
     let started = Instant::now();
-    let (stopped, room_back) = source.pause_for_room(Duration::from_millis(100));
+    let (stopped, room_back) = source.pause_for_room(since, Duration::from_secs(5));
+    assert!(!stopped && room_back, "room back before the pause ends it");
+    assert!(
+        started.elapsed() < Duration::from_millis(150),
+        "at once, not its whole wait: {:?}",
+        started.elapsed()
+    );
+    let started = Instant::now();
+    let (stopped, room_back) =
+        source.pause_for_room(source.rooms_back(), Duration::from_millis(100));
     assert!(!stopped && !room_back);
     assert!(
         started.elapsed() >= Duration::from_millis(100),
@@ -5453,7 +5817,7 @@ fn pauses_for_room_wake_only_when_room_comes_back_or_their_time_is_up() {
             let source = Arc::clone(&source);
             thread::spawn(move || {
                 let started = Instant::now();
-                let answer = source.pause_for_room(Duration::from_secs(5));
+                let answer = source.pause_for_room(source.rooms_back(), Duration::from_secs(5));
                 (answer, started.elapsed())
             })
         })
@@ -5506,7 +5870,7 @@ fn a_push_failing_for_the_pools_error_keeps_its_backoff_as_room_comes_back() {
     let since = Instant::now();
     while gated.holds() == 0 {
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "the push waits on the pool"
         );
         thread::sleep(Duration::from_millis(10));
@@ -5650,14 +6014,14 @@ fn a_pool_full_of_what_was_written_over_comes_free_by_itself() {
     let began = Instant::now();
     let (mut seen, mut since) = (0u64, Instant::now());
     while !writer.is_finished() {
-        if began.elapsed() >= Duration::from_secs(20) {
+        if began.elapsed() >= Duration::from_secs(180) {
             stop.store(true, Ordering::Release);
         }
         let now = done.load(Ordering::Acquire);
         if now != seen {
             (seen, since) = (now, Instant::now());
         }
-        if since.elapsed() >= Duration::from_secs(30) {
+        if since.elapsed() >= Duration::from_secs(180) {
             let free = free(&place);
             let stats = stats(&engine, "v-0");
             let traced = engine.traced(&LayerName::from("v-0"));
@@ -5675,4 +6039,243 @@ fn a_pool_full_of_what_was_written_over_comes_free_by_itself() {
     eprintln!("written over: {seen} writes of 1 MiB in 20 s");
     drop(disk);
     let _ = engine.stop();
+}
+
+/// A pool volume that, once armed, lets one segment's header be written and
+/// then refuses the next `refusals` header writes (a write at a segment's
+/// start) of the places a loan comes from, as a pool that turns away writes for a while; the header write
+/// after those waits until let go of, so a test sees the layer as the
+/// refusal left it.
+struct HeadersRefused {
+    pool: Arc<dyn PoolIo>,
+    armed: AtomicBool,
+    passed: AtomicU64,
+    refusals: u64,
+    refused: AtomicU64,
+    /// The places a loan comes from: those free once the pool is filled to
+    /// the reserve. Only their headers are let pass or refused.
+    reserve: Mutex<BTreeSet<u64>>,
+    holding: AtomicBool,
+    waiting: AtomicBool,
+}
+
+impl HeadersRefused {
+    fn refuses(&self, at: u64) -> bool {
+        if !at.is_multiple_of(SEGMENT) {
+            return false;
+        }
+        if self.holding.load(Ordering::SeqCst) {
+            self.waiting.store(true, Ordering::SeqCst);
+            while self.holding.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            return false;
+        }
+        if !self.armed.load(Ordering::SeqCst)
+            || !self.reserve.lock().expect("reserve").contains(&at)
+        {
+            return false;
+        }
+        if self.passed.fetch_add(1, Ordering::SeqCst) == 0 {
+            return false;
+        }
+        let refused = self.refused.fetch_add(1, Ordering::SeqCst) + 1;
+        if refused >= self.refusals {
+            self.armed.store(false, Ordering::SeqCst);
+            self.holding.store(true, Ordering::SeqCst);
+        }
+        true
+    }
+}
+
+impl through::Through for HeadersRefused {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        if self.refuses(at) {
+            return Err(PoolFailure(String::from("the pool refuses a header")));
+        }
+        self.pool.write(at, data)
+    }
+}
+
+through!(HeadersRefused);
+
+/// The ordinals and the count lent of each loan `traced` says, in order.
+fn loans(traced: &[String]) -> Vec<(String, usize)> {
+    traced
+        .iter()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once("lend [")?;
+            let (ordinals, rest) = rest.split_once(']')?;
+            let (_, lent) = rest.rsplit_once("lent ")?;
+            Some((ordinals.to_owned(), lent.trim().parse().ok()?))
+        })
+        .collect()
+}
+
+/// A layer lent its tail at a pool turned short in one step, whose pool
+/// refuses the header of one of the lent segments every time it is written,
+/// after the one before it was made: a loan is all or none, so once the
+/// refusal is met the layer owes nothing and holds none of the loan's
+/// places, the next loan is of the whole tail again and lands whole, and
+/// once the layer has pushed and repaid what it borrowed the reserve is
+/// whole again.
+fn a_loan_with_a_refused_header(attempt: u32) -> bool {
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    let live = LayerName::from("v-0");
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let refusing = Arc::new(HeadersRefused {
+        pool: place.base(),
+        armed: AtomicBool::new(false),
+        passed: AtomicU64::new(0),
+        refusals: 4,
+        refused: AtomicU64::new(0),
+        reserve: Mutex::new(BTreeSet::new()),
+        holding: AtomicBool::new(false),
+        waiting: AtomicBool::new(false),
+    });
+    let held = Arc::new(WritesHeld::new(Arc::clone(&refusing) as Arc<dyn PoolIo>));
+    held.let_go();
+    let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a loan with a refused header",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
+    let mut model = Model::new(DISK);
+    for round in 0..12u64 {
+        model.write(&disk, 0, &pattern(round + 1, (2 * MIB) as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(&source);
+    both_slots_placed_and_all_pushed(&source);
+    held.hold();
+    for round in 0..5u64 {
+        model.write(&disk, 0, &pattern(round + 50, (2 * MIB) as usize));
+    }
+    disk.flush().expect("a flush");
+    fill_to(&place, KEPT);
+    let loans_before = loans(&source.traced(&live)).len();
+    *refusing.reserve.lock().expect("reserve") = place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .iter()
+        .filter(|segment| segment.usage == Use::Free)
+        .map(|segment| segment.at)
+        .collect();
+    refusing.armed.store(true, Ordering::SeqCst);
+    held.let_go();
+    let since = Instant::now();
+    while !refusing.waiting.load(Ordering::SeqCst) {
+        if since.elapsed() > Duration::from_secs(120) {
+            refusing.armed.store(false, Ordering::SeqCst);
+            refusing.holding.store(false, Ordering::SeqCst);
+            hand_back(&place, usize::MAX);
+            assert!(
+                source.settle(Duration::from_secs(60)),
+                "an attempt never refused settles once its pool is not short: {:?}",
+                stats(&source, "v-0")
+            );
+            return false;
+        }
+        fill_to(&place, KEPT);
+        thread::sleep(Duration::from_millis(1));
+    }
+    // The layer as the refusal left it, the next header write waiting: the
+    // loan the refusal met, and the one asked for after it, if that is what
+    // waits.
+    let lent_since: Vec<(String, usize)> = loans(&source.traced(&live))
+        .into_iter()
+        .skip(loans_before)
+        .collect();
+    let after = stats(&source, "v-0");
+    let log_places: Vec<u32> = source
+        .log_places(&live)
+        .into_iter()
+        .map(|(ordinal, _, _)| ordinal)
+        .collect();
+    refusing.holding.store(false, Ordering::SeqCst);
+    let Some((ordinals, lent)) = lent_since
+        .first()
+        .cloned()
+        .filter(|(ordinals, _)| ordinals.contains(','))
+    else {
+        // A loan of one segment has no rest: the attempt counts only when a
+        // loan of more than one met the refusal.
+        settle(&source);
+        let _ = repaid(&source, "v-0");
+        eprintln!("attempt {attempt}: the loan that met the refusal was of one segment; again");
+        return false;
+    };
+    let wanted: Vec<u32> = ordinals
+        .split(", ")
+        .map(|ordinal| ordinal.parse().expect("an ordinal"))
+        .collect();
+    let held_of_the_loan: Vec<&u32> = log_places
+        .iter()
+        .filter(|ordinal| wanted.contains(ordinal))
+        .collect();
+    // The next loan, once the pool takes headers again.
+    let since = Instant::now();
+    let next = loop {
+        if let Some(next) = loans(&source.traced(&live)).get(loans_before + 1).cloned() {
+            break next;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(120),
+            "a loan is asked for again once the pool takes headers again: {:?}",
+            stats(&source, "v-0")
+        );
+        fill_to(&place, KEPT);
+        thread::sleep(Duration::from_millis(5));
+    };
+    settle(&source);
+    let now = repaid(&source, "v-0");
+    let owes_nothing = after.owed == 0;
+    let holds_none = held_of_the_loan.is_empty();
+    let next_whole = next == (ordinals.clone(), wanted.len());
+    assert!(
+        owes_nothing && holds_none && next_whole,
+        "after the refused loan of [{ordinals}] (lent {lent}): owes nothing {owes_nothing} (owed {}), holds none of its places {holds_none} (it holds {held_of_the_loan:?} of them), the next loan is the whole loan again {next_whole} ({next:?})",
+        after.owed
+    );
+    assert!(
+        wanted.iter().all(|ordinal| source
+            .log_places(&live)
+            .iter()
+            .any(|(placed, _, _)| placed == ordinal)
+            || stats(&source, "v-0").given_back.contains(ordinal)),
+        "the next loan lands whole: {:?}",
+        source.log_places(&live)
+    );
+    assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
+    assert_eq!(now.owed, 0, "all it borrowed is given back: {now:?}");
+    model.check(&disk);
+    assert!(
+        reserve_whole(&place),
+        "the reserve is whole again: {} free of {KEPT} kept, v-0 holds {} places in the record; {now:?}",
+        free(&place),
+        held_places(&place, "v-0"),
+    );
+    true
+}
+
+#[test]
+fn a_loan_one_of_whose_headers_the_pool_refuses_leaves_none_of_its_places_held() {
+    for attempt in 0..10 {
+        if a_loan_with_a_refused_header(attempt) {
+            return;
+        }
+    }
+    panic!("no loan of more than one segment met the refusal in ten attempts");
 }

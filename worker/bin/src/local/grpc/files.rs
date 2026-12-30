@@ -164,6 +164,7 @@ impl api::fs_server::Fs for Local {
             mode: q.mode,
             size: q.size,
             bytes: None,
+            new: None,
         };
         let rest = stream.map_while(|frame| match frame.ok()?.request? {
             Part::Chunk(c) => Some(call(

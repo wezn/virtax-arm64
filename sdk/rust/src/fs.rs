@@ -178,7 +178,8 @@ impl Fs {
     /// Replaces a file's contents with the bytes `bytes` gives, all at once, and answers the file as written.
     /// Directories missing on the way are made; a file that exists keeps its mode unless `mode` is given, and a new
     /// one gets `0o644`. With `size`, the machine refuses a write of fewer or more bytes. A write cut short leaves
-    /// the file as it was.
+    /// the file as it was. The end of `bytes` is the file's end: for an input that can fail, use
+    /// [`try_write`](Self::try_write).
     ///
     /// # Errors
     ///
@@ -219,6 +220,42 @@ impl Fs {
             .write(tokio_stream::once(start).chain(chunks))
             .await?;
         Ok(Entry::from_wire(written.into_inner()))
+    }
+
+    /// Replaces a file's contents as [`write`](Self::write) does, from an input each of whose pieces may be a
+    /// failure. At the input's first failure nothing more is sent and the call is cut, never ended as if the input
+    /// were whole: the machine's file is as it was, or is not there if it was not, and the answer is the input's own
+    /// failure, [`WriteFailed::Input`]. A failure of the input after the machine has answered changes nothing: the
+    /// file is as answered.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteFailed::Input`] with the input's failure; [`WriteFailed::Write`] with what [`write`](Self::write)
+    /// would have answered.
+    pub async fn try_write<S, E>(
+        &self,
+        path: impl Into<Vec<u8>>,
+        bytes: S,
+        mode: Option<u32>,
+        size: Option<Bytes>,
+    ) -> Result<Entry, WriteFailed<E>>
+    where
+        S: Stream<Item = Result<Vec<u8>, E>> + Send + 'static,
+        E: Send + 'static,
+    {
+        let (tell, told) = tokio::sync::oneshot::channel();
+        let input = UntilFailed {
+            bytes: Box::pin(bytes),
+            tell: Some(tell),
+        };
+        let written = self.write(path, input, mode, size);
+        tokio::pin!(written);
+        tokio::select! {
+            biased;
+            written = &mut written => written.map_err(WriteFailed::Write),
+            // The call is dropped here, unended: the machine sees it cut and keeps its file.
+            Ok(failure) = told => Err(WriteFailed::Input(failure)),
+        }
     }
 
     /// What is at the path; a symlink is answered as the symlink, with what it resolves to beside it.
@@ -271,13 +308,13 @@ impl Fs {
         Ok(Entry::from_wire(entry.into_inner()))
     }
 
-    /// Removes a file or a symlink, never what the symlink points to; a directory only when `recursive`, with
-    /// everything in it. Answers the path removed.
+    /// Removes a file or a symlink, never what the symlink points to; an empty directory without `recursive`, and
+    /// with `recursive` a directory with everything in it. Answers the path removed.
     ///
     /// # Errors
     ///
-    /// [`Conflict::IsDirectory`](crate::Conflict::IsDirectory) for a directory without `recursive`, and what else
-    /// the machine answers.
+    /// [`Conflict::NotEmpty`](crate::Conflict::NotEmpty) for a directory with anything in it without `recursive`,
+    /// and what else the machine answers.
     pub async fn remove(
         &self,
         path: impl Into<Vec<u8>>,
@@ -329,5 +366,73 @@ impl Fs {
         };
         let real = self.client.services.fs.clone().realpath(request).await?;
         Ok(real.into_inner().path)
+    }
+}
+
+/// Why [`Fs::try_write`] did not write the file.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum WriteFailed<E> {
+    /// The input failed: the call was cut, and the machine's file is as it was.
+    Input(E),
+    /// What [`Fs::write`] would have answered.
+    Write(Error),
+}
+
+impl<E> From<Error> for WriteFailed<E> {
+    fn from(error: Error) -> Self {
+        Self::Write(error)
+    }
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for WriteFailed<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Input(failure) => {
+                write!(f, "the input failed, and nothing was written: {failure}")
+            }
+            Self::Write(error) => error.fmt(f),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for WriteFailed<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Input(failure) => Some(failure),
+            Self::Write(error) => Some(error),
+        }
+    }
+}
+
+/// The pieces of an input up to its first failure, which goes to `tell`; from then on it gives nothing and never ends,
+/// so that the call it feeds is cut, not ended.
+struct UntilFailed<E> {
+    bytes: Pin<Box<dyn Stream<Item = Result<Vec<u8>, E>> + Send>>,
+    tell: Option<tokio::sync::oneshot::Sender<E>>,
+}
+
+impl<E> Stream for UntilFailed<E> {
+    type Item = Vec<u8>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Vec<u8>>> {
+        use std::task::Poll;
+        if self.tell.is_none() {
+            return Poll::Pending;
+        }
+        match self.bytes.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(bytes)),
+            Poll::Ready(Some(Err(failure))) => {
+                if let Some(tell) = self.tell.take() {
+                    let _ = tell.send(failure);
+                }
+                Poll::Pending
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }

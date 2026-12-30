@@ -39,6 +39,12 @@ pub enum Unreachable {
     },
 }
 
+/// The most one answer of the control API may be, in every client: a list of
+/// every machine is one message, and a cluster of a few thousand machines
+/// answers more than tonic's default 4 MiB. The installer's limit, and the
+/// TypeScript and Python SDKs' alike.
+pub const MOST_ANSWER: usize = 1 << 30;
+
 macro_rules! services {
     ($($service:ident: $module:ident::$client_module:ident::$client:ident),+ $(,)?) => {
         #[derive(Clone, Debug)]
@@ -51,7 +57,8 @@ macro_rules! services {
             fn over(route: Route, carry: Carry) -> Self {
                 let link = InterceptedService::new(route.clone(), carry);
                 Self {
-                    $($service: api::$module::$client_module::$client::new(link.clone()),)+
+                    $($service: api::$module::$client_module::$client::new(link.clone())
+                        .max_decoding_message_size(MOST_ANSWER),)+
                     route,
                 }
             }

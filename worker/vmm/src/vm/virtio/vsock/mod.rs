@@ -544,11 +544,10 @@ fn transmitted<M: GuestMemory>(
         let bytes = gather(memory, &descriptors, &mut buffer);
         match Header::parse(bytes) {
             Some(header) => {
-                let length = usize::try_from(header.len).unwrap_or(usize::MAX);
-                let payload = &bytes[HEADER..];
-                let payload = &payload[..length.min(payload.len())];
+                // All that came after the header: the connections judge it
+                // against the length the header says.
                 let mut connections = lock(connections);
-                connections.receive(&header, payload);
+                connections.receive(&header, &bytes[HEADER..]);
                 more = connections.takes_more(owed);
             }
             None => tracing::debug!("a vsock packet too short for its header"),
@@ -1040,7 +1039,7 @@ mod tests {
     #[tokio::test]
     async fn a_call_reaches_the_machine_and_its_answer_comes_back() {
         let vsock = started();
-        let channel = call::channel(vsock.connector());
+        let channel = call::channel(vsock.connector(), call::running()).channel();
         for _ in 0..3 {
             let answers: Vec<_> = call::call(
                 channel.clone(),
@@ -1066,7 +1065,7 @@ mod tests {
     #[tokio::test]
     async fn the_machines_failure_comes_back_untouched() {
         let vsock = started();
-        let channel = call::channel(vsock.connector());
+        let channel = call::channel(vsock.connector(), call::running()).channel();
         let failed = match call::call(
             channel,
             calling(
@@ -1102,7 +1101,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_call_to_a_machine_without_a_driver_is_unavailable() {
         let vsock = Vsock::new().expect("an eventfd");
-        let channel = call::channel(vsock.connector());
+        let channel = call::channel(vsock.connector(), call::running()).channel();
         let failed = call::call(
             channel,
             calling("/virtax.init.Root/Which", &WhichRequest {}),

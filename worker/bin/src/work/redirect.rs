@@ -387,8 +387,16 @@ pub(super) mod flips {
     use crate::names::{MachineId, NodeName};
 
     static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// Each pointing at a tap: the worker, the machine and the tap.
+    static TAPPED: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
 
     pub fn told(node: &NodeName, id: &MachineId, address: std::net::Ipv4Addr, toward: &Toward) {
+        if let Toward::Tap(tap) = toward {
+            TAPPED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((node.0.clone(), id.0.clone(), tap.clone()));
+        }
         let toward = match toward {
             Toward::Tap(_) => String::from("here"),
             Toward::Worker(to) => format!("to {to}"),
@@ -400,6 +408,17 @@ pub(super) mod flips {
         TOLD.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(line);
+    }
+
+    /// The taps worker `node` pointed machine `id`'s addresses at, in order.
+    pub fn tapped(node: &str, id: &str) -> Vec<String> {
+        TAPPED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(at, of, _)| at == node && of == id)
+            .map(|(_, _, tap)| tap.clone())
+            .collect()
     }
 
     /// What was told about machine `id`, in order.

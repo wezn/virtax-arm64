@@ -51,6 +51,7 @@ fn typed_in(bytes: &[u8]) -> Typed {
         typed: Some(typed::Typed::Chunk(Chunk {
             bytes: bytes.to_vec(),
             ended: false,
+            cut: false,
         })),
     }
 }
@@ -669,5 +670,565 @@ async fn an_end_handed_to_a_call_that_broke_is_told_to_the_join_after_it() {
         Err(Code::NotFound),
         "told to a join that had everything, it is forgotten"
     );
+    assert!(running.stop().await.success());
+}
+
+/// Replaces init's library with another build of it, and gives a channel to
+/// the next library once it answers.
+async fn replaced(
+    assets: &common::Assets,
+    running: &mut virtax_program::testing::Running,
+    channel: &Channel,
+) -> Channel {
+    let mut other = std::fs::read(common::built_library()).expect("the library is readable");
+    other.extend_from_slice(b"another version");
+    replaced_by(assets, running, channel, &other).await
+}
+
+/// Replaces init's library with the one of these bytes, and gives a channel
+/// to it once it answers.
+async fn replaced_by(
+    assets: &common::Assets,
+    running: &mut virtax_program::testing::Running,
+    channel: &Channel,
+    library: &[u8],
+) -> Channel {
+    use virtax_init_proto::init::root_client::RootClient;
+    use virtax_init_proto::init::{ReplaceRequest, WhichRequest};
+    let next = common::put(assets.directory.path(), library);
+    RootClient::new(channel.clone())
+        .replace(ReplaceRequest {
+            library: next.clone(),
+        })
+        .await
+        .expect("the library is replaced");
+    let at = assets.directory.path().join("channel");
+    for _ in 0..200 {
+        let channel = virtax_program::testing::unix(running, &at).await;
+        match RootClient::new(channel.clone())
+            .which(WhichRequest {})
+            .await
+        {
+            Ok(which) if which.get_ref().library == next => return channel,
+            _ => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+    panic!("the next library never answered");
+}
+
+/// A kept command running at a replace runs on in the next library: a join
+/// open across it breaks, and the join after it on the next library is told
+/// the rest of what the command wrote, from what the first had, and its
+/// input reaches it, on pipes and on a terminal.
+#[tokio::test]
+async fn a_kept_named_command_running_when_the_library_is_replaced_is_joined_in_the_next_with_nothing_lost()
+ {
+    for terminal in [false, true] {
+        let assets = assets();
+        let (mut running, channel) = start(&assets).await;
+        let script = "echo first; read line; echo \"got $line\"; sleep 1; echo after; read more; echo \"and $more\"";
+        let (_send, mut answers) = exec(&channel, kept("replaced", script, terminal))
+            .await
+            .expect("the command starts");
+        let mut first = Seen::default();
+        until(&mut answers, &mut first, "first").await;
+        let (typing, mut joined) = join(&channel, "replaced")
+            .await
+            .expect("the command is kept");
+        to_the_end(&mut answers, &mut Seen::default()).await;
+        typing
+            .send(JoinRequest {
+                exec: String::new(),
+                typed: Some(typed_in(b"before\n")),
+                had: None,
+            })
+            .await
+            .expect("the join takes what is typed");
+        let mut seen = Seen {
+            had: first.had,
+            output: first.output.clone(),
+            ..Seen::default()
+        };
+        until(&mut joined, &mut seen, "got before").await;
+
+        let channel = replaced(&assets, &mut running, &channel).await;
+        to_the_end(&mut joined, &mut seen).await;
+        assert!(
+            seen.exited.is_none(),
+            "the join open across the replace breaks without an end: {seen:?}"
+        );
+
+        let (typing, mut answers) = join_having(&channel, "replaced", Some(seen.had))
+            .await
+            .expect("the next library keeps the command");
+        let mut again = Seen::default();
+        typing
+            .send(JoinRequest {
+                exec: String::new(),
+                typed: Some(typed_in(b"more\n")),
+                had: None,
+            })
+            .await
+            .expect("the join takes what is typed");
+        until(&mut answers, &mut again, "and more").await;
+        to_the_end(&mut answers, &mut again).await;
+        let both = seen.output.clone() + &again.output;
+        assert!(
+            ["first", "got before", "after", "and more"]
+                .iter()
+                .all(|said| both.matches(said).count() == 1)
+                && again.missed == 0,
+            "what the command wrote reaches the joins once each, whichever library had it, and nothing is gone: {seen:?} then {again:?} (terminal {terminal})"
+        );
+        assert_eq!(
+            again.exited,
+            Some(exited::Exited::Code(0)),
+            "{again:?} (terminal {terminal})"
+        );
+        assert!(running.stop().await.success());
+    }
+}
+
+/// A kept command that ended before a replace, with nobody to tell, is
+/// joined in the next library with the rest of what it wrote and its end.
+#[tokio::test]
+async fn a_kept_command_that_ended_before_the_library_is_replaced_says_its_end_to_a_join_in_the_next()
+ {
+    let assets = assets();
+    let (mut running, channel) = start(&assets).await;
+    let (send, mut answers) = exec(
+        &channel,
+        kept("ended", "echo started; sleep 0.5; echo bye; exit 7", false),
+    )
+    .await
+    .expect("the command starts");
+    until(&mut answers, &mut Seen::default(), "started").await;
+    drop(answers);
+    drop(send);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let channel = replaced(&assets, &mut running, &channel).await;
+    let (_typing, mut answers) = join(&channel, "ended")
+        .await
+        .expect("the next library keeps the command");
+    let mut seen = Seen::default();
+    to_the_end(&mut answers, &mut seen).await;
+    assert!(
+        seen.output.contains("bye") && !seen.output.contains("started"),
+        "{seen:?}"
+    );
+    assert_eq!(seen.exited, Some(exited::Exited::Code(7)), "{seen:?}");
+    assert_eq!(
+        join(&channel, "ended")
+            .await
+            .map(|_| ())
+            .map_err(|status| status.code()),
+        Err(Code::NotFound),
+        "a command whose end was said is forgotten"
+    );
+    assert!(running.stop().await.success());
+}
+
+/// What a join is said until its call ends, and how it ends: `None` when it
+/// ends without a failure.
+async fn ending_of(answers: &mut Streaming<Written>) -> Option<Code> {
+    let ending = async {
+        loop {
+            match answers.message().await {
+                Ok(Some(_)) => {}
+                Ok(None) => return None,
+                Err(status) => return Some(status.code()),
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, ending)
+        .await
+        .expect("the join ends, and is not held for ever")
+}
+
+/// What is typed to a kept command right before a replace, while the command
+/// does not read it yet, reaches its input once: what the next library says
+/// was read is what was written to the input, and the rest is typed again.
+#[tokio::test]
+async fn what_is_typed_right_before_the_library_is_replaced_reaches_the_command_once() {
+    let assets = assets();
+    let (mut running, channel) = start(&assets).await;
+    let into = assets.directory.path().join("typed");
+    let script = format!("sleep 4; cat > {}", into.display());
+    let (send, answers) = exec(&channel, kept("typed", &script, false))
+        .await
+        .expect("the command starts");
+    let typed: Vec<u8> = (0..100_000u32)
+        .flat_map(|line| format!("{line:07}\n").into_bytes())
+        .collect();
+    for chunk in typed.chunks(4096) {
+        send.send(ExecRequest {
+            typed: Some(typed_in(chunk)),
+            ..ExecRequest::default()
+        })
+        .await
+        .expect("the exec takes what is typed");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(answers);
+    drop(send);
+
+    let channel = replaced(&assets, &mut running, &channel).await;
+    let (typing, mut answers) = join(&channel, "typed")
+        .await
+        .expect("the next library keeps the command");
+    let first = tokio::time::timeout(WAIT, answers.message())
+        .await
+        .expect("the join is answered")
+        .expect("the join is answered")
+        .and_then(|said| said.written);
+    let Some(written::Written::Joined(joined)) = first else {
+        panic!("a join is first told what was read, not {first:?}");
+    };
+    let read = usize::try_from(joined.read).unwrap();
+    assert!(
+        read < typed.len(),
+        "the input was full at the replace: read {read}"
+    );
+    for chunk in typed.get(read..).unwrap_or_default().chunks(4096) {
+        typing
+            .send(JoinRequest {
+                exec: String::new(),
+                typed: Some(typed_in(chunk)),
+                had: None,
+            })
+            .await
+            .expect("the join takes what is typed");
+    }
+    typing
+        .send(JoinRequest {
+            exec: String::new(),
+            typed: Some(Typed {
+                typed: Some(typed::Typed::End(true)),
+            }),
+            had: None,
+        })
+        .await
+        .expect("the join takes the end of what is typed");
+    assert_eq!(ending_of(&mut answers).await, None);
+    let got = std::fs::read(&into).expect("the command wrote what it read");
+    assert!(
+        got == typed,
+        "the command read {} bytes of {} typed (read {read} said at the join)",
+        got.len(),
+        typed.len()
+    );
+    assert!(running.stop().await.success());
+}
+
+/// A kept command whose session cannot give back its descriptors at a
+/// replace and that has not ended (it ended, but what it left behind writes
+/// on, so its session drains for ever): its join in the next library is told
+/// the rest of what it wrote and then that no such command is kept, so that
+/// no caller joins again for nothing. Should what it left behind pause past
+/// a drain's read (a loaded machine), the drain ends and the join is told
+/// the end itself: either way the join ends, and is never held.
+#[tokio::test]
+async fn a_kept_command_its_session_cannot_hand_ends_its_join_in_the_next_library_as_one_not_kept()
+{
+    let assets = assets();
+    let (mut running, channel) = start(&assets).await;
+    let script = "yes on & yes on & yes on & echo started; exit 5";
+    let (send, mut answers) = exec(&channel, kept("draining", script, false))
+        .await
+        .expect("the command starts");
+    until(&mut answers, &mut Seen::default(), "started").await;
+    drop(answers);
+    drop(send);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let channel = replaced(&assets, &mut running, &channel).await;
+    let (_typing, mut answers) = join(&channel, "draining")
+        .await
+        .expect("the next library keeps the command");
+    let ending = async {
+        let mut exited = None;
+        loop {
+            match answers.message().await {
+                Ok(Some(Written {
+                    written: Some(written::Written::Exited(said)),
+                })) => exited = said.exited,
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(exited),
+                Err(status) => return Err(status.code()),
+            }
+        }
+    };
+    let ending = tokio::time::timeout(WAIT, ending)
+        .await
+        .expect("the join ends, and is not held for ever");
+    assert!(
+        matches!(
+            ending,
+            Err(Code::NotFound) | Ok(Some(exited::Exited::Code(5)))
+        ),
+        "the join is told no such command is kept, or its end: {ending:?}"
+    );
+    assert_eq!(
+        join(&channel, "draining")
+            .await
+            .map(|_| ())
+            .map_err(|status| status.code()),
+        Err(Code::NotFound),
+        "a command lost is forgotten once its join was told"
+    );
+    assert!(running.stop().await.success());
+}
+
+/// A replace by a library that does not take kept commands (one built
+/// before they were handed over) ends them as before: their descriptors
+/// close with the library, the command reads the end of its input, and the
+/// next library knows nothing of it.
+#[tokio::test]
+async fn a_replace_by_a_library_without_the_mark_ends_the_kept_commands_as_before() {
+    let assets = assets();
+    let (mut running, channel) = start(&assets).await;
+    let ended = assets.directory.path().join("ended");
+    let script = format!(
+        "echo started; cat > /dev/null; echo ended > {}",
+        ended.display()
+    );
+    let (send, mut answers) = exec(&channel, kept("unmarked", &script, false))
+        .await
+        .expect("the command starts");
+    until(&mut answers, &mut Seen::default(), "started").await;
+    drop(answers);
+    drop(send);
+
+    let mark = b"virtax_init_takes_kept_execs";
+    let mut older = std::fs::read(common::built_library()).expect("the library is readable");
+    let mut marks = 0;
+    for at in 0..older.len().saturating_sub(mark.len()) {
+        if older.get(at..at + mark.len()) == Some(mark) {
+            older[at + mark.len() - 1] = b'z';
+            marks += 1;
+        }
+    }
+    assert!(marks > 0, "the library carries the mark");
+    let channel = replaced_by(&assets, &mut running, &channel, &older).await;
+    let waited = async {
+        while !ended.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(WAIT, waited)
+        .await
+        .expect("the command reads the end of its input and ends");
+    assert_eq!(
+        join(&channel, "unmarked")
+            .await
+            .map(|_| ())
+            .map_err(|status| status.code()),
+        Err(Code::NotFound),
+        "the next library is handed no kept command"
+    );
+    assert!(running.stop().await.success());
+}
+
+async fn forget(channel: &Channel, name: &str) -> Result<bool, Code> {
+    InitClient::new(channel.clone())
+        .forget(virtax_init_proto::init::ForgetRequest {
+            exec: name.to_owned(),
+        })
+        .await
+        .map(|answer| answer.into_inner().forgotten)
+        .map_err(|status| status.code())
+}
+
+/// A kept command whose caller has had its end is forgotten when the caller
+/// says so: nothing of what it wrote is kept, and a join of it finds none. One
+/// that still runs is left as it is.
+#[tokio::test]
+async fn a_kept_command_is_forgotten_once_its_caller_has_had_its_end() {
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    for n in 0..3 {
+        let name = format!("ended-{n}");
+        let (_send, mut answers) = exec(
+            &channel,
+            kept(
+                &name,
+                "head -c 5000000 /dev/zero | tr '\\0' a; exit 0",
+                false,
+            ),
+        )
+        .await
+        .expect("the command starts");
+        let mut seen = Seen::default();
+        to_the_end(&mut answers, &mut seen).await;
+        assert_eq!(seen.exited, Some(exited::Exited::Code(0)), "{seen:?}");
+        assert_eq!(seen.had, 5_000_000);
+    }
+    let (_typing, mut answers) = join_having(&channel, "ended-0", Some(0))
+        .await
+        .expect("kept until its caller says it had its end");
+    let mut seen = Seen::default();
+    to_the_end(&mut answers, &mut seen).await;
+    assert_eq!(seen.had, 4 << 20, "its last 4 MiB are kept");
+    for n in 0..3 {
+        let name = format!("ended-{n}");
+        assert_eq!(forget(&channel, &name).await, Ok(true), "{name}");
+        assert_eq!(
+            join(&channel, &name)
+                .await
+                .map(|_| ())
+                .map_err(|status| status.code()),
+            Err(Code::NotFound),
+            "{name} is forgotten at once"
+        );
+        assert_eq!(forget(&channel, &name).await, Err(Code::NotFound));
+    }
+
+    let (_send, mut answers) = exec(&channel, kept("runs", "echo started; sleep 30", false))
+        .await
+        .expect("the command starts");
+    let mut seen = Seen::default();
+    until(&mut answers, &mut seen, "started").await;
+    assert_eq!(forget(&channel, "runs").await, Ok(false), "a running one");
+    drop(answers);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_typing, mut answers) = join_having(&channel, "runs", Some(0))
+        .await
+        .expect("still kept, as it was");
+    let mut joined = Seen::default();
+    until(&mut answers, &mut joined, "started").await;
+    assert_eq!(forget(&channel, "nothing").await, Err(Code::NotFound));
+    assert!(running.stop().await.success());
+}
+
+/// What init keeps of what kept commands wrote, all together: 64 MiB, or an
+/// eighth of the machine's memory where that is less.
+fn kept_bound() -> u64 {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").expect("the kernel says its memory");
+    let kib: u64 = meminfo
+        .lines()
+        .find(|line| line.starts_with("MemTotal:"))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|kib| kib.parse().ok())
+        .expect("its total");
+    (64 << 20).min(kib * 1024 / 8)
+}
+
+/// What a join that has had nothing is given of `name`: how many bytes are
+/// gone, and how many are given; none when it is not kept.
+async fn kept_of(channel: &Channel, name: &str) -> Option<(u64, u64)> {
+    let (_typing, mut answers) = join_having(channel, name, Some(0)).await.ok()?;
+    let mut seen = Seen::default();
+    let reading = async {
+        loop {
+            // A running one says nothing more after what is kept of it.
+            let Ok(said) = tokio::time::timeout(Duration::from_secs(1), answers.message()).await
+            else {
+                return;
+            };
+            match said {
+                Ok(Some(Written {
+                    written: Some(said),
+                })) => match said {
+                    written::Written::Output(bytes) | written::Written::Errors(bytes) => {
+                        seen.had += bytes.len() as u64;
+                        if bytes.ends_with(b"written\n") {
+                            return;
+                        }
+                    }
+                    written::Written::Missed(missed) => seen.missed += missed,
+                    written::Written::Exited(_) => return,
+                    _ => {}
+                },
+                Ok(Some(Written { written: None })) => {}
+                Ok(None) | Err(_) => return,
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, reading)
+        .await
+        .expect("a join is given what is kept");
+    Some((seen.missed, seen.had))
+}
+
+/// All that init keeps of what kept commands wrote is bounded together: past
+/// the bound, the commands that ended are forgotten, the one that ended
+/// longest ago first, before anything of a running one; then the oldest of
+/// what the running ones wrote is let go, which a join is told as missed.
+#[tokio::test]
+async fn what_kept_commands_wrote_is_bounded_together_ended_ones_going_first() {
+    const EACH: u64 = 4 << 20;
+    // What each running one writes past the 4 MiB it keeps.
+    const PAST: u64 = "\nwritten\n".len() as u64;
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let room = usize::try_from(kept_bound() / EACH).expect("a count");
+    assert!(room >= 4, "the machine keeps room for some commands");
+    let mut holding = Vec::new();
+    let run = |name: String| {
+        let channel = channel.clone();
+        async move {
+            let (send, mut answers) = exec(
+                &channel,
+                kept(
+                    &name,
+                    "head -c 4194304 /dev/zero | tr '\\0' a; echo; echo written; sleep 60",
+                    false,
+                ),
+            )
+            .await
+            .expect("the command starts");
+            let mut seen = Seen::default();
+            until(&mut answers, &mut seen, "written\n").await;
+            (send, answers)
+        }
+    };
+    for n in 0..room - 2 {
+        holding.push(run(format!("running-{n}")).await);
+    }
+    for n in 0..2 {
+        let name = format!("ended-{n}");
+        let (_send, mut answers) = exec(
+            &channel,
+            kept(&name, "head -c 4194304 /dev/zero | tr '\\0' a", false),
+        )
+        .await
+        .expect("the command starts");
+        let mut seen = Seen::default();
+        to_the_end(&mut answers, &mut seen).await;
+        assert_eq!(seen.had, EACH);
+    }
+    assert_eq!(kept_of(&channel, "ended-0").await, Some((0, EACH)));
+    assert_eq!(kept_of(&channel, "running-0").await, Some((PAST, EACH)));
+
+    holding.push(run("past-0".to_owned()).await);
+    assert_eq!(
+        kept_of(&channel, "ended-0").await,
+        None,
+        "the one that ended first goes first"
+    );
+    assert_eq!(kept_of(&channel, "ended-1").await, Some((0, EACH)));
+    assert_eq!(
+        kept_of(&channel, "running-0").await,
+        Some((PAST, EACH)),
+        "nothing of a running one while one that ended is kept"
+    );
+
+    holding.push(run("past-1".to_owned()).await);
+    assert_eq!(kept_of(&channel, "ended-1").await, None);
+    assert_eq!(kept_of(&channel, "running-0").await, Some((PAST, EACH)));
+
+    holding.push(run("past-2".to_owned()).await);
+    let (missed, had) = kept_of(&channel, "running-0")
+        .await
+        .expect("a running one is kept");
+    assert_eq!(
+        (missed, had),
+        (EACH + PAST, 0),
+        "the oldest of what the running ones wrote is let go, and said gone"
+    );
+    assert_eq!(kept_of(&channel, "running-1").await, Some((PAST, EACH)));
+    assert_eq!(kept_of(&channel, "past-2").await, Some((PAST, EACH)));
+    drop(holding);
     assert!(running.stop().await.success());
 }

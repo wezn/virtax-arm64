@@ -71,6 +71,8 @@ pub enum Fault {
     Stalled,
     #[error("the volume is closing")]
     Closing,
+    #[error("an earlier send on this connection was cut part way: nothing more is sent on it")]
+    SendCut,
     #[error("the target does not serve the volume on this path: it is {0}")]
     NotServed(Access),
 }

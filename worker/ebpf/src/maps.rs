@@ -1,15 +1,15 @@
 use core::intrinsics::{AtomicOrdering, atomic_xadd};
 
 use aya_ebpf::bindings::{BPF_ANY, BPF_F_NO_PREALLOC, BPF_NOEXIST, TC_ACT_SHOT};
-use aya_ebpf::helpers::bpf_ktime_get_ns;
+use aya_ebpf::helpers::{bpf_ktime_get_coarse_ns, bpf_ktime_get_ns};
 use aya_ebpf::macros::map;
 use aya_ebpf::maps::lpm_trie::Key;
 use aya_ebpf::maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray};
 use virtax_fabric_maps::{Reached, Ways};
 use virtax_network_maps::{
     Address, Back, Block, Blocks, Config, Egress, Fabric, FlowKey, Host, Left, MOST_BLOCKS, Net,
-    Range, Scoped, SingleNodeConfig, Tap, Through, Trace, flags, host, most, reason, scope,
-    single_node_port,
+    Pointed, Published, Range, Scoped, SingleNodeConfig, Tap, Through, Trace, flags, host, most,
+    own, protocol, reason, scope, single_node_port,
 };
 
 use crate::packet::tcp;
@@ -68,7 +68,7 @@ static SCOPES: HashMap<u32, u8> = HashMap::pinned(most::SCOPES, BPF_F_NO_PREALLO
 #[map(name = "VIRTAX_FABRIC")]
 static FABRIC: Array<Fabric> = Array::pinned(1, 0);
 
-#[map(name = "fabric_learned")]
+#[map(name = "fabric_reach")]
 static LEARNED: LpmTrie<Reached, Ways> = LpmTrie::pinned(
     virtax_fabric_maps::LEARNED_SHAPE.entries,
     virtax_fabric_maps::LEARNED_SHAPE.flags,
@@ -127,6 +127,31 @@ static DIRECTLY: LruHashMap<FlowKey, u8> = LruHashMap::pinned(most::DIRECTLY, 0)
 /// from this worker rather than back through the ingress node.
 #[map(name = "VIRTAX_ANSWERS")]
 static ANSWERS: LruHashMap<FlowKey, Back> = LruHashMap::pinned(most::FLOWS, 0);
+
+#[map(name = "VIRTAX_POINTED")]
+static POINTED: HashMap<Pointed, u8> = HashMap::pinned(most::POINTED, 0);
+
+/// The ports of machines that public ports point at, whatever the public
+/// address and port, as the worker's view of the ports has them.
+#[map(name = "VIRTAX_PUBLISHED")]
+static PUBLISHED: HashMap<Published, u8> = HashMap::pinned(most::POINTED, 0);
+
+/// The connections machines opened themselves from a port a public port
+/// points at, with the time each was last known: kept apart from OPENED, so
+/// that no eviction and no hibernation forgets them, and what a machine
+/// sends on one is never taken for a caller's. Each goes at the machine's
+/// reset of it, when its address is another machine's, or once it has been
+/// idle for as long as the host's own record of a connection lasts.
+#[map(name = "VIRTAX_OWN_OPENED")]
+static OWN_OPENED: HashMap<FlowKey, u64> = HashMap::pinned(most::OWN_OPENED, BPF_F_NO_PREALLOC);
+
+/// How many of [`OWN_OPENED`] each machine has.
+#[map(name = "VIRTAX_OWN_COUNT")]
+static OWN_COUNT: HashMap<Address, u64> = HashMap::pinned(most::NETS, BPF_F_NO_PREALLOC);
+
+/// The machines refused a noting in [`OWN_OPENED`], and when last.
+#[map(name = "VIRTAX_OWN_REFUSED")]
+static OWN_REFUSED: HashMap<Address, u64> = HashMap::pinned(most::NETS, BPF_F_NO_PREALLOC);
 
 /// The blocks of this worker's own ranges whose answers leave from the
 /// worker: the only public addresses it sends answers out under.
@@ -209,14 +234,32 @@ pub fn answered_from_here(address: Address) -> bool {
     false
 }
 
+/// Keeps that the answers of flow `key` leave under `public`, when the
+/// worker's view has that port pointing at the flow's machine and port;
+/// otherwise they go back through the ingress node. The view is looked at
+/// only when the flow's record is not already that one: once a flow.
 pub fn answer_here(key: &FlowKey, public: &Back) {
     let known = match ANSWERS.get_ptr(key) {
         // SAFETY: the pointer is the map's value for this key, valid for the program's run.
         Some(at) => unsafe { (*at).address == public.address && (*at).port == public.port },
         None => false,
     };
-    if !known {
+    if known {
+        return;
+    }
+    let pointed = Pointed {
+        machine: key.machine,
+        public: public.address,
+        machine_port: key.machine_port,
+        public_port: public.port,
+        protocol: key.protocol,
+        _pad: [0; 3],
+    };
+    // SAFETY: only the value's presence is read.
+    if unsafe { POINTED.get(&pointed) }.is_some() {
         let _ = ANSWERS.insert(key, public, u64::from(BPF_ANY));
+    } else {
+        answer_through_ingress(key);
     }
 }
 
@@ -397,16 +440,132 @@ pub fn through(key: &FlowKey) -> Option<Address> {
     unsafe { FLOWS.get(key).map(|through| through.ingress) }
 }
 
+/// Notes that the machine sent on a flow it opened, when one is noted for
+/// it already: whether one was.
+pub fn sent_on_opened(key: &FlowKey) -> bool {
+    match OPENED.get_ptr_mut(key) {
+        Some(at) => {
+            // SAFETY: bpf_ktime_get_ns has no preconditions.
+            let now = unsafe { bpf_ktime_get_ns() };
+            // SAFETY: the pointer is the map's value for this key, valid for the program's run; an 8-byte store cannot tear.
+            unsafe { at.write_volatile(now) };
+            true
+        }
+        None => false,
+    }
+}
+
+/// Notes a flow the machine opened, from now.
 pub fn opened(key: &FlowKey) {
     // SAFETY: bpf_ktime_get_ns has no preconditions.
     let now = unsafe { bpf_ktime_get_ns() };
-    match OPENED.get_ptr_mut(key) {
+    let _ = OPENED.insert(key, &now, u64::from(BPF_ANY));
+}
+
+/// Notes a connection the machine opens itself from a port a public port
+/// points at, as opening: within the machine's share of the record. One it
+/// cannot note is counted, and the machine is noted as refused, so that the
+/// guard drops nothing of it: its own connection is never taken for a
+/// caller's for want of room.
+pub fn opened_own(key: &FlowKey) {
+    // SAFETY: bpf_ktime_get_ns has no preconditions.
+    let now = unsafe { bpf_ktime_get_ns() };
+    let value = own::value(now, own::OPENING);
+    if let Some(at) = OWN_OPENED.get_ptr_mut(key) {
         // SAFETY: the pointer is the map's value for this key, valid for the program's run; an 8-byte store cannot tear.
-        Some(at) => unsafe { at.write_volatile(now) },
-        None => {
-            let _ = OPENED.insert(key, &now, u64::from(BPF_ANY));
-        }
+        unsafe { at.write_volatile(value) };
+        return;
     }
+    let count = OWN_COUNT.get_ptr_mut(&key.machine);
+    // SAFETY: as above; an 8-byte read cannot tear.
+    if count.is_some_and(|count| over_share(unsafe { count.read_volatile() })) {
+        refused(key.machine, now);
+        return;
+    }
+    if OWN_OPENED
+        .insert(key, &value, u64::from(BPF_NOEXIST))
+        .is_err()
+    {
+        refused(key.machine, now);
+        return;
+    }
+    // The machine's first is counted by the processor that makes its count;
+    // one that finds it made meanwhile adds to it, as every later one does.
+    let count = match count {
+        Some(count) => Some(count),
+        None => match OWN_COUNT.insert(&key.machine, &1, u64::from(BPF_NOEXIST)) {
+            Ok(()) => None,
+            Err(_) => OWN_COUNT.get_ptr_mut(&key.machine),
+        },
+    };
+    if let Some(count) = count {
+        // SAFETY: as above; the count is added to atomically, other processors counting too.
+        unsafe { atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(count, 1) };
+    }
+}
+
+/// Whether a machine's count `count` leaves it no room: one larger than the
+/// record itself can only be a count taken below none by two resets at
+/// once, and is taken for none until the worker counts again.
+fn over_share(count: u64) -> bool {
+    count >= most::OWN_SHARE && count <= u64::from(most::OWN_OPENED)
+}
+
+fn refused(machine: Address, now: u64) {
+    let _ = OWN_REFUSED.insert(&machine, &now, u64::from(BPF_ANY));
+    dropped(reason::OWN_OPENINGS_FULL);
+}
+
+/// Whether the machine opened the connection of `key` itself, from a port a
+/// public port points at.
+pub fn own_opened(key: &FlowKey) -> bool {
+    OWN_OPENED.get_ptr(key).is_some()
+}
+
+/// Whether the machine of `key` was refused a noting of its own openings
+/// lately: what it sends is then never dropped as a caller's.
+pub fn refused_lately(key: &FlowKey) -> bool {
+    OWN_REFUSED.get_ptr(&key.machine).is_some()
+}
+
+/// What the machine's flags `flags` tell of a connection it opened itself,
+/// if it is one: a reset ends it, a FIN begins its close.
+pub fn own_told(key: &FlowKey, flags: u8) {
+    let Some(at) = OWN_OPENED.get_ptr_mut(key) else {
+        return;
+    };
+    if flags & RST != 0 {
+        if OWN_OPENED.remove(key).is_ok()
+            && let Some(count) = OWN_COUNT.get_ptr_mut(&key.machine)
+            // SAFETY: as in opened_own; an 8-byte read cannot tear.
+            && unsafe { count.read_volatile() } > 0
+        {
+            // SAFETY: as in opened_own; adding the all-ones value takes one
+            // away. A count is never taken below none but by two resets on
+            // two processors at the very same time, which over_share reads
+            // as none until the worker counts again.
+            unsafe { atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(count, u64::MAX) };
+        }
+        return;
+    }
+    // SAFETY: bpf_ktime_get_ns has no preconditions.
+    let now = unsafe { bpf_ktime_get_ns() };
+    if flags & FIN != 0 {
+        // SAFETY: as in opened_own.
+        unsafe { at.write_volatile(own::value(now, own::CLOSING)) };
+    }
+}
+
+/// Whether some public port points at the port the machine sends `key` from.
+pub fn published(key: &FlowKey) -> bool {
+    let port = Published {
+        machine: key.machine,
+        machine_port: key.machine_port,
+        protocol: key.protocol,
+        _pad: 0,
+    };
+    // SAFETY: only the value's presence is read.
+    unsafe { PUBLISHED.get(&port) }.is_some()
 }
 
 const FIN: u8 = 0x01;
@@ -425,6 +584,28 @@ const STATE: u64 = 7;
 /// nanoseconds: its segments still in flight and a FIN or a last ACK sent
 /// again, for as long as a TCP stack keeps a closed connection waiting.
 const TAIL: u64 = 120_000_000_000;
+/// How long a UDP flow a node opened to a machine is answered after either
+/// side last sent on it, in nanoseconds of the coarse monotonic clock, whose
+/// tick is nothing against it. That clock does not count a suspend, and a
+/// worker in service is never suspended.
+const DATAGRAMS_LAST: u64 = 120_000_000_000;
+/// How old the time a UDP flow's record keeps may be before a datagram on
+/// it writes it again, in nanoseconds: a second, nothing against
+/// [`DATAGRAMS_LAST`], so that most datagrams write nothing.
+const DATAGRAM_KEPT_FOR: u64 = 1_000_000_000;
+/// The coarse clock's tick at its longest (a kernel of 100 ticks a
+/// second), in nanoseconds: what each of its readings may lag behind.
+const COARSE_TICK: u64 = 10_000_000;
+/// The idle time past which a UDP flow's record goes, as its kept time
+/// tells it: that time may be up to [`DATAGRAM_KEPT_FOR`] and a tick older
+/// than the flow's last datagram, so the flow is never cut before
+/// [`DATAGRAMS_LAST`], and at most a second and a tick after.
+const DATAGRAMS_GONE: u64 = DATAGRAMS_LAST + DATAGRAM_KEPT_FOR + COARSE_TICK;
+
+fn coarse_now() -> u64 {
+    // SAFETY: bpf_ktime_get_coarse_ns has no preconditions.
+    unsafe { bpf_ktime_get_coarse_ns() }
+}
 
 fn ended_now() -> u64 {
     // SAFETY: bpf_ktime_get_ns has no preconditions.
@@ -454,6 +635,21 @@ pub fn node_opened(key: &FlowKey, state: u64) {
     };
     if after > u64::from(most::BY_NODES) {
         dropped(reason::EVICTED);
+    }
+}
+
+/// Keeps the record of `key` (its machine the destination) as this node
+/// sends a UDP datagram on it: the time it was sent.
+pub fn node_sent_datagram(key: &FlowKey) {
+    let now = coarse_now();
+    match BY_NODES.get_ptr_mut(key) {
+        // SAFETY: the pointer is the map's value for this key, valid for the program's run; 8-byte loads and stores cannot tear.
+        Some(at) => unsafe {
+            if now.saturating_sub(at.read_volatile()) >= DATAGRAM_KEPT_FOR {
+                at.write_volatile(now);
+            }
+        },
+        None => node_opened(key, now),
     }
 }
 
@@ -494,11 +690,29 @@ pub fn node_sent(key: &FlowKey, flags: u8) {
 /// record. A reset ends it, and so does the machine's acknowledgement once
 /// both sides closed, while a FIN notes that the machine closed. What comes
 /// on a connection that ended still passes for [`TAIL`] after its end; past
-/// it the record goes, and nothing passes.
+/// it the record goes, and nothing passes. A UDP flow passes for
+/// [`DATAGRAMS_LAST`] after either side last sent on it, and each datagram
+/// that passes keeps it; past it the record goes ([`DATAGRAMS_GONE`]), and
+/// nothing passes.
 pub fn answered(key: &FlowKey, flags: u8) -> bool {
     let Some(state) = BY_NODES.get_ptr_mut(key) else {
         return false;
     };
+    if key.protocol == protocol::UDP {
+        let at = coarse_now();
+        // SAFETY: the pointer is the map's value for this key, valid for the program's run; an 8-byte value read and written whole.
+        let sent = unsafe { state.read_volatile() };
+        let idle = at.saturating_sub(sent);
+        if idle >= DATAGRAMS_GONE {
+            let _ = BY_NODES.remove(key);
+            return false;
+        }
+        if idle >= DATAGRAM_KEPT_FOR {
+            // SAFETY: as above.
+            unsafe { state.write_volatile(at) };
+        }
+        return true;
+    }
     // SAFETY: the pointer is the map's value for this key, valid for the program's run; an 8-byte value read and written whole.
     let now = unsafe { state.read_volatile() };
     if now & ENDED != 0 {

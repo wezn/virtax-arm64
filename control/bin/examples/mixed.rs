@@ -126,7 +126,7 @@ async fn stand_in(control: &str, name: &str, at: &str, arch: &str, to: &str) -> 
     let to: u32 = to.parse()?;
     let key: virtax_cluster::configuration::NodeKey =
         toml::Value::String(std::env::var("VIRTAX_NODE_KEY")?).try_into()?;
-    let carry: Carry = NodeProof::new(Some(&key)).carry();
+    let carry: Carry = NodeProof::new(Some(&key))?.carry();
     let mut nodes =
         NodesClient::with_interceptor(channel(control, virtax_cluster::ports::NODES)?, carry);
     let api = channel(control, PORT)?;

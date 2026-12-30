@@ -1143,3 +1143,56 @@ async fn a_flap_between_two_looks_starts_the_count_anew() {
     up(&mut bench);
     assert_eq!(held(&bench), Some(0));
 }
+
+/// What each network learned, as it is said, is what the speaker gives the
+/// learned map: a route of one of the cluster's networks on a joined routed
+/// network, passed over, is not counted as learned by the other.
+#[tokio::test]
+async fn seen_does_not_count_a_route_passed_over_as_another_networks_own() {
+    let mut bench = bench();
+    for (network, vni, range, imports) in [
+        ("net-a", 1001, "10.50.8.0/24", 2002),
+        ("net-b", 2002, "10.60.0.0/24", 1001),
+    ] {
+        let mut network = connected(network, vni, range, &[]);
+        network.import = BTreeSet::from([format!("65100:{imports}").parse().expect("a target")]);
+        let (answer, _) = oneshot::channel();
+        bench.core.request(Request::Connect(network, answer));
+    }
+    up(&mut bench);
+    let reach = crate::wire::Reach {
+        block: "10.60.0.9/32".parse().expect("a block"),
+        vni: Vni::new(2002).expect("a VNI"),
+        endpoint: Ipv4Addr::new(10, 255, 0, 1),
+        router: RouterAddress::new([2, 0, 0, 0, 0, 1]),
+        targets: BTreeSet::from(["65100:2002".parse().expect("a target")]),
+    };
+    let key = crate::wire::EvpnKey::Prefix {
+        distinguisher: crate::wire::Distinguisher::Ipv4 {
+            address: Ipv4Addr::new(10, 255, 0, 1),
+            number: 2,
+        },
+        tag: 0,
+        block: reach.block,
+    };
+    bench.core.link(
+        &Link::new("up1"),
+        LinkEvent::Heard(crate::wire::Heard::Changes(vec![
+            crate::wire::Change::Evpn {
+                key,
+                reach: Some(reach),
+            },
+        ])),
+    );
+    let learned: Vec<(NetworkId, usize)> = bench
+        .core
+        .seen()
+        .connected
+        .into_iter()
+        .map(|(network, learned, _)| (network, learned))
+        .collect();
+    assert_eq!(
+        learned,
+        [(NetworkId::new("net-a"), 0), (NetworkId::new("net-b"), 0)]
+    );
+}

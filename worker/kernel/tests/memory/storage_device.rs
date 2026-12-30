@@ -217,3 +217,357 @@ fn a_layer_goes_out_through_the_storage_device_and_back_in() {
     forgotten(&control, [&back, &shared]);
     base.forgotten(&control);
 }
+
+/// Hands `pages` pages of `tag`'s pattern into `received` through the storage
+/// device, a MiB a write, as the storage server writes them, from page
+/// `first` on; the most the module held after any write, and the first
+/// write it refused, with how far the hand-in had come.
+fn hand_in(
+    storage: &Storage,
+    received: &virtax_host_module::MemoryLayerName,
+    tag: u64,
+    pages: u64,
+    finish: bool,
+) -> (u64, Option<(u64, std::io::Error)>) {
+    const AT_ONCE: u64 = 256;
+    let control = crate::common::open().expect("the test machine can do this");
+    let incoming = storage
+        .incoming(received)
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    let mut most = 0;
+    let mut refused = None;
+    let mut index = 0;
+    while index < pages {
+        let count = AT_ONCE.min(pages - index);
+        let mut bytes = Vec::with_capacity(
+            usize::try_from(count * PAGE).expect("the test machine can do this"),
+        );
+        for at in index..index + count {
+            bytes.extend(crate::away::pattern(tag, at));
+        }
+        if let Err(error) = incoming.write(index * PAGE, &bytes) {
+            refused = Some((index, error));
+            break;
+        }
+        most = most.max(
+            control
+                .held()
+                .expect("the test machine can do this")
+                .in_memory
+                .0,
+        );
+        index += count;
+    }
+    if finish && refused.is_none() {
+        incoming.finish().expect("the test machine can do this");
+    }
+    (most, refused)
+}
+
+/// How many of the pages of `received`, read out through the storage device,
+/// are not `tag`'s pattern, and how many it has.
+fn wrong_pages(
+    storage: &Storage,
+    received: &virtax_host_module::MemoryLayerName,
+    tag: u64,
+) -> (u64, u64) {
+    let outgoing = storage
+        .outgoing(received)
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    let mut wrong = 0;
+    let mut had = 0;
+    for run in outgoing.pages().expect("the test machine can do this") {
+        let mut bytes = vec![0; usize::try_from(run.size.0).expect("the test machine can do this")];
+        outgoing
+            .read(run.from.0, &mut bytes)
+            .expect("the test machine can do this");
+        for (offset, page) in (0..).zip(bytes.chunks(PAGE as usize)) {
+            had += 1;
+            if !crate::away::reads_as(page, tag, run.from.0 / PAGE + offset) {
+                wrong += 1;
+            }
+        }
+    }
+    (wrong, had)
+}
+
+const MIB_PAGES: u64 = (1 << 20) / PAGE;
+
+/// What the module holds beside keep, as for a touch: the pages it is
+/// writing back to the put-away file (at most 2048 at once), held until
+/// their write ends, and one write's pages for each hand-in that found room
+/// at the same moment.
+fn over_keep(hand_ins: u64) -> u64 {
+    (8 << 20) + hand_ins * (1 << 20)
+}
+
+/// A layer handed in counts towards keep as its pages come, and its pages
+/// are put away like any others while the rest is still coming: 128 MiB
+/// handed in under a keep of 64 MiB comes in whole, the module holding at
+/// most keep all the while, and reads out as it was handed in.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_layer_larger_than_keep_comes_in_whole_with_at_most_keep_held() {
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let file = crate::away::File::made("hand-in-larger", 256 << 20);
+    let keep = 64 << 20;
+    let putting_away = crate::away::put_away(&control, &file, keep);
+    let pages = 128 * MIB_PAGES;
+    let received = layer(&format!("larger-than-keep-{run}"));
+    control
+        .receive(&received, Bytes(pages * PAGE))
+        .unwrap()
+        .unwrap();
+    let began = std::time::Instant::now();
+    let (most, refused) = hand_in(&storage, &received, 0x51, pages, true);
+    println!(
+        "virtax-try: 128 MiB handed in under a keep of 64 MiB in {:.2} s: at most {} MiB held, {}",
+        began.elapsed().as_secs_f64(),
+        most >> 20,
+        match &refused {
+            Some((at, error)) => format!("refused at page {at}: {error}"),
+            None => "whole".to_owned(),
+        }
+    );
+    assert!(refused.is_none(), "the layer comes in whole: {refused:?}");
+    assert!(
+        most <= keep + over_keep(1),
+        "the module holds at most keep and what it writes back: {} MiB",
+        most >> 20
+    );
+    assert!(
+        control.held().unwrap().put_away.0 > 0,
+        "part of it is put away"
+    );
+    assert_eq!(wrong_pages(&storage, &received, 0x51), (0, pages));
+    forgotten(&control, [&received]);
+    drop(putting_away);
+}
+
+/// Several layers handed in at once share keep, and come in whole: two of
+/// 48 MiB, handed in together under a keep of 64 MiB.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn two_layers_handed_in_at_once_past_keep_both_come_in_whole() {
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let file = crate::away::File::made("hand-in-two", 256 << 20);
+    let keep = 64 << 20;
+    let putting_away = crate::away::put_away(&control, &file, keep);
+    let pages = 48 * MIB_PAGES;
+    let layers = [
+        layer(&format!("at-once-first-{run}")),
+        layer(&format!("at-once-second-{run}")),
+    ];
+    for received in &layers {
+        control
+            .receive(received, Bytes(pages * PAGE))
+            .unwrap()
+            .unwrap();
+    }
+    let answers: Vec<(u64, Option<(u64, std::io::Error)>)> = std::thread::scope(|scope| {
+        let handing: Vec<_> = (0u64..)
+            .zip(&layers)
+            .map(|(tag, received)| {
+                scope.spawn(move || {
+                    hand_in(&Storage::open().unwrap(), received, 0x60 + tag, pages, true)
+                })
+            })
+            .collect();
+        handing.into_iter().map(|one| one.join().unwrap()).collect()
+    });
+    println!("virtax-try: two layers of 48 MiB at once under a keep of 64 MiB: {answers:?}");
+    let storage = Storage::open().unwrap();
+    for ((tag, received), (most, refused)) in (0u64..).zip(&layers).zip(&answers) {
+        assert!(refused.is_none(), "each comes in whole: {refused:?}");
+        assert!(
+            *most <= keep + over_keep(2),
+            "the module holds at most keep and what it writes back: {} MiB",
+            most >> 20
+        );
+        assert_eq!(wrong_pages(&storage, received, 0x60 + tag), (0, pages));
+    }
+    forgotten(&control, &layers);
+    drop(putting_away);
+}
+
+/// A hand-in is refused for want of room only once keep is reached and the
+/// put-away file is full as well, and says so with ENOSPC, apart from every
+/// failure that passes: 64 MiB under a keep of 16 MiB into a file of 16 MiB.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_hand_in_past_keep_and_a_full_file_is_refused_as_no_room() {
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let file = crate::away::File::made("hand-in-full", 16 << 20);
+    let putting_away = crate::away::put_away(&control, &file, 16 << 20);
+    let pages = 64 * MIB_PAGES;
+    let received = layer(&format!("past-a-full-file-{run}"));
+    control
+        .receive(&received, Bytes(pages * PAGE))
+        .unwrap()
+        .unwrap();
+    let (_, refused) = hand_in(&storage, &received, 0x71, pages, false);
+    println!("virtax-try: 64 MiB under a keep of 16 MiB and a file of 16 MiB: {refused:?}");
+    let (at, error) = refused.expect("the hand-in is refused");
+    assert_eq!(
+        error.raw_os_error(),
+        Some(libc::ENOSPC),
+        "refused as no room: {error}"
+    );
+    assert!(
+        at >= 16 * MIB_PAGES,
+        "not before the file is full: page {at}"
+    );
+    forgotten(&control, [&received]);
+    drop(putting_away);
+}
+
+/// A page laid again over one put away gives its slot back: a hand-in cut
+/// off and handed in again whole leaves the file holding no more than the
+/// layer, and once the layer is forgotten, nothing.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_page_laid_over_one_put_away_gives_its_slot_back() {
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let file = crate::away::File::made("hand-in-again", 256 << 20);
+    let putting_away = crate::away::put_away(&control, &file, 16 << 20);
+    let pages = 64 * MIB_PAGES;
+    let received = layer(&format!("handed-in-again-{run}"));
+    control
+        .receive(&received, Bytes(pages * PAGE))
+        .unwrap()
+        .unwrap();
+    let (_, first) = hand_in(&storage, &received, 0x81, pages, false);
+    assert!(
+        first.is_none(),
+        "the first hand-in lays every page: {first:?}"
+    );
+    let once = control.held().unwrap().put_away.0;
+    let (_, again) = hand_in(&storage, &received, 0x82, pages, true);
+    assert!(again.is_none(), "the second lays every page: {again:?}");
+    let twice = control.held().unwrap().put_away.0;
+    println!(
+        "virtax-try: 64 MiB handed in twice under a keep of 16 MiB: {} MiB put away after the first, {} MiB after the second",
+        once >> 20,
+        twice >> 20
+    );
+    assert!(once > 0, "the first hand-in puts pages away");
+    assert!(
+        twice <= pages * PAGE,
+        "the second takes no slot the first kept"
+    );
+    assert_eq!(wrong_pages(&storage, &received, 0x82), (0, pages));
+    forgotten(&control, [&received]);
+    assert_eq!(
+        control.held().unwrap().put_away.0,
+        0,
+        "every slot is given back"
+    );
+    drop(putting_away);
+}
+
+/// How fast a layer comes in through the storage device: 256 MiB, with
+/// put_away off and with a keep it fits under, in pages a second.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_layer_comes_in_through_the_storage_device_at_its_pace() {
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let pages = 256 * MIB_PAGES;
+    let file = crate::away::File::made("hand-in-pace", 256 << 20);
+    for put_away in [false, true] {
+        let putting_away = put_away.then(|| crate::away::put_away(&control, &file, 1 << 30));
+        let received = layer(&format!("at-its-pace-{put_away}-{run}"));
+        control
+            .receive(&received, Bytes(pages * PAGE))
+            .unwrap()
+            .unwrap();
+        let began = std::time::Instant::now();
+        let (_, refused) = hand_in(&storage, &received, 0x91, pages, true);
+        let took = began.elapsed().as_secs_f64();
+        assert!(refused.is_none(), "{refused:?}");
+        println!(
+            "virtax-try: 256 MiB handed in with put_away {}: {:.3} s, {:.0} pages/s",
+            if put_away { "on, keep 1 GiB" } else { "off" },
+            took,
+            pages as f64 / took
+        );
+        forgotten(&control, [&received]);
+        drop(putting_away);
+    }
+}
+
+/// An incoming layer is written only inside itself, whatever place and
+/// length a write asks: one at 2^63 - 4096 is refused (EINVAL) before the
+/// module sees it; one of 8 KiB at the last page lays that page and stops
+/// there, its next byte past the end (EFBIG); one at the page past the end
+/// is refused (EFBIG). The layer holds the last page alone.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_layer_handed_in_takes_bytes_only_inside_itself() {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    const SIZE: u64 = 64;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let received = layer(&format!("inside-itself-{run}"));
+    control
+        .receive(&received, Bytes(SIZE * PAGE))
+        .unwrap()
+        .unwrap();
+    let incoming = storage.incoming(&received).unwrap().unwrap();
+    let mut bytes = crate::away::pattern(0xa1, SIZE - 1);
+    bytes.extend(crate::away::pattern(0xa1, SIZE));
+    let written = |at: u64, length: usize| {
+        let at = libc::off_t::try_from(at).expect("the place is an offset");
+        // SAFETY: `bytes` holds 8 KiB and more than `length`, and lives through the call.
+        let answer = unsafe {
+            libc::pwrite(
+                incoming.as_fd().as_raw_fd(),
+                bytes.as_ptr().cast(),
+                length,
+                at,
+            )
+        };
+        if answer < 0 {
+            Err(std::io::Error::last_os_error().raw_os_error())
+        } else {
+            Ok(answer)
+        }
+    };
+    let near_the_top = written((1 << 63) - PAGE, PAGE as usize);
+    let the_last_page = written((SIZE - 1) * PAGE, 2 * PAGE as usize);
+    let past_the_end = written(SIZE * PAGE, PAGE as usize);
+    println!(
+        "virtax-try: a write at 2^63 - 4096: {near_the_top:?}; 8 KiB at the last page: {the_last_page:?}; at the page past the end: {past_the_end:?}"
+    );
+    assert_eq!(near_the_top, Err(Some(libc::EINVAL)));
+    assert_eq!(
+        the_last_page,
+        Ok(4096),
+        "the last page is laid, and no byte past it"
+    );
+    assert_eq!(past_the_end, Err(Some(libc::EFBIG)));
+    assert_eq!(
+        incoming
+            .write((SIZE - 1) * PAGE, &bytes)
+            .map_err(|error| error.raw_os_error()),
+        Err(Some(libc::EFBIG)),
+        "the rest of a write past the end is refused"
+    );
+    assert_eq!(
+        pages(&control.holds(&received).unwrap().unwrap()),
+        vec![(SIZE - 1, 1)]
+    );
+    drop(incoming);
+    forgotten(&control, [&received]);
+}

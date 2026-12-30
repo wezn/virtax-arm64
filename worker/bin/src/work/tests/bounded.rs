@@ -273,7 +273,7 @@ async fn a_hand_over_taken_up_after_the_move_was_forgotten_takes_nothing() {
     .unwrap()
     .answering(asked);
     let working = tokio::spawn(worker.work(stop.clone()));
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    let tap = crate::taps::first("vx", "m", "eth0");
     use crate::proto::workers_server::Workers;
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
@@ -340,10 +340,11 @@ async fn a_hand_over_taken_up_after_the_move_was_forgotten_takes_nothing() {
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        !processes.running.lock().unwrap().values().any(
-            |(_, vmm)| matches!(&vmm.0.lock().unwrap().holding, Some((held, _)) if held.id == "m")
-                || vmm.0.lock().unwrap().held_taps == [tap.clone()]
-        ),
+        !processes.running.lock().unwrap().values().any(|(_, vmm)| {
+            let held = vmm.0.lock().unwrap();
+            matches!(&held.holding, Some((held, _)) if held.id == "m")
+                || held.held_taps == [tap.clone()]
+        }),
         "no vmm here holds or runs the machine: it runs only where it ran"
     );
     stop.cancel();
@@ -425,7 +426,7 @@ async fn a_hand_over_taken_up_before_the_move_is_forgotten_leaves_nothing_once_i
     .unwrap()
     .answering(asked);
     let working = tokio::spawn(worker.work(stop.clone()));
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    let tap = crate::taps::first("vx", "m", "eth0");
     use crate::proto::workers_server::Workers;
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
@@ -491,10 +492,11 @@ async fn a_hand_over_taken_up_before_the_move_is_forgotten_leaves_nothing_once_i
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        !processes.running.lock().unwrap().values().any(
-            |(_, vmm)| matches!(&vmm.0.lock().unwrap().holding, Some((held, _)) if held.id == "m")
-                || vmm.0.lock().unwrap().held_taps == [tap.clone()]
-        ),
+        !processes.running.lock().unwrap().values().any(|(_, vmm)| {
+            let held = vmm.0.lock().unwrap();
+            matches!(&held.holding, Some((held, _)) if held.id == "m")
+                || held.held_taps == [tap.clone()]
+        }),
         "no vmm here holds or runs the machine: it runs only where it ran"
     );
     stop.cancel();

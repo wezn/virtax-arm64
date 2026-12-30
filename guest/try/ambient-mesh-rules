@@ -1,0 +1,68 @@
+#!/bin/bash
+# guest/try/ambient-mesh-rules [KERNEL]: boots a guest kernel (this tree's, built, by default) with this tree's vmm here,
+# in a machine whose root is Alpine's with iptables (its nft and legacy kinds) and nft, and has it take the rules Istio's
+# ambient mode writes in a pod's network: IPv6 policy routing, and DNS capture's CT --zone, in raw, for both families,
+# with both kinds of iptables, restored whole, and as nft's ct zone. It fails, naming them, unless every one is taken.
+# Needs root (sudo), KVM and docker.
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../.." && pwd)
+kernel=${1:-$repository/target/linux/bzImage}
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+[ -n "${1:-}" ] || "$repository/guest/linux/build"
+test -f "$kernel" || { echo "no guest kernel at $kernel" >&2; exit 1; }
+
+"$repository/worker/vmm/try/guest" "$cache" >/dev/null
+work=$(mktemp -d)
+trap 'sudo rm -rf "$work"' EXIT
+debugfs -R "dump /init $work/init" "$cache/root.ext4" 2>/dev/null
+docker run --rm -v "$cache:/cache:ro" -v "$work:/out" alpine:3.24 sh -euc "
+    apk add --quiet --no-cache e2fsprogs
+    mkdir /t && tar -xzf /cache/alpine.tar.gz -C /t
+    mknod -m 666 /t/dev/null c 1 3
+    apk --root /t add --quiet --no-cache iptables iptables-legacy nftables iproute2
+    for tool in ip iptables-legacy ip6tables-legacy iptables-nft ip6tables-nft iptables-restore nft; do
+        chroot /t sh -c \"command -v \$tool\" >/dev/null || { echo \"the root has no \$tool\" >&2; exit 1; }
+    done
+    rm /t/dev/null
+    install -m 755 /out/init /t/init
+    mkfs.ext4 -q -F -L virtax-root -d /t /out/root.ext4 256M
+    chown $(id -u):$(id -g) /out/root.ext4"
+
+rules=(
+    "ip -6 rule add fwmark 0x539 lookup 100"
+    "iptables-legacy -t raw -N Z && iptables-legacy -t raw -A Z -p udp --dport 53 -j CT --zone 1"
+    "ip6tables-legacy -t raw -N Z && ip6tables-legacy -t raw -A Z -p udp --dport 53 -j CT --zone 1"
+    "iptables-nft -t raw -N Z && iptables-nft -t raw -A Z -p udp --dport 53 -j CT --zone 1"
+    "ip6tables-nft -t raw -N Z && ip6tables-nft -t raw -A Z -p udp --dport 53 -j CT --zone 1"
+    "printf '%s\\n' '*raw' '-A PREROUTING -p udp --sport 53 -j CT --zone 1' '-A OUTPUT -p udp --dport 53 -j CT --zone 1' COMMIT | iptables-restore --noflush"
+    "nft add table inet z && nft add chain inet z c '{ type filter hook prerouting priority raw; }' && nft add rule inet z c udp dport 53 ct zone set 1"
+)
+command=""
+for index in "${!rules[@]}"; do
+    command+="if sh -c \"${rules[$index]//\"/\\\"}\" >/dev/null 2>&1; then echo virtax-rule-$index-taken; else echo virtax-rule-$index-refused; fi; "
+done
+command+="true"
+
+cd "$repository"
+cargo build --package virtax-vmm
+built=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/debug
+test=$(cargo test --package virtax-vmm --test boot --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/boot-[^"]*"' | cut -d'"' -f4)
+log=$work/boot.log
+sudo env TMPDIR="$work" VIRTAX_LOG=warn VIRTAX_TRY_VMM="$built/virtax-vmm" VIRTAX_TRY_KERNEL="$kernel" \
+    VIRTAX_TRY_ROOT="$work/root.ext4" VIRTAX_TRY_COMMAND="$command" VIRTAX_TRY_PAUSE=no VIRTAX_TRY_RESTARTS=0 \
+    "$test" --ignored --nocapture --test-threads 1 >"$log" 2>&1 || { tail -40 "$log"; exit 1; }
+missing=0
+for index in "${!rules[@]}"; do
+    if grep -aq "^virtax-rule-$index-taken" "$log"; then
+        echo "virtax-try: taken: ${rules[$index]}"
+    else
+        echo "virtax-try: NOT taken: ${rules[$index]}" >&2
+        missing=1
+    fi
+done
+[ "$missing" = 0 ] || exit 1
+echo "virtax-try: the kernel takes every rule Istio's ambient mode writes in a pod's network"

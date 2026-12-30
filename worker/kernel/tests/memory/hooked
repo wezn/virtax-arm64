@@ -1,5 +1,5 @@
-# The tests that need the module's test hooks (fail_writebacks, hold_writebacks, hold_reads, steer_slot, hold_listed, vmalloc_heap, probe_stack, refuse_runs_buffer,
-# hold_written_taken, hold_written_protected, hold_write, hold_zap_flush, hold_zap_at, hold_freeze_protect, hold_copied, hold_looked),
+# The tests that need the module's test hooks (fail_writebacks, fail_reads, fail_look_at, hold_writebacks, hold_reads, steer_slot, hold_listed, vmalloc_heap, probe_stack, refuse_runs_buffer,
+# hold_written_taken, hold_written_protected, hold_write, hold_zap_flush, hold_zap_at, hold_freeze_protect, hold_copied, hold_freeze_faults, hold_looked, hold_merge_gathering, hold_merge_gathered, as_loaded_anew, failed_batches, zaps),
 # one full name a line: a run on a module without them (try/gate-module) skips
 # exactly these, and a run with them checks that these are the tests that say so.
 away::a_batch_whose_write_back_fails_loses_nothing_and_its_pages_go_back_into_memory
@@ -18,3 +18,16 @@ laying::a_region_a_write_lays_into_is_mapped_only_once_the_write_has_ended
 away::a_write_to_a_page_being_unmapped_is_served_once_the_unmap_has_ended
 freeze::a_page_is_unmapped_everywhere_before_it_is_copied_up
 away::a_page_brought_back_by_another_machine_while_one_looks_for_it_is_found
+freeze::a_copy_up_unmaps_the_page_below_only_where_its_own_region_maps_it
+freeze::a_copy_up_held_across_a_freeze_keeps_its_page_unmapped_before_a_write_through_another_mapping
+laying::a_region_a_write_lays_into_is_frozen_only_once_the_write_has_ended
+away::a_layer_exported_with_a_page_that_cannot_be_read_back_fails_the_export
+away::an_export_leaves_the_modules_other_calls_answered_while_it_reads_a_page_put_away
+layers::a_file_layers_runs_fail_when_a_look_for_its_data_fails
+merge::a_merge_holds_up_no_other_call_while_it_gathers
+merge::a_merge_whose_region_is_removed_while_it_gathers_is_refused
+away::a_merge_whose_bringing_back_stops_takes_the_pages_left_put_away_under_the_lock
+away::a_batch_begun_before_a_merge_and_finished_while_it_gathers_loses_no_byte
+names::no_region_after_a_new_load_is_given_the_name_of_one_from_the_load_before
+away::a_failed_write_back_is_learned_by_its_batch_whatever_a_bring_reads_meanwhile
+fresh::first_writes_to_pages_no_layer_has_take_nothing_out_of_sight

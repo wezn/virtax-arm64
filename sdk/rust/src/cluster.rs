@@ -40,6 +40,9 @@ pub struct Waiting {
     pub node: String,
     /// What its build applies; none when the node has not said, as one that is down has not.
     pub applies: Option<Applies>,
+    /// From a raise into the cluster's fourteenth rules: the addresses the node holds while it is no member, which
+    /// hold the raise back until it joins; empty for a node held back by its build.
+    pub holds: Vec<String>,
 }
 
 /// A raise of the rules that some node's build is ready for and others hold back.
@@ -90,6 +93,7 @@ impl Version {
                     .map(|one| Waiting {
                         node: one.node,
                         applies: one.applies.map(applies),
+                        holds: one.holds,
                     })
                     .collect(),
                 due: crate::wire::time(raise.due.as_ref()),
@@ -287,10 +291,12 @@ mod tests {
                     api::RaiseWaitsFor {
                         node: String::from("w1"),
                         applies: Some(virtax_cluster_proto::Applies { from: 1, to: 1 }),
+                        holds: Vec::new(),
                     },
                     api::RaiseWaitsFor {
                         node: String::from("w2"),
                         applies: None,
+                        holds: Vec::new(),
                     },
                 ],
                 due: None,
@@ -304,10 +310,12 @@ mod tests {
                     Waiting {
                         node: String::from("w1"),
                         applies: Some(Applies { from: 1, to: 1 }),
+                        holds: Vec::new(),
                     },
                     Waiting {
                         node: String::from("w2"),
                         applies: None,
+                        holds: Vec::new(),
                     },
                 ],
                 due: None,

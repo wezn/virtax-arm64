@@ -57,11 +57,49 @@ async fn asked(orders: &mut Orders, moment: init::Hook) -> anyhow::Result<init::
         .context("init answered something that is no ToldAnswer")
 }
 
+/// Whether a call never reached init: the vmm could not reach it, or the
+/// connection it was put on had closed (as the old library's does once its
+/// replacement is asked for).
+fn not_carried(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<tonic::Status>())
+        .is_some_and(|status| {
+            matches!(
+                status.code(),
+                tonic::Code::Cancelled | tonic::Code::Unavailable
+            )
+        })
+}
+
+const AGAIN: Duration = Duration::from_millis(50);
+
+/// How many times a moment is asked, within [`WAIT`], while its calls do not
+/// reach init: enough for a connection closed under the first, few enough
+/// that an init that does not answer holds a capture up a tenth of a second
+/// more than one try would.
+const TRIES: usize = 3;
+
 /// Has init tell the machine's guest services of `moment`, and waits for their
-/// answers [`WAIT`] at most; what does not answer in time holds nothing up.
+/// answers [`WAIT`] at most, asking again within it, [`TRIES`] times in all,
+/// when a call did not reach init; what does not answer in time holds
+/// nothing up.
 pub async fn tell(machine: &MachineId, orders: &mut Orders, moment: init::Hook) {
     let moment_name = moment.as_str_name();
-    match tokio::time::timeout(WAIT, asked(orders, moment)).await {
+    let told = async {
+        let mut tries = 1;
+        loop {
+            match asked(orders, moment).await {
+                Err(error) if not_carried(&error) && tries < TRIES => {
+                    tries += 1;
+                    tracing::debug!(%machine, moment = moment_name, "the guest services are told again: {error:#}");
+                    tokio::time::sleep(AGAIN).await;
+                }
+                answered => return answered,
+            }
+        }
+    };
+    match tokio::time::timeout(WAIT, told).await {
         Ok(Ok(told)) => {
             tracing::info!(%machine, moment = moment_name, answered = ?told.answered, "the guest services were told");
         }

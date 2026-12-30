@@ -183,3 +183,77 @@ async fn a_range_past_the_end_gives_nothing_at_or_past_its_start() {
         assert_eq!(got.ok(), Some(given), "{range:?}");
     }
 }
+
+async fn head(answer: &[u8]) -> Result<Option<virtax_bucket::Head>, Error> {
+    let served = answering(answer.to_vec()).await;
+    let client = Client::connect(Config {
+        endpoint: Endpoint {
+            host: served.ip().to_string(),
+            port: served.port(),
+            address: None,
+        },
+        bucket: String::from("b"),
+        region: String::from("us-east-1"),
+        addressing: Addressing::Path,
+        service: Service::S3,
+        credentials: Provider::fixed(Credentials {
+            access_key: String::from("a"),
+            secret: Secret::new(String::from("s")),
+            token: None,
+        }),
+        wire: Wire::Plain,
+        deadlines: Deadlines {
+            connect: Duration::from_secs(2),
+            first_byte: Duration::from_secs(2),
+            stall: Duration::from_secs(2),
+            ..Deadlines::default()
+        },
+    })
+    .await
+    .expect("connected");
+    client.head(&Key::new("p/a").expect("a key")).await
+}
+
+/// A HEAD answered 429 or 503 is a slow-down, with the wait the store asks
+/// for: never a refusal.
+#[tokio::test]
+async fn a_head_answered_429_or_503_is_a_slow_down_with_the_wait_asked() {
+    for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+        let answered = head(
+            format!("HTTP/1.1 {status}\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        assert!(
+            matches!(
+                answered,
+                Err(Error::SlowDown {
+                    retry_after: Some(after)
+                }) if after == Duration::from_secs(2)
+            ),
+            "{status}: {answered:?}"
+        );
+    }
+}
+
+/// A store that gave up waiting on the request, with a 408 or S3's 400
+/// RequestTimeout, timed out: asked again, never a refusal.
+#[tokio::test]
+async fn a_request_the_store_timed_out_is_a_timeout_asked_again() {
+    let problem = "<Error><Code>RequestTimeout</Code><Message>m</Message></Error>";
+    for answered in [
+        String::from(
+            "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ),
+        format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{problem}",
+            problem.len()
+        ),
+    ] {
+        let (got, _) = read(answered.as_bytes(), 0, 16).await;
+        assert!(
+            matches!(&got, Err(error @ Error::Timeout(_)) if error.retryable()),
+            "{answered}: {got:?}"
+        );
+    }
+}

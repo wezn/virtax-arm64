@@ -225,6 +225,8 @@ pub enum Told {
     Behind {
         volume: VolumeName,
         live: LayerName,
+        /// Why, where it is not that the store is new to the server.
+        why: Option<String>,
     },
     /// Every layer this worker keeps or is putting into the pool: the
     /// cluster frees the places of a memory or state layer it holds that is

@@ -20,6 +20,29 @@ pub const METADATA: SocketAddr = SocketAddr::new(
 const TOKEN_SECONDS: &str = "21600";
 /// The longest a question to the metadata service may take.
 const ASKED: Duration = Duration::from_secs(2);
+/// The longest answer of a metadata service read: its tokens and
+/// credentials are a few KiB.
+pub(crate) const METADATA_MOST: usize = 64 << 10;
+
+/// Why a metadata answer was not read.
+pub(crate) enum Bounded {
+    /// It is longer than [`METADATA_MOST`]: not read on.
+    Past,
+    Read(String),
+}
+
+/// A metadata service's answer, read up to [`METADATA_MOST`] bytes and no
+/// further.
+pub(crate) async fn bounded(body: hyper::body::Incoming) -> Result<Bytes, Bounded> {
+    match http_body_util::Limited::new(body, METADATA_MOST)
+        .collect()
+        .await
+    {
+        Ok(read) => Ok(read.to_bytes()),
+        Err(error) if error.is::<http_body_util::LengthLimitError>() => Err(Bounded::Past),
+        Err(error) => Err(Bounded::Read(error.to_string())),
+    }
+}
 /// New credentials are there at least five minutes before the old end
 /// (EC2's "Retrieve security credentials from instance metadata"): asked for
 /// four minutes before.
@@ -208,13 +231,64 @@ async fn ask(
                 status: status.as_u16(),
             });
         }
-        Ok(response
-            .into_body()
-            .collect()
+        bounded(response.into_body())
             .await
-            .map_err(|error| NoHostKey::Reach(error.to_string()))?
-            .to_bytes())
+            .map_err(|error| match error {
+                Bounded::Past => {
+                    NoHostKey::Unreadable(format!("it is longer than {} KiB", METADATA_MOST >> 10))
+                }
+                Bounded::Read(why) => NoHostKey::Reach(why),
+            })
     })
     .await
     .map_err(|_| NoHostKey::Reach("no answer in time".to_owned()))?
+}
+
+#[cfg(test)]
+pub(crate) mod answer_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// A metadata service on this host that answers each request with a
+    /// body `len` bytes long.
+    pub(crate) async fn answering(len: usize, google: bool) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bound");
+        let at = listener.local_addr().expect("an address");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut asked = vec![0; 4096];
+                    let _ = stream.read(&mut asked).await;
+                    let flavor = match google {
+                        true => "Metadata-Flavor: Google\r\n",
+                        false => "",
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n{flavor}Connection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&vec![b'a'; len]).await;
+                });
+            }
+        });
+        at
+    }
+
+    /// The metadata service's answer is read up to [`METADATA_MOST`] bytes;
+    /// a longer one is not read on, and is said unreadable.
+    #[tokio::test]
+    async fn a_metadata_answer_is_read_up_to_its_most_and_no_further() {
+        let at = answering(METADATA_MOST, false).await;
+        let read = ask(at, http::Method::PUT, "/latest/api/token", None)
+            .await
+            .expect("an answer of the most");
+        assert_eq!(read.len(), METADATA_MOST);
+        let at = answering(METADATA_MOST + 1, false).await;
+        let refused = ask(at, http::Method::PUT, "/latest/api/token", None)
+            .await
+            .expect_err("an answer past the most");
+        assert!(matches!(refused, NoHostKey::Unreadable(_)), "{refused}");
+    }
 }

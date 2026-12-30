@@ -312,6 +312,49 @@ struct QueuedJob {
     queued: std::time::Instant,
 }
 
+/// What the host module's storage device answers a hand-in of memory it has
+/// no room to take: its keep reached and its file to put memory away in full
+/// as well (or nothing put away and a keep set). It does not pass by waiting
+/// while nothing else changes. Only the module's own write answers it there.
+/// EFBIG, a write past the layer's end, and every other errno are failures
+/// that pass, as from a module of a build before, which answers EFBIG for
+/// both.
+pub const NO_ROOM: i32 = libc::ENOSPC;
+
+/// Whether `error` is the host module's answer to a hand-in's write that it
+/// has no room for the memory ([`NO_ROOM`]): told by its errno, never by
+/// its words, and only of a write of the bring (its storage device opened
+/// for the layer coming).
+fn no_room(error: &Failed) -> bool {
+    matches!(
+        error,
+        Failed::Engine(EngineError::Io { source, .. }) if source.raw_os_error() == Some(NO_ROOM)
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_hand_in_s_write_answered_enospc_is_no_room() {
+    let io = |errno| {
+        Failed::Engine(EngineError::Io {
+            what: String::from("handing in 4096 bytes at 0 of a layer"),
+            source: std::io::Error::from_raw_os_error(errno),
+        })
+    };
+    assert!(no_room(&io(libc::ENOSPC)));
+    assert!(
+        !no_room(&io(libc::EFBIG)),
+        "a write past the layer's end, or a module before"
+    );
+    assert!(!no_room(&io(libc::ENOMEM)));
+    assert!(
+        !no_room(&Failed::Module(std::io::Error::from_raw_os_error(
+            libc::ENOSPC
+        ))),
+        "the device's opening is no hand-in"
+    );
+}
+
 #[derive(Debug, thiserror::Error)]
 enum Failed {
     #[error(transparent)]
@@ -544,6 +587,12 @@ impl Orders {
             let waited = queued.queued.elapsed();
             match std::panic::catch_unwind(AssertUnwindSafe(|| self.carry_out(job, waited))) {
                 Ok(Ok(())) => {}
+                Ok(Err(error @ Failed::Engine(EngineError::Unread(_)))) => {
+                    self.link.failed_said(job.ordered(), causes(&error));
+                }
+                Ok(Err(error)) if matches!(job, Job::Bring(_)) && no_room(&error) => {
+                    self.link.failed_for_room(job.ordered(), causes(&error));
+                }
                 Ok(Err(error)) => self.link.failed_as(
                     job.ordered(),
                     causes(&error),

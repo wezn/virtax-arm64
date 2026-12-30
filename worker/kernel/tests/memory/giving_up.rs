@@ -256,7 +256,8 @@ fn beside_a_give_up(
 fn keep(control: &Control, file: &File, bytes: u64) {
     control
         .put_away(Some(&file.host()), Some(Bytes(bytes)))
-        .expect("the test machine can do this");
+        .expect("the test machine can do this")
+        .expect("the file is on a disk");
 }
 
 /// While each kind of large layer is given up, another region is made and
@@ -524,7 +525,8 @@ fn held_never_says_more_put_away_and_room_than_the_file_while_a_layer_is_given_u
     let layer = received(&control, &storage, &format!("held-moment-{run}"), bytes);
     control
         .put_away(Some(&file.host()), Some(Bytes(16 * MIB)))
-        .expect("the test machine can do this");
+        .expect("the test machine can do this")
+        .expect("the file is on a disk");
     let deadline = Instant::now() + Duration::from_secs(60);
     while control
         .held()

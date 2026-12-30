@@ -38,10 +38,10 @@ async function aMachine(name = "m"): Promise<OciMachine> {
 }
 
 test("networks: described, listed by what describes them, renamed, and their members", async () => {
-  expect(network).toEqual({ id: network.id, name: "surface", labels: { team: "a" }, tags: ["x"] });
+  expect(network).toEqual({ id: network.id, name: "surface", labels: { team: "a" }, tags: ["x"], made: expect.any(Date) });
   await client.network.create({ name: "other" });
   expect((await client.network.list({ labels: { team: "a" } })).map((n) => n.name)).toEqual(["surface"]);
-  expect(await client.network.update(network, { name: "renamed", tags: [] })).toEqual({ id: network.id, name: "renamed", labels: { team: "a" } });
+  expect(await client.network.update(network, { name: "renamed", tags: [] })).toEqual({ id: network.id, name: "renamed", labels: { team: "a" }, made: expect.any(Date) });
   const machine = await aMachine();
   const members = await client.network.members(network);
   expect(members).toEqual([{ machine: machine.id, net: "net0", ip: "10.232.0.2", mac: "02:00:0a:e8:00:02" }]);

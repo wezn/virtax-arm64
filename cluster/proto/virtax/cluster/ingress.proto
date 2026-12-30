@@ -380,6 +380,10 @@ message KeptCertificate {
   // longer hold that, or that has none, is judged again.
   bytes judged_certificate = 8;
   bytes judged_key = 9;
+  // From the fourteenth rules: the TXT records' values its proving over DNS
+  // put in place and has not taken away, each under its name, which the end
+  // of its proving takes away and leaves the other certificates' values.
+  repeated DnsProof proofs = 10;
 }
 
 // A certificate made elsewhere's pair: its chain, and its key sealed as its

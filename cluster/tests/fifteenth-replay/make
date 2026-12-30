@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Writes fifteenth-replay/seed-N.rules-14 with the build of BASE, a commit whose
+# build applies rules up to the fourteenth: BASE is checked out on its own, given
+# the replay's runner, this tree's canonical form and the kept logs and
+# starts, and its tests/fifteenth_replay_write.rs is run there; what it wrote
+# replaces the fixtures here, with the commit that wrote them.
+#
+#   cluster/tests/fifteenth-replay/make BASE
+#
+# Leave FIFTEENTH_REPLAY_TARGET unset, or name a target dir of BASE's own:
+# a target shared with this branch's builds keeps BASE's build-script output
+# (its protos, its CARGO_MANIFEST_DIR), and later builds of the branch then
+# fail (E0560, a field BASE's protos lack).
+set -euo pipefail
+
+base=$(git rev-parse --verify "${1:?the commit of the fourteenth rules}^{commit}")
+root=$(git rev-parse --show-toplevel)
+here="$root/cluster/tests/fifteenth-replay"
+work=$(mktemp -d)
+tree="$work/tree"
+out="$work/out"
+cleanup() {
+    git -C "$root" worktree remove --force "$tree" 2>/dev/null || true
+    rm -rf "${work:?}"
+}
+trap cleanup EXIT
+
+if ! git -C "$root" show "$base:cluster/src/lib.rs" | grep -q 'Applies { from: 5, to: 14 }'; then
+    echo "make: $base does not apply rules 5 to 14" >&2
+    exit 2
+fi
+git -C "$root" worktree add --quiet --detach "$tree" "$base"
+mkdir -p "$tree/cluster/tests/ninth_replay" "$tree/cluster/tests/fifteenth-replay" "$out"
+cp "$root/cluster/tests/ninth_replay/run.rs" "$tree/cluster/tests/ninth_replay/"
+cp "$root/cluster/tests/same_state/canonical.rs" "$tree/cluster/tests/same_state/"
+[ -f "$tree/cluster/tests/same_state/adapter.rs" ] || cp "$root/cluster/tests/same_state/adapter.rs" "$tree/cluster/tests/same_state/"
+cp "$here"/seed-*.log "$here/starts" "$tree/cluster/tests/fifteenth-replay/"
+cp "$here/write.rs" "$tree/cluster/tests/fifteenth_replay_write.rs"
+
+VIRTAX_WRITE_FIFTEENTH_REPLAY="$out" CARGO_TARGET_DIR="${FIFTEENTH_REPLAY_TARGET:-$root/target/fifteenth-replay-base}" \
+    cargo test --quiet --manifest-path "$tree/Cargo.toml" -p virtax-cluster --test fifteenth_replay_write
+
+rm -f "$here"/seed-*.rules-14
+cp "$out"/* "$here/"
+echo "$base" > "$here/written-by"
+echo "the chains of the fourteenth are written by $base"

@@ -308,3 +308,81 @@ async fn a_malformed_host_is_400_and_the_machine_is_sent_the_name_as_it_was_chec
     );
     ingress.stop().await;
 }
+
+/// A machine that answers every request with five pieces, a moment apart.
+async fn slow_answers(at: Ipv4Addr) -> u16 {
+    let listener = TcpListener::bind((at, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await;
+                for piece in 0..5 {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let _ = stream
+                        .write_all(format!("2\r\n{piece}\n\r\n").as_bytes())
+                        .await;
+                }
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+            });
+        }
+    });
+    port
+}
+
+/// A request for another name that the connection's wildcard covers is
+/// answered as one for the connection's own: to its end by the machine it
+/// went to, also when the host is pointed elsewhere meanwhile.
+#[tokio::test]
+async fn a_response_for_another_name_is_answered_to_its_end_when_its_host_is_pointed_elsewhere() {
+    let at = address(104);
+    let made = certificate(&["*.example.test"]);
+    let one = slow_answers(at).await;
+    let two = slow_answers(at).await;
+    let pointed = |port: u16| {
+        [
+            host("w", "*.example.test", Mode::Http, "running", port, ""),
+            certificate_entry(&made),
+        ]
+        .concat()
+    };
+    let ingress = Ingress::start(at, &pointed(one)).await;
+    let mut send = http(tls(at, "a.example.test", &[b"http/1.1"]).await.unwrap()).await;
+    let response = send
+        .send_request(
+            Request::get("/")
+                .header("host", "b.example.test")
+                .body(Empty::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let reading = tokio::spawn(async move {
+        response
+            .into_body()
+            .collect()
+            .await
+            .map(|body| body.to_bytes())
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ingress.change(&pointed(two));
+    let body = tokio::time::timeout(PATIENCE, reading)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("answered to its end");
+    assert_eq!(&body[..], b"0\n1\n2\n3\n4\n");
+    ingress.stop().await;
+}

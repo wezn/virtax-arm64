@@ -653,8 +653,8 @@ fn a_region_a_write_lays_into_is_mapped_only_once_the_write_has_ended() {
     let (sealed, seal) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let answer = taken.seal().map(|_| ());
-        let _ = sealed.send(answer.is_ok());
         drop(taken);
+        let _ = sealed.send(answer.is_ok());
     });
     let returned = seal.recv_timeout(std::time::Duration::from_secs(10));
     println!(
@@ -688,6 +688,197 @@ fn a_region_a_write_lays_into_is_mapped_only_once_the_write_has_ended() {
         .unwrap()
         .unwrap();
     assert_eq!(read[100], 0x44, "the region holds what the write laid");
+    assert_eq!(
+        control.remove(&region.name).unwrap(),
+        Ok(region.name.clone())
+    );
+}
+
+/// A region a write() lays into is frozen only once that write has ended:
+/// the freeze is answered busy meanwhile, and once the write has ended the
+/// layer it freezes holds every page the write laid, none of them left to
+/// the new layer on top.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_region_a_write_lays_into_is_frozen_only_once_the_write_has_ended() {
+    crate::away::test_hooks();
+    const SIZE: u64 = 16;
+    const WRITTEN: u64 = 4;
+    let control = crate::common::open().unwrap();
+    let region = control
+        .create(Bytes(SIZE * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let hold = crate::away::hook("hold_write");
+    std::fs::write(&hold, "1\n").expect("the module takes the test's hold");
+    let writing = {
+        let region = region.name.clone();
+        std::thread::spawn(move || {
+            let control = crate::common::open().unwrap();
+            control
+                .write(
+                    &region,
+                    Bytes(0),
+                    &vec![0x55u8; usize::try_from(WRITTEN * PAGE).unwrap()],
+                )
+                .unwrap()
+                .is_ok()
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::fs::read_to_string(&hold).unwrap().trim() != "2" {
+        assert!(std::time::Instant::now() < deadline, "the write is held");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let during = control.freeze(&region.name, &own());
+    let refused = matches!(&during, Err(error) if error.raw_os_error() == Some(libc::EBUSY));
+    std::fs::write(&hold, "0\n").expect("the module lets the write go");
+    assert!(
+        writing.join().expect("the write ends"),
+        "the write lays its pages"
+    );
+    println!(
+        "virtax-try: a freeze during a write() into the region was {}",
+        if refused {
+            "answered busy"
+        } else {
+            "let through"
+        }
+    );
+    assert!(
+        refused,
+        "a freeze during a write into the region is answered busy: {during:?}"
+    );
+    let frozen = control.freeze(&region.name, &own()).unwrap().unwrap();
+    let layer = frozen_layer(&frozen);
+    let held: u64 = control
+        .holds(&layer)
+        .unwrap()
+        .unwrap()
+        .iter()
+        .map(|pages| pages.size.0 / PAGE)
+        .sum();
+    assert_eq!(
+        held, WRITTEN,
+        "the frozen layer holds every page the write laid"
+    );
+    assert_eq!(
+        control.remove(&region.name).unwrap(),
+        Ok(region.name.clone())
+    );
+    forgotten(&control, [&layer]);
+}
+
+/// The module's read and write ABI as `virtax_host_module` lays it out: only
+/// to send what its own Control never sends.
+#[repr(C)]
+struct RawRead {
+    region: [u8; 64],
+    from: u64,
+    size: u64,
+    buffer: u64,
+    zeros: u64,
+    capacity: u64,
+    count: u64,
+    failure: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+struct RawWrite {
+    region: [u8; 64],
+    from: u64,
+    size: u64,
+    buffer: u64,
+    written: u64,
+    failure: u32,
+    reserved: u32,
+}
+
+nix::ioctl_readwrite!(raw_read, b'x', 14, RawRead);
+nix::ioctl_readwrite!(raw_write, b'x', 15, RawWrite);
+
+/// Pages are read and written whole: a read or a write whose offset or size
+/// is not a multiple of a page is refused, and lays or reads nothing, where
+/// one of whole pages goes through.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_read_or_a_write_of_part_of_a_page_is_refused() {
+    use std::os::fd::AsRawFd as _;
+    const SIZE: u64 = 4;
+    let control = crate::common::open().unwrap();
+    let region = control
+        .create(Bytes(SIZE * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let mut name = [0u8; 64];
+    name[..region.name.as_str().len()].copy_from_slice(region.name.as_str().as_bytes());
+    let device = std::fs::File::open(virtax_host_module::CONTROL).unwrap();
+    let mut buffer = vec![0x66u8; usize::try_from(SIZE * PAGE).unwrap()];
+    let mut zeros = vec![0u64; 16];
+    for (from, size, whole) in [
+        (0, PAGE, true),
+        (PAGE + 100, PAGE, false),
+        (2 * PAGE, PAGE + 100, false),
+        (3 * PAGE, 100, false),
+    ] {
+        let mut write = RawWrite {
+            region: name,
+            from,
+            size,
+            buffer: buffer.as_ptr() as u64,
+            written: 0,
+            failure: 0,
+            reserved: 0,
+        };
+        // SAFETY: the argument is laid out as the module's write takes it,
+        // its buffer holds `size` bytes and more, and both live through the call.
+        let wrote = unsafe { raw_write(device.as_raw_fd(), &raw mut write) };
+        let mut read = RawRead {
+            region: name,
+            from,
+            size,
+            buffer: buffer.as_mut_ptr() as u64,
+            zeros: zeros.as_mut_ptr() as u64,
+            capacity: 16,
+            count: 0,
+            failure: 0,
+            reserved: 0,
+        };
+        // SAFETY: as for the write, with room for 16 zero runs.
+        let read = unsafe { raw_read(device.as_raw_fd(), &raw mut read) };
+        println!("virtax-try: from {from}, size {size}: write {wrote:?}, read {read:?}");
+        if whole {
+            assert!(
+                wrote.is_ok() && read.is_ok(),
+                "whole pages are read and written"
+            );
+        } else {
+            assert_eq!(
+                wrote,
+                Err(nix::errno::Errno::EINVAL),
+                "a part of a page is not written"
+            );
+            assert_eq!(
+                read,
+                Err(nix::errno::Errno::EINVAL),
+                "a part of a page is not read"
+            );
+        }
+    }
+    let written = control
+        .written(&region.name, Bytes(SIZE * PAGE))
+        .unwrap()
+        .unwrap();
+    println!("virtax-try: the region has written {written:?}");
+    assert_eq!(
+        written,
+        vec![Pages {
+            from: Bytes(0),
+            size: Bytes(PAGE)
+        }],
+        "only the write of a whole page laid anything"
+    );
     assert_eq!(
         control.remove(&region.name).unwrap(),
         Ok(region.name.clone())

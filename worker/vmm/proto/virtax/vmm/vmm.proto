@@ -287,6 +287,12 @@ message CannotShow {
   repeated string lacks = 1;
 }
 
+// A register of the machine's state, named, that this host's KVM does not
+// take: no state of the machine runs on this host as it is.
+message NotTaken {
+  string register = 1;
+}
+
 message OtherAssets {
   string taken = 1;
   optional string handed = 2;

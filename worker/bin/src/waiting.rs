@@ -21,6 +21,10 @@ pub enum Source {
     /// A capture of the machine asked for has not gone through on this
     /// worker yet: it is tried again on a later pass.
     Capture,
+    /// The machine was started again after its process was found gone, and
+    /// no capture of it is taken until its worker has seen what the cluster
+    /// agreed before.
+    Held,
     /// A block of the machine cannot be had back from the storage server.
     Lost,
     /// A device the machine set up so that it cannot run waits for the

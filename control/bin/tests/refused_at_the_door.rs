@@ -291,9 +291,23 @@ async fn a_block_that_is_not_one_is_refused_by_every_operation_that_takes_blocks
     let fine = p
         .allow(port::AllowRequest {
             port: s("prt_x"),
-            from: from(&["198.51.100.7", "203.0.113.5/28"]),
+            from: from(&["198.51.100.7", "203.0.113.0/28"]),
         })
         .await
         .expect_err("no such port");
     assert_eq!(fine.code(), Code::NotFound, "{fine:?}");
+    // A block whose address is not its first is no block: an ingress node
+    // would not read it as written. `vx host allow … --from 10.50.0.6/24`.
+    let slipped = h
+        .allow(host::AllowRequest {
+            host: s("hst_x"),
+            from: from(&["10.50.0.0/24", "10.50.0.6/24"]),
+        })
+        .await
+        .expect_err("host.allow of 10.50.0.6/24");
+    assert_eq!(slipped.code(), Code::InvalidArgument, "{slipped:?}");
+    let detail: cl::NotABlock =
+        virtax_program::failure_detail(&slipped, "virtax.cluster.NotABlock")
+            .expect("the refusal names the block");
+    assert_eq!(detail.block, "10.50.0.6/24");
 }

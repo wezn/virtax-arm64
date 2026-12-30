@@ -117,7 +117,7 @@ impl Chain {
         self
     }
 
-    fn top_down(&self) -> impl Iterator<Item = &Arc<Layer>> {
+    pub(super) fn top_down(&self) -> impl Iterator<Item = &Arc<Layer>> {
         self.live.iter().chain(self.frozen.iter().rev())
     }
 }
@@ -245,7 +245,55 @@ impl Disk {
         if into.is_empty() {
             return Ok(());
         }
+        // A read of a part whose sync failed that the pool lacks yet waits
+        // for the push holding none of the layers' read guards, which the
+        // push's give-back and let-go take for writing; then it is resolved
+        // again from the start, as the map and its places may have moved
+        // meanwhile. One deadline for the whole read.
+        let until = Instant::now() + super::layer::FAILED_READ_WAITS;
+        loop {
+            let Some((layer, end)) = self.read_once(at, into)? else {
+                return Ok(());
+            };
+            layer
+                .wait_for_push(end, until)
+                .map_err(|not| self.not_pushed(not))?;
+        }
+    }
+
+    /// Why a read of a part whose sync failed is not answered, as the disk
+    /// says it.
+    fn not_pushed(&self, not: super::layer::NotPushed) -> DiskError {
+        match not {
+            super::layer::NotPushed::Lost(why) => DiskError::Corrupt(format!(
+                "volume {} is served here no longer: {why}",
+                self.volume
+            )),
+            super::layer::NotPushed::Waited => DiskError::Io {
+                what: format!("reading volume {}", self.volume),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "a part of this worker's copy whose sync failed was not in the pool within {} s",
+                        super::layer::FAILED_READ_WAITS.as_secs()
+                    ),
+                ),
+            },
+        }
+    }
+
+    /// Reads `into` from `at` once, the layers' read guards held throughout;
+    /// or, before reading anything, the layer and the end its push must reach
+    /// first, where a step lies in a part whose sync failed that the pool
+    /// lacks yet.
+    fn read_once(&self, at: u64, into: &mut [u8]) -> Result<Option<(Arc<Layer>, u64)>, DiskError> {
         let chain = self.chain();
+        if let Some(why) = chain.top_down().find_map(|layer| layer.lost()) {
+            return Err(DiskError::Corrupt(format!(
+                "volume {} is served here no longer: {why}",
+                self.volume
+            )));
+        }
         let _reading: Vec<_> = chain.top_down().map(|layer| layer.reading()).collect();
         let first = at / SECTOR;
         let mut holes = vec![(first, into.len() as u64 / SECTOR)];
@@ -291,6 +339,17 @@ impl Disk {
                 len: (sectors * SECTOR) as usize,
             });
         }
+        let awaited = steps.iter().find_map(|step| match step {
+            Step::Read {
+                layer, len, place, ..
+            } => layer
+                .awaits_push(*place, *len as u64)
+                .map(|end| (Arc::clone(layer), end)),
+            Step::Zero { .. } => None,
+        });
+        if awaited.is_some() {
+            return Ok(awaited);
+        }
         for step in steps {
             match step {
                 Step::Read {
@@ -299,21 +358,30 @@ impl Disk {
                     offset,
                     len,
                     place,
-                } => match counts {
-                    Some(counts) => {
-                        let size = layer.store.chunk_size();
-                        layer.store.read_counted(
+                } => {
+                    let pushed = layer.pushed_where_failed();
+                    match counts {
+                        Some(counts) => {
+                            let size = layer.store.chunk_size();
+                            layer.store.read_counted(
+                                place,
+                                &mut into[offset..offset + len],
+                                pushed,
+                                &mut |chunk, came| counts.came(chunk, came, size),
+                            )?
+                        }
+                        None => layer.store.read_counted(
                             place,
                             &mut into[offset..offset + len],
-                            &mut |chunk, came| counts.came(chunk, came, size),
-                        )?
+                            pushed,
+                            &mut |_, _| {},
+                        )?,
                     }
-                    None => layer.store.read(place, &mut into[offset..offset + len])?,
-                },
+                }
                 Step::Zero { offset, len } => into[offset..offset + len].fill(0),
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Appends `write` to the live layer. While the layer takes no write (a
@@ -328,6 +396,12 @@ impl Disk {
             let Some(live) = &chain.live else {
                 return Err(DiskError::ReadOnly(self.volume.clone()));
             };
+            if let Some(why) = chain.top_down().find_map(|layer| layer.lost()) {
+                return Err(DiskError::Corrupt(format!(
+                    "volume {} is served here no longer: {why}",
+                    self.volume
+                )));
+            }
             match live.append(&[write]) {
                 Ok(()) => {
                     if let Some((since, _)) = waiting

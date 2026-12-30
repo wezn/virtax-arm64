@@ -2,7 +2,7 @@ import { pieces } from "../internal/pieces.js";
 import * as grpc from "@grpc/grpc-js";
 import { createPrivateKey, createPublicKey, X509Certificate, type KeyObject } from "node:crypto";
 import { isIP } from "node:net";
-import protobuf from "protobufjs";
+import type { Type } from "../internal/codec.js";
 import { protos } from "../internal/wire.js";
 import { fake, Failed, type Fake, type Handlers } from "./fake.js";
 
@@ -438,14 +438,14 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Fs.Realpath": ["machine", "path", "user"],
 };
 
-function requestType(method: string): protobuf.Type {
+function requestType(method: string): Type {
   const [service, name] = method.split(".") as [string, string];
   const snake = service.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
   return protos().root.lookupService(`virtax.control.${snake}.${service}`).methods[name]!.resolvedRequestType!;
 }
 
 /** The fields one path names in a request, each with its value, leaving out what the request does not ask for: a part whose message is not there, the other member of a choice, an optional field not given. */
-function askedAt(type: protobuf.Type, message: W | null | undefined, path: string[], named: string): [string, unknown][] {
+function askedAt(type: Type, message: W | null | undefined, path: string[], named: string): [string, unknown][] {
   if (message === null || message === undefined) return [];
   const [head, ...rest] = path as [string, ...string[]];
   const list = head.endsWith("[]");
@@ -460,7 +460,7 @@ function askedAt(type: protobuf.Type, message: W | null | undefined, path: strin
   }
   const values: [string, unknown][] = list ? (message[name] ?? []).map((one: unknown, at: number) => [`${named}${name}[${at}]`, one]) : [[`${named}${name}`, message[name]]];
   if (rest.length === 0) return values;
-  return values.flatMap(([at, value]) => askedAt(field.resolvedType as protobuf.Type, value as W, rest, `${at}.`));
+  return values.flatMap(([at, value]) => askedAt(field.resolvedType as Type, value as W, rest, `${at}.`));
 }
 
 function filledIn(value: unknown): boolean {
@@ -485,7 +485,7 @@ export function leftOutOf(method: string, request: W): string | undefined {
       for (const [index, item] of items.entries()) {
         for (const path of order.slice(at, at + group)) {
           const inner = path.slice(list.length + 1).split(".");
-          const itemType = type.fields[name]!.resolvedType as protobuf.Type;
+          const itemType = type.fields[name]!.resolvedType as Type;
           const missing = askedAt(itemType, item, inner, `${name}[${index}].`).find(([, value]) => !filledIn(value));
           if (missing) return missing[0];
         }
@@ -1278,6 +1278,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
         }
       }
       const pointNeeds: W | undefined = start["from"] === "point" ? get("point", state.points, start["point"]["point"])["needs"] : undefined;
+      // A machine has at most 64 processors, to start with or as its most, of either architecture: nothing is made. One
+      // from a point takes the point's shape as it is, and is not judged (control/bin/src/machine.rs processors).
+      const processors = Math.max(m["shape"]["cpus"], m["shape"]["most"]?.["cpus"] ?? 0);
+      if (start["from"] !== "point" && processors > 64) throw new Failed("invalid", "a machine has at most 64 processors", { cpus: processors }, "virtax.machine.TooManyProcessors");
       m["needs"] = withController(
         needsOf(disk(bootDisk), start["from"] === "efi", start["efi"]?.["architecture"] ?? undefined, pointNeeds),
         start["oci"]?.["interrupt_controller"] ?? undefined,

@@ -98,19 +98,13 @@ impl Api {
     /// yet, so that it never answers a time other than the one it keeps; a
     /// control node that does not lead asks the leader, and has nothing to
     /// say when the leader cannot be asked or watches another raise.
-    async fn raise_due(
-        &self,
-        to: u32,
-        after: std::time::Duration,
-    ) -> Option<std::time::SystemTime> {
+    async fn raise_due(&self, to: u32) -> Option<std::time::SystemTime> {
         if self.cluster.is_leader() {
-            return Some(self.raise.due_or_begin(
-                to,
-                after,
-                std::time::Instant::now(),
-                std::time::SystemTime::now(),
-                |to, due| self.cluster.say_raise_due(Some((to, due))),
-            ));
+            // As the leader's loop judges it: no due time while a raise is
+            // held back, and the wait a raise into the fourteenth rules asks.
+            return crate::build::due_here(&self.cluster, &self.raise)
+                .filter(|(watched, _)| *watched == to)
+                .map(|(_, due)| due);
         }
         match self.cluster.leader_raise_due().await {
             Ok(Some((watched, due))) if watched == to => Some(due),
@@ -128,16 +122,37 @@ impl Api {
     /// arm64 worker with every interrupt controller it gives said, a GICv3
     /// for one that says none.
     fn with_held(&self, members: Vec<Member>) -> Vec<Member> {
+        let state = self.state();
         members
             .into_iter()
-            .map(|mut member| {
-                member.held = self.cluster.held_by(member_name(&member));
-                gives_said(&mut member);
-                member
+            .map(|member| {
+                let held = self.cluster.held_by(member_name(&member));
+                answered(&state, held, member)
             })
             .collect()
     }
 }
+
+/// `member` as Node and Nodes answer it from `state`: with what holds it
+/// up as it last said (`held`), from the fourteenth rules what a draining
+/// worker still holds, and the interrupt controllers an arm64 worker gives.
+fn answered(
+    state: &virtax_cluster::state::State,
+    held: Option<String>,
+    mut member: Member,
+) -> Member {
+    member.held = held;
+    // What a worker lets its machines hold is the record's own, for placing
+    // them: no caller is answered with it.
+    member.memory_kept = None;
+    member.holding = virtax_cluster::apply::holding(state, member_name(&member));
+    gives_said(&mut member);
+    member
+}
+
+#[cfg(test)]
+#[path = "cluster_holding_tests.rs"]
+mod holding_tests;
 
 /// `member` with the interrupt controllers it gives said, when it is a
 /// worker of arm64: what the cluster keeps as none is a GICv3 alone.
@@ -154,6 +169,47 @@ fn gives_said(member: &mut Member) {
 }
 
 type Stream_<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+/// The name among `others` whose raft id, as `id_of` makes it, is `named`'s
+/// though the names differ.
+fn id_shared(
+    named: &str,
+    others: impl Iterator<Item = String>,
+    id_of: impl Fn(&str) -> u64,
+) -> Option<String> {
+    let id = id_of(named);
+    others
+        .filter(|other| other != named)
+        .find(|other| id_of(other) == id)
+}
+
+#[cfg(test)]
+mod id_shared_tests {
+    use super::id_shared;
+
+    /// A name whose id another name already has is found, whatever its
+    /// own; the same name again is no other, and an id of its own none.
+    #[test]
+    fn a_name_whose_raft_id_another_has_is_found() {
+        let id_of = |name: &str| match name {
+            "w-live" | "w-made-up" => 7,
+            "ctl-0" => 1,
+            "w-other" => 2,
+            _ => 3,
+        };
+        let others = || ["ctl-0", "w-live", "w-other"].into_iter().map(String::from);
+        assert_eq!(
+            id_shared("w-made-up", others(), id_of),
+            Some(String::from("w-live"))
+        );
+        assert_eq!(
+            id_shared("w-live", others(), id_of),
+            None,
+            "the same name again"
+        );
+        assert_eq!(id_shared("w-new", others(), id_of), None);
+    }
+}
 
 #[tonic::async_trait]
 impl Service for Api {
@@ -173,6 +229,31 @@ impl Service for Api {
             .controls()
             .iter()
             .any(|control| control.name.as_str() == named)
+        {
+            return Err(failure::of_refusal(
+                virtax_cluster::proto::NodeNameTaken { node: named }.into(),
+            ));
+        }
+        // A node's raft id is a hash of its name, which a made-up name can be
+        // given: a name whose id is another member's or a control node's is
+        // refused as that name would be, before anything is proposed.
+        let state = self.state();
+        let others = self
+            .cluster
+            .controls()
+            .iter()
+            .map(|control| control.name.to_string())
+            .chain(
+                state
+                    .table::<virtax_cluster::state::Members>()
+                    .in_order()
+                    .filter_map(|member| virtax_cluster::state::members::member_name(member))
+                    .map(String::from),
+            );
+        if id_shared(&named, others, |name| {
+            virtax_cluster::raft::id(&NodeName::from(name.to_owned()))
+        })
+        .is_some()
         {
             return Err(failure::of_refusal(
                 virtax_cluster::proto::NodeNameTaken { node: named }.into(),
@@ -291,7 +372,6 @@ impl Service for Api {
             .iter()
             .map(|control| control.name.to_string())
             .collect();
-        let after = std::time::Duration::from_secs(self.cluster.common().raise_after.0);
         let raise = match virtax_cluster::rules::raise(&state, &names) {
             Some(raise) => Some(Raise {
                 to: raise.to,
@@ -301,21 +381,57 @@ impl Service for Api {
                     .map(|waiting| RaiseWaitsFor {
                         node: waiting.node,
                         applies: waiting.applies,
+                        holds: Vec::new(),
                     })
                     .collect(),
                 due: None,
             }),
-            None => match virtax_cluster::rules::raisable(&state, &names) {
+            // A raise into the fourteenth rules that a live node that is no
+            // member holds back has no due time; one it does not waits at
+            // least as long as the leader takes to hear every node.
+            None => match virtax_cluster::rules::raisable(&state, &names).filter(|to| {
+                crate::build::raise_to(
+                    &state,
+                    Some(*to),
+                    &crate::build::holders_of(&self.cluster, &state),
+                )
+                .is_some()
+            }) {
                 Some(to) => Some(Raise {
                     to,
                     waits_for: Vec::new(),
-                    due: self
-                        .raise_due(to, after)
-                        .await
-                        .map(prost_types::Timestamp::from),
+                    due: self.raise_due(to).await.map(prost_types::Timestamp::from),
                 }),
                 None => None,
             },
+        };
+        // A raise into the fourteenth rules waits too for each live node that
+        // holds addresses and is no member: it is named with them.
+        let holders = crate::build::holders_of(&self.cluster, &state);
+        let named = |holders: std::collections::BTreeMap<String, Vec<String>>| {
+            holders
+                .into_iter()
+                .map(|(node, holds)| RaiseWaitsFor {
+                    node,
+                    applies: None,
+                    holds,
+                })
+                .collect::<Vec<_>>()
+        };
+        let raise = match raise {
+            Some(mut raise) => {
+                if crate::build::raise_to(&state, Some(raise.to), &holders).is_none() {
+                    raise.waits_for.extend(named(holders));
+                }
+                Some(raise)
+            }
+            None => virtax_cluster::rules::raisable(&state, &names)
+                .filter(|to| crate::build::raise_to(&state, Some(*to), &holders).is_none())
+                .map(|to| Raise {
+                    to,
+                    waits_for: named(holders),
+                    due: None,
+                }),
         };
         Ok(Response::new(VersionAnswer {
             build: String::from(build),

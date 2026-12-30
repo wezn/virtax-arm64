@@ -77,7 +77,12 @@ async fn a_disk_is_pinned_and_unpinned_through_the_api_and_refused_as_the_spec_s
             .try_into()
             .expect("a node key");
         let nodes_at = tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await;
-        let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+        let mut up = NodesClient::with_interceptor(
+            nodes_at,
+            NodeProof::new(Some(&key))
+                .expect("a key a call can carry")
+                .carry(),
+        );
         up.usage(worker_says::first_report("worker-0"))
             .await
             .expect("the worker's first report is taken");

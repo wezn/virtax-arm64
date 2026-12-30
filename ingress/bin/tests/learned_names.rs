@@ -173,7 +173,7 @@ async fn an_ingress_node_serves_every_host_zone_and_certificate_in_the_order_of_
         let node = ingress(&common, ingress_at, keep.path()).await;
         propose(
             &control.cluster,
-            change::Change::RaiseRules(proto::RaiseRules { to: 4, judged: Vec::new() }),
+            change::Change::RaiseRules(proto::RaiseRules { controls: Vec::new(), to: 4, judged: Vec::new() }),
         )
         .await;
         control
@@ -195,6 +195,7 @@ async fn an_ingress_node_serves_every_host_zone_and_certificate_in_the_order_of_
             Arc::clone(node.cluster.repository()),
             Some(kek),
             Vec::new(),
+            None,
             stop.clone(),
         );
         tokio::time::timeout(PATIENCE, async {

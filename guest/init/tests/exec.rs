@@ -104,6 +104,7 @@ async fn what_is_typed_is_the_commands_input_until_the_end() {
             typed(typed::Typed::Chunk(Chunk {
                 bytes: b"typed in\n".to_vec(),
                 ended: false,
+                cut: false,
             })),
             typed(typed::Typed::End(true)),
         ],
@@ -487,5 +488,53 @@ async fn a_command_kept_with_a_terminal_reads_on_when_its_caller_goes_away() {
     );
     // SAFETY: kill takes plain numbers; the pid is the test's own child's.
     unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert!(running.stop().await.success());
+}
+
+/// A signal reaches a command that is not reading its input, whatever input
+/// before it init still holds: input waits for the command, a signal does
+/// not, as a terminal's does not.
+#[tokio::test]
+async fn a_signal_reaches_a_command_that_leaves_its_input_unread() {
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let (send, receive) = mpsc::channel(4);
+    let typing = tokio::spawn(async move {
+        send.send(exec(&["sleep", "60"]))
+            .await
+            .expect("the exec takes its request");
+        for _ in 0..16 {
+            send.send(typed(typed::Typed::Chunk(Chunk {
+                bytes: vec![b'x'; 64 * 1024],
+                ..Chunk::default()
+            })))
+            .await
+            .expect("the exec takes what is typed");
+        }
+        send.send(typed(typed::Typed::Signal(Signal::Term.into())))
+            .await
+            .expect("the exec takes the signal");
+        send
+    });
+    let mut answers = InitClient::new(channel)
+        .exec(ReceiverStream::new(receive))
+        .await
+        .expect("the exec starts")
+        .into_inner();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            match answers.message().await {
+                Ok(Some(Written {
+                    written: Some(written::Written::Exited(exited)),
+                })) => return exited.exited,
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return None,
+            }
+        }
+    })
+    .await
+    .expect("the command ends on the signal, not after sleeping out its minute");
+    assert_eq!(ended, Some(exited::Exited::Signal("term".into())));
+    drop(typing);
     assert!(running.stop().await.success());
 }

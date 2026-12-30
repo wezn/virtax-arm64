@@ -959,6 +959,7 @@ fn logged(
                 to: newest,
             }),
             size: None,
+            of_itself: false,
         }));
         log.push(C::Capacity(proto::Capacity {
             node: String::from(*worker),
@@ -994,6 +995,10 @@ fn logged(
     }));
     log.waiting_for_room();
     log.leaving_with_places();
+    if log.rules >= 14 {
+        log.dead_leaving_holding_a_disk();
+        log.proven_under_one_name();
+    }
     log.room_over_free_places();
     log.gateway_on_held_addresses();
     for at in 0..steps {
@@ -1008,6 +1013,9 @@ fn logged(
     log.coverage();
     if log.rules >= 7 {
         log.covered_two_scopes();
+    }
+    if virtax_cluster::rules::twelfth_number(log.rules) {
+        log.no_room_said();
     }
     (log.changes, log.extras, log.raised)
 }
@@ -1144,6 +1152,7 @@ impl Log {
                     },
                 }),
                 size: None,
+                of_itself: false,
             })),
             8 => self.report(Reported::RoomWanted(proto::reported::RoomWanted { node })),
             9 => {
@@ -2134,6 +2143,107 @@ impl Log {
         self.transition(&made[2], model::Phase::Stopped, "w1");
     }
 
+    /// A machine left waiting because no worker has room for it, and one a
+    /// drain cannot move: from the thirteenth rules each says, in its
+    /// waiting, what each worker is short of. At the end of the log, so that
+    /// nothing before it changes; it rolls no dice. Every worker is given
+    /// 512 GiB, a machine of 16 GiB runs on w2 and one of 64 GiB
+    /// runs on w1 and stops there, w1 holding its disk; then every worker is
+    /// down to 8 GiB, the larger is asked to start and waits for its disk,
+    /// which w1 lets go: it waits for room. And w2 drains, its machine asked
+    /// to move off it.
+    fn no_room_said(&mut self) {
+        // Every worker the log may have joined says its memory: one that
+        // says none would take any machine. A name that is no member is
+        // refused, as it is everywhere.
+        let workers: Vec<String> = (1..=9).map(|at| format!("w{at}")).collect();
+        let capacity = |memory_total: u64, times: f64, worker: &str| {
+            C::Capacity(proto::Capacity {
+                node: String::from(worker),
+                cpus: 64,
+                memory_total,
+                memory_in_use: Some(0),
+                overcommit: Some(proto::overcommit::Most::Times(times))
+                    .map(|most| proto::Overcommit { most: Some(most) }),
+                segment: 64 << 20,
+                ..Default::default()
+            })
+        };
+        for worker in &workers {
+            self.push(capacity(512 << 30, 64.0, worker));
+        }
+        let mut made = Vec::new();
+        for (memory, on) in [(16u64, "w2"), (64, "w1")] {
+            let i = self.disks;
+            self.disks += 1;
+            let m = self.machines;
+            self.machines += 1;
+            let machine = format!("m{m}");
+            self.push(C::CreateDisk(proto::CreateDisk {
+                id: format!("d{i}"),
+                made: self.time(),
+                size: 1 << 30,
+                described: None,
+                live: format!("d{i}-live"),
+                base: format!("d{i}-base"),
+            }));
+            self.report(Reported::Ready(proto::ReadyDisk {
+                disk: format!("d{i}"),
+                size: 0,
+                says: None,
+                ..Default::default()
+            }));
+            self.push(C::CreateMachine(proto::CreateMachine {
+                id: machine.clone(),
+                made: self.time(),
+                start: Some(model::Start {
+                    from: Some(model::start::From::Efi(model::FromEfi {
+                        architecture: None,
+                        disk: format!("d{i}"),
+                        size: Some(model::Size {
+                            cpus: 1,
+                            memory: memory << 30,
+                            most: None,
+                        }),
+                    })),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: String::from(on),
+            }));
+            self.transition(&machine, model::Phase::Running, on);
+            made.push((machine, format!("d{i}")));
+        }
+        let (moving, _) = made[0].clone();
+        let (waiting, disk) = made[1].clone();
+        self.push(C::StopMachine(proto::StopMachine {
+            machine: waiting.clone(),
+            force: true,
+            grace: 0,
+        }));
+        self.transition(&waiting, model::Phase::Stopped, "w1");
+        for worker in &workers {
+            self.push(capacity(8 << 30, 1.0, worker));
+        }
+        self.push(C::StartMachine(proto::StartMachine {
+            machine: waiting,
+            on: String::new(),
+        }));
+        self.report(Reported::Dropped(proto::reported::Dropped {
+            node: String::from("w1"),
+            volumes: vec![disk],
+        }));
+        self.push(C::Drain(proto::DrainNode {
+            node: String::from("w2"),
+        }));
+        self.push(C::MoveMachine(proto::MoveMachine {
+            machine: moving,
+            to: String::new(),
+            held_still_at_most: None,
+            draining: String::from("w2"),
+        }));
+    }
+
     /// A gateway given an address from the range for ports: on the seeded
     /// states every such address is held by two nodes, so the node it is
     /// held by is the first holder the cluster finds.
@@ -2223,6 +2333,92 @@ impl Log {
         self.push(C::Leave(proto::LeaveNode {
             node: String::from(node),
         }));
+    }
+
+    /// From the fourteenth rules: a worker whose machine stopped there, its
+    /// disk still held by it, is found dead, drained and leaves holding it:
+    /// the disk is said lost by it and stays held by it.
+    fn dead_leaving_holding_a_disk(&mut self) {
+        let node = "w7";
+        self.push(C::Join(proto::JoinNode {
+            name: String::from(node),
+            at: String::from("10.0.0.7"),
+            kind: proto::NodeKind::Worker as i32,
+            applies: Some(proto::Applies {
+                from: 1,
+                to: self.newest(),
+            }),
+            has: x86_64_has(self.rules),
+        }));
+        self.push(C::Health(proto::FoundHealth {
+            node: String::from(node),
+            found: proto::Found::Alive as i32,
+        }));
+        let disk = "dead-held";
+        self.whole_disk(disk, node);
+        let machine = self.running_from(disk, node);
+        self.stopped(&machine, node);
+        self.push(C::Health(proto::FoundHealth {
+            node: String::from(node),
+            found: proto::Found::Dead as i32,
+        }));
+        self.push(C::Drain(proto::DrainNode {
+            node: String::from(node),
+        }));
+        self.push(C::Leave(proto::LeaveNode {
+            node: String::from(node),
+        }));
+    }
+
+    /// From the fourteenth rules: two certificates proven over DNS at once
+    /// under one name, a name and the wildcard under it, whose provings end
+    /// one after the other, the first tried again before the second is
+    /// removed. It rolls no dice, so that the rest of the log is as it was.
+    fn proven_under_one_name(&mut self) {
+        let made = self.time();
+        self.push(C::CreateZone(proto::CreateZone {
+            id: String::from("zone-proofs"),
+            made,
+            domain: String::from("proofs.example"),
+            name_servers: Vec::new(),
+            described: None,
+        }));
+        for (id, hostname) in [
+            ("apex-cert", "proofs.example"),
+            ("wild-cert", "*.proofs.example"),
+        ] {
+            let made = self.time();
+            self.push(C::IssueCertificate(proto::IssueCertificate {
+                id: String::from(id),
+                made,
+                hostnames: vec![String::from(hostname)],
+                issuer: Some(self.issuer()),
+                described: None,
+            }));
+        }
+        let prove = |certificate: &str, value: &str| {
+            C::Prove(proto::Prove {
+                certificate: String::from(certificate),
+                dns: vec![proto::DnsProof {
+                    name: String::from("_acme-challenge.proofs.example"),
+                    value: String::from(value),
+                }],
+                http: Vec::new(),
+            })
+        };
+        let proved = |certificate: &str| {
+            C::Proved(proto::Proved {
+                certificate: String::from(certificate),
+            })
+        };
+        self.push(prove("apex-cert", "apex-1"));
+        self.push(prove("wild-cert", "wild-1"));
+        self.push(proved("apex-cert"));
+        self.push(prove("apex-cert", "apex-2"));
+        self.push(C::RemoveCertificate(proto::RemoveCertificate {
+            certificate: String::from("wild-cert"),
+        }));
+        self.push(proved("apex-cert"));
     }
 
     /// Machines asked for without a worker, several at once and large, so
@@ -2476,6 +2672,8 @@ impl Log {
                 found: proto::Found::Alive as i32,
             }));
             self.push(C::Built(proto::Built {
+                of_itself: virtax_cluster::rules::fifteenth_number(self.rules)
+                    && node.starts_with("ctl-"),
                 node,
                 build: String::from("build8"),
                 applies: Some(proto::Applies { from: 5, to: 8 }),
@@ -2484,6 +2682,7 @@ impl Log {
         }
         self.raised = Some(self.changes.len());
         self.push(C::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 8,
             judged: Vec::new(),
         }));
@@ -2738,6 +2937,8 @@ impl Log {
                 found: proto::Found::Alive as i32,
             }));
             self.push(C::Built(proto::Built {
+                of_itself: virtax_cluster::rules::fifteenth_number(self.rules)
+                    && node.starts_with("ctl-"),
                 node,
                 build: String::from("build7"),
                 applies: Some(proto::Applies { from: 1, to: 7 }),
@@ -2746,6 +2947,7 @@ impl Log {
         }
         self.raised = Some(self.changes.len());
         self.push(C::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 7,
             judged: Vec::new(),
         }));
@@ -2774,10 +2976,12 @@ impl Log {
                     to: self.newest(),
                 }),
                 size: None,
+                of_itself: false,
             }));
         }
         self.raised = Some(self.changes.len());
         self.push(C::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: self.newest(),
             judged: Vec::new(),
         }));
@@ -2785,6 +2989,7 @@ impl Log {
 
     fn raise(&mut self) {
         self.push(C::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 2 + self.dice.roll(3) as u32,
             judged: Vec::new(),
         }));
@@ -3650,6 +3855,7 @@ impl Log {
             build: String::from("build0"),
             applies: None,
             size: None,
+            of_itself: false,
         }));
         self.push(C::HoldAddresses(proto::HoldAddresses {
             node: String::new(),
@@ -3757,6 +3963,7 @@ impl Log {
                 build,
                 applies,
                 size: None,
+                of_itself: virtax_cluster::rules::fifteenth_number(self.rules),
             }));
         }
         if round + 1 == ROUNDS {
@@ -3768,6 +3975,7 @@ impl Log {
                     to: self.newest(),
                 }),
                 size: None,
+                of_itself: virtax_cluster::rules::fifteenth_number(self.rules),
             }));
         }
         self.push(C::Leave(proto::LeaveNode { node: node("i9") }));
@@ -4039,6 +4247,142 @@ impl Log {
                 })),
             }),
         }));
+        // From the twelfth rules a disk plugged in and taken out alone, whose
+        // newest writes its worker's local store lost: the worker says so and
+        // the record marks it, still the worker's. The first spare is found
+        // again, let go and plugged in once more; the second is removed while
+        // marked.
+        if virtax_cluster::rules::twelfth_number(self.rules) {
+            for found in [true, false] {
+                let spare = format!("d{}", self.disks);
+                self.disks += 1;
+                let live = format!("{spare}-live");
+                self.push(C::CreateDisk(proto::CreateDisk {
+                    id: spare.clone(),
+                    made: None,
+                    size: 1 << 30,
+                    described: None,
+                    live: live.clone(),
+                    base: format!("{spare}-base"),
+                }));
+                self.report(Reported::Ready(proto::ReadyDisk {
+                    disk: spare.clone(),
+                    size: 0,
+                    says: None,
+                    ..Default::default()
+                }));
+                let plugged = |spare: &str| {
+                    C::PlugDevice(proto::PlugDevice {
+                        machine: m(),
+                        device: Some(proto::NewDevice {
+                            kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
+                                name: String::from("spare"),
+                                disk: String::from(spare),
+                                mount_at: None,
+                            })),
+                        }),
+                    })
+                };
+                let unplugged = || {
+                    C::UnplugDevice(proto::UnplugDevice {
+                        machine: m(),
+                        name: String::from("spare"),
+                    })
+                };
+                self.push(plugged(&spare));
+                self.push(unplugged());
+                self.stamped(
+                    on,
+                    Reported::Lost(proto::reported::Lost {
+                        volume: spare.clone(),
+                        live: live.clone(),
+                    }),
+                    None,
+                );
+                self.push(plugged(&spare));
+                if found {
+                    self.stamped(
+                        on,
+                        Reported::Found(proto::reported::Found {
+                            volume: spare.clone(),
+                            live,
+                        }),
+                        None,
+                    );
+                    self.report(Reported::Dropped(proto::reported::Dropped {
+                        node: String::from(on),
+                        volumes: vec![spare.clone()],
+                    }));
+                    self.push(plugged(&spare));
+                    self.push(unplugged());
+                } else {
+                    self.push(C::RemoveDisk(proto::RemoveDisk { disk: spare }));
+                }
+            }
+        }
+        // From the thirteenth rules a capture asked of a run its worker then
+        // finds ended, the machine's process gone: the worker says so before
+        // it starts the machine again, and the point fails, the machine
+        // running on.
+        if virtax_cluster::rules::thirteenth_number(self.rules) {
+            let point = format!("{machine}.unseen{round}");
+            self.push(C::CaptureMachine(proto::CaptureMachine {
+                machine: m(),
+                point: point.clone(),
+                disks: ["boot", "data"]
+                    .into_iter()
+                    .map(|name| proto::CapturedDisk {
+                        name: String::from(name),
+                        disk: format!("{point}-{name}"),
+                        live: format!("{point}-{name}-live"),
+                    })
+                    .collect(),
+                ..Default::default()
+            }));
+            self.stamped(
+                on,
+                Reported::Stayed(proto::reported::Stayed {
+                    machine: m(),
+                    why: String::from(
+                        "the machine's process was gone when its worker came to it: that run ended, and the machine is started again",
+                    ),
+                    doing: proto::Doing::Run as i32,
+                    at: self.time(),
+                    ..Default::default()
+                }),
+                None,
+            );
+            // And one asked of a run that ended unseen below them, named by
+            // the worker once the cluster is at the thirteenth: it fails that
+            // point alone.
+            let named = format!("{machine}.named{round}");
+            self.push(C::CaptureMachine(proto::CaptureMachine {
+                machine: m(),
+                point: named.clone(),
+                disks: ["boot", "data"]
+                    .into_iter()
+                    .map(|name| proto::CapturedDisk {
+                        name: String::from(name),
+                        disk: format!("{named}-{name}"),
+                        live: format!("{named}-{name}-live"),
+                    })
+                    .collect(),
+                ..Default::default()
+            }));
+            self.stamped(
+                on,
+                Reported::Stayed(proto::reported::Stayed {
+                    machine: m(),
+                    why: String::from(
+                        "the machine's process was gone when its worker came to it: that run ended, and the machine is started again",
+                    ),
+                    doing: proto::Doing::Run as i32,
+                    point: named,
+                    at: self.time(),
+                }),
+                None,
+            );
+        }
         // From the eleventh rules a block is not taken from a paused
         // machine: the unplug while it is paused is refused.
         if virtax_cluster::rules::eleventh_number(self.rules) {

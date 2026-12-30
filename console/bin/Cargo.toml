@@ -28,6 +28,7 @@ tracing-opentelemetry.workspace = true
 virtax-program = { workspace = true, features = ["otel"] }
 
 [dev-dependencies]
+prost-types.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio-stream.workspace = true

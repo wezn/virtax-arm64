@@ -7,6 +7,7 @@ use virtax_cluster::proto::{Dns, HereRequest, IngressConfig as Config};
 use virtax_cluster::{Control, NodeName, ports};
 
 use crate::configuration::IngressConfig;
+use crate::state::Learned;
 
 pub const EVERY: Duration = Duration::from_secs(10);
 /// How long one control node may take to answer a report: one that does not
@@ -31,17 +32,27 @@ pub fn here(from: &NodeName, config: &IngressConfig) -> HereRequest {
     }
 }
 
-/// Tells every control node, each `every`, that this ingress node is here:
-/// all of them at once, so that whichever leads hears it.
+/// When a node reports: each `every`, and at once when `learned`, its view
+/// of the cluster, first names it among the ingress nodes.
+pub struct Rounds {
+    pub every: Duration,
+    pub learned: Learned,
+}
+
+/// Tells every control node, each round, that this ingress node is here:
+/// all of them at once, so that whichever leads hears it. It tells them at
+/// once, too, when it sees it has joined: what it holds is taken only from a
+/// member, so the report that takes it is not left to the next round.
 pub async fn report(
     from: NodeName,
     config: IngressConfig,
     controls: Vec<Control>,
     proof: NodeProof,
     held: impl Fn() -> Option<String>,
-    every: Duration,
+    rounds: Rounds,
     stop: CancellationToken,
 ) {
+    let Rounds { every, learned } = rounds;
     let mut request = here(&from, &config);
     let clients: Vec<_> = controls
         .into_iter()
@@ -59,11 +70,12 @@ pub async fn report(
         })
         .collect();
     let mut ticks = tokio::time::interval(every);
+    let mut joining = Joining::new(&from, learned);
     let mut sending = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
-            _ = ticks.tick() => {}
+            () = joining.next(&mut ticks) => {}
         }
         while sending.try_join_next().is_some() {}
         request.held = held();
@@ -84,3 +96,62 @@ pub async fn report(
         }
     }
 }
+
+/// Whether this node is among the cluster's ingress nodes, as its view says,
+/// followed so that the report after its join goes at once.
+struct Joining<'a> {
+    from: &'a NodeName,
+    learned: Option<Learned>,
+    member: bool,
+}
+
+impl<'a> Joining<'a> {
+    fn new(from: &'a NodeName, learned: Learned) -> Self {
+        let member = Self::named(from, &learned);
+        Self {
+            from,
+            learned: Some(learned),
+            member,
+        }
+    }
+
+    fn named(from: &NodeName, learned: &Learned) -> bool {
+        learned
+            .borrow()
+            .ingresses
+            .iter()
+            .any(|ingress| &ingress.name == from)
+    }
+
+    /// Until the next report is due: the next of `ticks`, or the moment the
+    /// view first names this node, after which `ticks` count from then.
+    async fn next(&mut self, ticks: &mut tokio::time::Interval) {
+        loop {
+            let Some(learned) = self.learned.as_mut() else {
+                ticks.tick().await;
+                return;
+            };
+            tokio::select! {
+                _ = ticks.tick() => return,
+                changed = learned.changed() => {
+                    if changed.is_err() {
+                        self.learned = None;
+                        continue;
+                    }
+                    learned.borrow_and_update();
+                    let now = Self::named(self.from, learned);
+                    let joined = now && !self.member;
+                    self.member = now;
+                    if joined {
+                        ticks.reset();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "report_tests.rs"]
+mod tests;

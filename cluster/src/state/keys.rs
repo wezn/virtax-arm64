@@ -283,6 +283,14 @@ pub(crate) trait KeptRows: Holding {
     /// key order; refused when a row is not one the holding can have under
     /// its key.
     fn from_keyed(rows: Vec<(KeyOf<Self>, RowOf<Self>)>) -> Result<Self, NotHeld>;
+
+    /// A row a store kept under `key`, read back from its bytes as a load
+    /// reads it ([`Self::from_keyed`]): given back what its key holds and its
+    /// bytes do not.
+    fn kept_under(key: &KeyOf<Self>, row: RowOf<Self>) -> RowOf<Self> {
+        let _ = key;
+        row
+    }
 }
 
 /// Why rows a store kept under their keys are not a holding.
@@ -306,6 +314,10 @@ pub(crate) enum NotHeld {
 }
 
 impl<K: Kind + Feeds> KeptRows for Table<K> {
+    fn kept_under(key: &K::Key, row: K::Row) -> K::Row {
+        K::kept_under(key, row)
+    }
+
     fn keyed(&self) -> impl Iterator<Item = (K::Key, &K::Row)> {
         self.ordered_rows().map(|row| (K::key(row), row))
     }
@@ -449,7 +461,8 @@ kept!(
     super::TakenOf<super::Credentials>,
     super::TakenOf<super::Points>,
     super::TakenOf<super::Disks>,
-    super::PinsHeld;
+    super::PinsHeld,
+    super::WaitingSaid;
     #[cfg(test)] tests:
     super::tests::holdings::Clashing,
     super::tests::holdings::Numbered,

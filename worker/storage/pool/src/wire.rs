@@ -13,6 +13,10 @@ pub(crate) struct Wire {
     pub ic: IcResp,
     pub path: SocketAddr,
     next: u16,
+    /// Set once a send failed: part of a PDU may be on the stream, which
+    /// the target would read on into whatever came next, so nothing more is
+    /// sent on it, and it is only let go.
+    cut: bool,
 }
 
 pub(crate) fn fault(step: Step) -> impl Fn(io::Error) -> Fault {
@@ -38,6 +42,7 @@ impl Wire {
             ic,
             path,
             next: 0,
+            cut: false,
         })
     }
 
@@ -49,6 +54,9 @@ impl Wire {
         mut into: Option<&mut [u8]>,
     ) -> Result<u64, Fault> {
         let on = fault(step);
+        if self.cut {
+            return Err(Fault::SendCut);
+        }
         let cid = self.next;
         self.next = self.next.wrapping_add(1);
         let incoming = into.as_ref().map_or(0, |b| b.len());
@@ -57,9 +65,10 @@ impl Wire {
             n => sqe.with_sgl(Sgl::InCapsule, n as u32),
         }
         .with_cid(cid);
-        self.stream
-            .write_all(&pdu::capsule(&sqe, inline, &self.ic))
-            .map_err(&on)?;
+        if let Err(e) = self.stream.write_all(&pdu::capsule(&sqe, inline, &self.ic)) {
+            self.cut = true;
+            return Err(on(e));
+        }
         let mut received = 0usize;
         loop {
             let mut head = [0u8; MAX_HEADER];
@@ -119,9 +128,15 @@ impl Wire {
         }
     }
 
-    pub fn into_parts(self) -> Result<(TcpStream, IcResp), Fault> {
+    /// The stream and what the target said, for an I/O queue: its reads
+    /// wait as long as the target takes to answer, as the queue's reader
+    /// waits on answers. A send keeps `send` as its bound: a target that
+    /// stops taking what is sent ends the connection within the time the
+    /// volume allows an answer, as one that stops answering does.
+    pub fn into_parts(self, send: Duration) -> Result<(TcpStream, IcResp), Fault> {
         self.stream.set_read_timeout(None)?;
-        self.stream.set_write_timeout(None)?;
+        self.stream
+            .set_write_timeout(Some(send).filter(|send| !send.is_zero()))?;
         Ok((self.stream, self.ic))
     }
 }

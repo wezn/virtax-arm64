@@ -13,6 +13,41 @@ use tempfile::TempDir;
 /// counts past the million what 6.17 counts at three quarters of it.
 const HEADROOM: u32 = 500_000;
 
+/// The instructions each program took on each kernel series when its count
+/// was last kept: a program that grows past half again as many fails here,
+/// at the pull request that grew it, not at a stock kernel's limit later.
+/// A growth that is meant changes its line in the same pull request.
+const KEPT: &str = include_str!("loads.kept");
+
+/// How far past its kept count a program may grow.
+const GROWTH: (u32, u32) = (3, 2);
+
+/// The count kept for `name` on the kernel series this runs on, if one is.
+fn kept(series: &str, name: &str) -> Option<u32> {
+    KEPT.lines()
+        .filter(|line| !line.starts_with('#'))
+        .find_map(
+            |line| match line.split_whitespace().collect::<Vec<_>>()[..] {
+                [kept_series, kept_name, count] if kept_series == series && kept_name == name => {
+                    count.parse().ok()
+                }
+                _ => None,
+            },
+        )
+}
+
+/// The kernel's series, "7.0" of "7.0.0-44-generic".
+fn series() -> String {
+    release().split('.').take(2).collect::<Vec<_>>().join(".")
+}
+
+/// Whether any count is kept for the kernel series this runs on: on one
+/// without, the counts are printed and not judged.
+fn judged(series: &str) -> bool {
+    KEPT.lines()
+        .any(|line| line.split_whitespace().next() == Some(series))
+}
+
 struct Pins {
     directory: TempDir,
 }
@@ -72,6 +107,24 @@ fn refusals(object: &[u8]) -> Vec<String> {
                     .ok()
                     .and_then(|info| info.verified_instruction_count());
                 println!("{name}: the verifier went through {verified:?} instructions");
+                let series = series();
+                if let Some(verified) = verified
+                    && judged(&series)
+                {
+                    match kept(&series, name) {
+                        None => refused.push(format!(
+                            "{name}: went through {verified} instructions on {series}, and no count is kept for it in loads.kept"
+                        )),
+                        Some(kept) if u64::from(verified) * u64::from(GROWTH.1)
+                            > u64::from(kept) * u64::from(GROWTH.0) =>
+                        {
+                            refused.push(format!(
+                                "{name}: the verifier went through {verified} instructions on {series}, more than half again the {kept} kept in loads.kept: find what grew it, or keep the new count there if the growth is meant"
+                            ))
+                        }
+                        Some(_) => {}
+                    }
+                }
                 if let Some(verified) = verified
                     && verified > HEADROOM
                 {

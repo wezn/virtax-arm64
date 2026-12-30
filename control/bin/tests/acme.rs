@@ -32,11 +32,29 @@ const PATIENCE: Duration = Duration::from_secs(120);
 const KEY_ID: &str = "kid-1";
 const MAC: &str = "zWNDZM6eQGHWpSRTPal5eIUYFTu7EajVIoguysqZ9wG44nMEtx3MUAsUDkMTQ12W";
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .map(|at| at.port())
-        .expect("a free port")
+/// `N` ports free on 127.0.0.1, each another: every one is held until all
+/// are picked, so the kernel cannot give one just let go again.
+fn free_ports<const N: usize>() -> [u16; N] {
+    let held = [(); N].map(|()| TcpListener::bind("127.0.0.1:0").expect("a free port"));
+    held.map(|listener| listener.local_addr().expect("a free port").port())
+}
+
+/// The test's DNS server: a UDP socket and a TCP listener on one port of an
+/// address of this test's own, each bound before it is used. A number the
+/// kernel gives for one protocol is not known free for the other, so a
+/// port taken for TCP is tried again on another.
+async fn dns_server() -> (Arc<UdpSocket>, tokio::net::TcpListener) {
+    let address = loopback();
+    for _ in 0..100 {
+        let listener = tokio::net::TcpListener::bind((address, 0))
+            .await
+            .expect("the test is set up");
+        let port = listener.local_addr().expect("the test is set up").port();
+        if let Ok(socket) = UdpSocket::bind((address, port)).await {
+            return (Arc::new(socket), listener);
+        }
+    }
+    panic!("no port on {address} is free for both UDP and TCP");
 }
 
 fn pebble() -> String {
@@ -99,16 +117,47 @@ fn configure(directory: &Path, address: Ipv4Addr, acme: u16) -> std::path::PathB
     config
 }
 
-fn start_pebble(directory: &Path, acme: u16, dns: SocketAddr) -> Running {
+/// Pebble, listening, with the port it answers ACME on. Its ports are
+/// picked free and let go for it to take: one that another test took
+/// meanwhile ends it at once, and it is started again on others.
+async fn pebble_up(directory: &Path, dns: SocketAddr) -> (Running, u16) {
+    for _ in 0..10 {
+        let [acme, management, http, tls] = free_ports();
+        let mut pebble = start_pebble(directory, [acme, management, http, tls], dns);
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while pebble.exited().is_none() && std::time::Instant::now() < until {
+            if tokio::net::TcpStream::connect(("127.0.0.1", acme))
+                .await
+                .is_ok()
+            {
+                // A listener there may be another's: pebble, had it not
+                // bound its own, ends within this.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if pebble.exited().is_none() {
+                    return (pebble, acme);
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    panic!("pebble does not come up on free ports");
+}
+
+fn start_pebble(
+    directory: &Path,
+    [acme, management, http, tls]: [u16; 4],
+    dns: SocketAddr,
+) -> Running {
     let config = directory.join("pebble.json");
     let json = serde_json::json!({
         "pebble": {
             "listenAddress": format!("127.0.0.1:{acme}"),
-            "managementListenAddress": format!("127.0.0.1:{}", free_port()),
+            "managementListenAddress": format!("127.0.0.1:{management}"),
             "certificate": directory.join("tls.pem"),
             "privateKey": directory.join("tls-key.pem"),
-            "httpPort": free_port(),
-            "tlsPort": free_port(),
+            "httpPort": http,
+            "tlsPort": tls,
             "ocspResponderURL": "",
             "externalAccountBindingRequired": true,
             "externalAccountMACKeys": { KEY_ID: MAC },
@@ -233,9 +282,8 @@ async fn settled(certificates: &mut Certificates, id: &str, after: Option<i64>) 
 async fn an_acme_issuer_proves_names_over_dns_and_gets_and_renews_certificates() {
     let directory = tempfile::tempdir().unwrap();
     let root = authority(directory.path());
-    let acme = free_port();
-    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-    let _pebble = start_pebble(directory.path(), acme, socket.local_addr().unwrap());
+    let (socket, listener) = dns_server().await;
+    let (_pebble, acme) = pebble_up(directory.path(), socket.local_addr().unwrap()).await;
     let address = loopback();
     let config = configure(directory.path(), address, acme);
     let mut running = Running::start_with(
@@ -273,7 +321,12 @@ async fn an_acme_issuer_proves_names_over_dns_and_gets_and_renews_certificates()
         .try_into()
         .unwrap();
     let nodes_at = tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await;
-    let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+    let mut up = NodesClient::with_interceptor(
+        nodes_at,
+        NodeProof::new(Some(&key))
+            .expect("a key a call can carry")
+            .carry(),
+    );
     let dns = socket.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
@@ -295,9 +348,6 @@ async fn an_acme_issuer_proves_names_over_dns_and_gets_and_renews_certificates()
         }
     });
     let zones = ZoneClient::with_interceptor(api.clone(), proof.clone());
-    let listener = tokio::net::TcpListener::bind(socket.local_addr().expect("the test is set up"))
-        .await
-        .expect("the test is set up");
     tokio::spawn(answer_udp(socket, zones.clone()));
     tokio::spawn(answer_tcp(listener, zones));
 

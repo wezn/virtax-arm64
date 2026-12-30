@@ -29,6 +29,7 @@ async fn a_pin_whose_places_the_worker_does_not_say_is_told_coming_and_told_agai
     // Answered as a worker of a build before answers: as for a layer of
     // memory with no name, which has no places.
     let mut asked_any = false;
+    let mut opened = false;
     let pinned = loop {
         match worker.hear().await {
             talk_answer::Said::Asked(Asked {
@@ -42,6 +43,7 @@ async fn a_pin_whose_places_the_worker_does_not_say_is_told_coming_and_told_agai
                 worker.answer(question, to);
             }
             talk_answer::Said::Told(virtax_storage::Told { told: Some(told) }) => {
+                opened |= matches!(told, told::Told::Local(_));
                 if let Some(pinned) = pinned_of(&told) {
                     break pinned;
                 }
@@ -49,6 +51,13 @@ async fn a_pin_whose_places_the_worker_does_not_say_is_told_coming_and_told_agai
             said => panic!("{said:?}"),
         }
     };
+    // The Local the storage server tells as the link opens, heard on this
+    // link: told later, it would reach the next link and be taken there for
+    // the answer to the Local that follows the unpin, which that link would
+    // then end before the unpin is read.
+    if !opened {
+        let _ = worker.local().await;
+    }
     assert!(
         asked_any,
         "the layer's places are asked for any kind of layer"

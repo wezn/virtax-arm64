@@ -110,7 +110,11 @@ def _given(found: object, request: bytes, context: grpc.ServicerContext) -> byte
     raise TypeError(found)
 
 
-STREAMING = {"virtax.control.cluster.Cluster/Events", "virtax.control.cluster.Cluster/Leadership"}
+STREAMING = {
+    "virtax.control.cluster.Cluster/Events",
+    "virtax.control.cluster.Cluster/Leadership",
+    "virtax.control.inside.Inside/Logs",
+}
 
 
 @contextmanager

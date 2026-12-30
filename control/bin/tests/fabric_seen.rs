@@ -92,7 +92,12 @@ async fn controls(directory: &Path, count: usize) -> (Vec<Node>, Proof) {
             at: *at,
             running: Some(running),
             api,
-            up: NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry()),
+            up: NodesClient::with_interceptor(
+                nodes_at,
+                NodeProof::new(Some(&key))
+                    .expect("a key a call can carry")
+                    .carry(),
+            ),
         });
     }
     let proof = common::operator(&configs[0]).await;

@@ -311,7 +311,10 @@ impl Reach for Reached {
             span
         });
         let mut orders = match self.socket(&machine).await {
-            Ok(socket) => crate::vmm::orders_grpc(&socket),
+            Ok(socket) => {
+                crate::services::library::passed(&socket).await;
+                crate::vmm::orders_grpc(&socket)
+            }
             Err(status) => {
                 if let Some(span) = &span {
                     finish_grpc_span(span, status.code() as i32, Some(status.message()), true);

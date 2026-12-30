@@ -68,7 +68,7 @@ impl Login {
             pairing: pairing.pairing,
         };
         let access = unproven.access.clone();
-        let Some(paired) = interruptible(crate::again::asked_again(|| {
+        let Some(paired) = interruptible(crate::again::paired_again(|| {
             let mut asked = access.clone();
             let request = request.clone();
             async move { asked.paired(request).await }

@@ -487,3 +487,261 @@ fn a_page_is_unmapped_everywhere_before_it_is_copied_up() {
     removed(&control, vec![(frozen, mapping)]);
     forgotten(&control, [&layer]);
 }
+
+/// Whether a write of the page at `word` unmaps the page anywhere first: the test hook holds the next zap of a range
+/// holding the address, and the write waits for it while it is held.
+fn write_unmaps(word: *mut u64, value: u64) -> bool {
+    use crate::away::{hold_zap_flush, hook};
+    std::fs::write(hook("hold_zap_at"), format!("{}\n", word as usize))
+        .expect("the module watches this process's zaps");
+    std::fs::write(hook("hold_zap_flush"), "1\n").expect("the module holds the next zap");
+    let at = word as usize;
+    let writing = std::thread::spawn(move || {
+        // SAFETY: a word of a live, writable mapping, which outlives the thread.
+        unsafe { (at as *mut u64).write_volatile(value) };
+    });
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut unmapped = false;
+    while Instant::now() < until && !writing.is_finished() {
+        if hold_zap_flush() == 2 {
+            unmapped = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::fs::write(hook("hold_zap_flush"), "0\n").expect("the module lets the zap go");
+    writing.join().expect("the write is done");
+    std::fs::write(hook("hold_zap_at"), "0\n").expect("the module lets this process go");
+    unmapped
+}
+
+/// A region started from a point whose pages another region maps too (the machine the point was taken of, or another
+/// started from it): its write to a page it never mapped copies it up and unmaps nothing, as the page is mapped in no
+/// mapping of this region; its write to a page it read first unmaps that page first, as the copy-up's order asks.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_copy_up_unmaps_the_page_below_only_where_its_own_region_maps_it() {
+    crate::away::test_hooks();
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let (source, source_mapping) = mapped(&control, 16, &[], &format!("zap-source-{run}"));
+    for index in 0..16 {
+        source_mapping.write(index, 0x11);
+    }
+    let source = freeze(&control, &source);
+    let point = frozen_layer(&source);
+    for index in 0..16 {
+        assert_eq!(
+            source_mapping.page(index)[100],
+            0x11,
+            "the source maps the point's pages"
+        );
+    }
+    let (started, mapping) = mapped(
+        &control,
+        16,
+        std::slice::from_ref(&point),
+        &format!("zap-started-{run}"),
+    );
+    let word = |index: u64| {
+        mapping
+            .address()
+            .0
+            .wrapping_add((index * PAGE) as usize)
+            .cast::<u64>()
+    };
+    assert!(
+        !write_unmaps(word(3), 0x22),
+        "a write to a page this region never mapped unmaps nothing, though the source maps it"
+    );
+    assert_eq!(mapping.page(3)[0], 0x22);
+    assert_eq!(mapping.page(4)[100], 0x11, "a read maps the point's page");
+    assert!(
+        write_unmaps(word(4), 0x33),
+        "a write to a page this region read first unmaps it before it is copied up"
+    );
+    assert_eq!(mapping.page(4)[0], 0x33);
+    assert_eq!(
+        pages(&control.holds(&started.chain.own).unwrap().unwrap()),
+        vec![(3, 2)],
+        "both writes copied their page up"
+    );
+    assert_eq!(
+        source_mapping.page(3)[100],
+        0x11,
+        "the source still reads the point's page"
+    );
+    println!("virtax-try: a copy-up unmapped the page below only where its own region mapped it");
+    removed(&control, vec![(started, mapping), (source, source_mapping)]);
+    forgotten(&control, [&point]);
+}
+
+/// A second shared mapping of the same memory as `mapping`, as the storage server has of a machine's memory through the
+/// descriptor its vhost-user disk hands it: a disk read lands in the machine's pages through it. Unmapped by `unmap`.
+pub(crate) fn mapped_again(mapping: &crate::mapping::Mapping) -> crate::mapping::Address {
+    // SAFETY: a new shared mapping of the memory's descriptor, of its size, unmapped by `unmap`.
+    let again = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            mapping.size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            std::os::fd::AsRawFd::as_raw_fd(mapping.memory.file()),
+            0,
+        )
+    };
+    assert_ne!(
+        again,
+        libc::MAP_FAILED,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    crate::mapping::Address(again.cast())
+}
+
+pub(crate) fn unmap(again: crate::mapping::Address, mapping: &crate::mapping::Mapping) {
+    // SAFETY: a mapping made by `mapped_again` with this size, used no more.
+    unsafe { libc::munmap(again.0.cast(), mapping.size) };
+}
+
+/// Byte 100 of page `index` at `address` (where `Mapping::write` writes), read.
+fn byte_at(address: &crate::mapping::Address, index: u64) -> u8 {
+    // SAFETY: a byte of a live mapping of at least `index + 1` pages.
+    unsafe { address.0.add((index * PAGE) as usize + 100).read_volatile() }
+}
+
+/// Byte 100 of page `index` at `address` (where `Mapping::write` writes), written.
+fn write_byte_at(address: &crate::mapping::Address, index: u64, value: u8) {
+    // SAFETY: a byte of a live, writable mapping of at least `index + 1` pages.
+    unsafe {
+        address
+            .0
+            .add((index * PAGE) as usize + 100)
+            .write_volatile(value)
+    };
+}
+
+/// A write fault that copies a page up into the own layer before a freeze, and is held there while the freeze puts its
+/// new layer on top: its page is below once the fault ends, still mapped where the fault mapped it, read only once the
+/// freeze protects it. A write to that page through another mapping of the same memory then unmaps it there before it
+/// copies it up again, so the first mapping reads what was written through the other.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_copy_up_held_across_a_freeze_keeps_its_page_unmapped_before_a_write_through_another_mapping() {
+    crate::away::test_hooks();
+    const PAGES: u64 = 16;
+    const AT: u64 = 5;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let (region, mapping) = mapped(&control, PAGES, &[], &format!("held-across-{run}"));
+    for index in 0..PAGES {
+        mapping.write(index, 0x11);
+    }
+    let region = freeze(&control, &region);
+    let first_frozen = frozen_layer(&region);
+    let first = mapping.address();
+    assert_eq!(
+        byte_at(&first, AT),
+        0x11,
+        "the first mapping maps the frozen page"
+    );
+    let release = |name: &str| {
+        std::fs::write(crate::away::hook(name), "0\n").expect("the module lets its hook go");
+    };
+    std::fs::write(crate::away::hook("hold_copied"), "1\n")
+        .expect("the module holds the next copy-up");
+    let (region, copied, held) = std::thread::scope(|scope| {
+        let writing = scope.spawn(|| write_byte_at(&first, AT, 0x22));
+        let copied = held_within("hold_copied", Duration::from_secs(10));
+        std::fs::write(crate::away::hook("hold_freeze_faults"), "1\n")
+            .expect("the module holds the next freeze");
+        let freezing = scope.spawn(|| freeze(&control, &region));
+        let held = copied && held_within("hold_freeze_faults", Duration::from_secs(10));
+        release("hold_copied");
+        writing.join().expect("the copying write ends");
+        release("hold_freeze_faults");
+        (freezing.join().expect("the freeze ends"), copied, held)
+    });
+    assert!(
+        copied,
+        "the first mapping's write copied its page up and was held there"
+    );
+    assert!(
+        held,
+        "the freeze put its new layer on top while that copy-up was held"
+    );
+    assert_eq!(
+        byte_at(&first, AT),
+        0x22,
+        "the first mapping reads its write"
+    );
+    let again = mapped_again(&mapping);
+    write_byte_at(&again, AT, 0x33);
+    let (through_first, through_again) = (byte_at(&first, AT), byte_at(&again, AT));
+    unmap(again, &mapping);
+    assert_eq!(
+        (through_first, through_again),
+        (0x33, 0x33),
+        "a write through another mapping to the page copied up across the freeze reads back through both"
+    );
+    println!(
+        "virtax-try: a page copied up while a freeze put its layer on top is unmapped before a write through another mapping copies it up again"
+    );
+    let second_frozen = frozen_layer(&region);
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&first_frozen, &second_frozen]);
+}
+
+/// A page a read maps from the layer below, and a page the region's own layer held when it was frozen, are each
+/// unmapped where they are mapped before a write through another mapping of the same memory copies them up: the first
+/// mapping reads what the other wrote.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_page_read_or_frozen_under_one_mapping_is_unmapped_there_before_a_write_through_another() {
+    const PAGES: u64 = 16;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let (source, source_mapping) =
+        mapped(&control, PAGES, &[], &format!("read-under-source-{run}"));
+    for index in 0..PAGES {
+        source_mapping.write(index, 0x11);
+    }
+    let source = freeze(&control, &source);
+    let point = frozen_layer(&source);
+    let (region, mapping) = mapped(
+        &control,
+        PAGES,
+        std::slice::from_ref(&point),
+        &format!("read-under-{run}"),
+    );
+    let first = mapping.address();
+    let again = mapped_again(&mapping);
+    assert_eq!(byte_at(&first, 2), 0x11, "a read maps the point's page");
+    write_byte_at(&again, 2, 0x22);
+    let read_then_written = byte_at(&first, 2);
+    assert_eq!(byte_at(&first, 7), 0x11, "a read maps the point's page");
+    write_byte_at(&first, 9, 0x44);
+    let region = freeze(&control, &region);
+    let frozen = frozen_layer(&region);
+    write_byte_at(&again, 7, 0x33);
+    write_byte_at(&again, 9, 0x55);
+    let (read_frozen_written, own_frozen_written) = (byte_at(&first, 7), byte_at(&first, 9));
+    unmap(again, &mapping);
+    assert_eq!(
+        read_then_written, 0x22,
+        "a page read through one mapping reads a write through another"
+    );
+    assert_eq!(
+        read_frozen_written, 0x33,
+        "a page read through one mapping, then frozen under it, reads a write through another"
+    );
+    assert_eq!(
+        own_frozen_written, 0x55,
+        "an own page frozen under one mapping reads a write through another"
+    );
+    println!(
+        "virtax-try: pages read, or frozen, under one mapping read what another mapping wrote to them"
+    );
+    removed(&control, vec![(region, mapping), (source, source_mapping)]);
+    forgotten(&control, [&frozen, &point]);
+}

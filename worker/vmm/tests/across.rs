@@ -23,7 +23,7 @@ fn optional(name: &str) -> Option<String> {
 }
 
 async fn which(vm: &Vm) -> Result<String, String> {
-    let channel = virtax_vmm::call::channel(vm.connector());
+    let channel = virtax_vmm::call::channel(vm.connector(), vm.paused()).channel();
     let mut grpc = tonic::client::Grpc::new(channel);
     let asked = async {
         grpc.ready()
@@ -47,7 +47,7 @@ async fn which(vm: &Vm) -> Result<String, String> {
 }
 
 async fn replace(vm: &Vm, library: &str) -> Result<String, String> {
-    let channel = virtax_vmm::call::channel(vm.connector());
+    let channel = virtax_vmm::call::channel(vm.connector(), vm.paused()).channel();
     let mut grpc = tonic::client::Grpc::new(channel);
     let asked = async {
         grpc.ready()
@@ -73,7 +73,7 @@ async fn replace(vm: &Vm, library: &str) -> Result<String, String> {
 }
 
 async fn begin(vm: &Vm) -> Result<String, String> {
-    let channel = virtax_vmm::call::channel(vm.connector());
+    let channel = virtax_vmm::call::channel(vm.connector(), vm.paused()).channel();
     let mut grpc = tonic::client::Grpc::new(channel);
     let asked = async {
         grpc.ready()

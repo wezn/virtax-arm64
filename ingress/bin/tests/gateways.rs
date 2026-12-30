@@ -22,6 +22,12 @@ mod moving;
 #[path = "gateways/bench.rs"]
 mod bench;
 
+#[path = "gateways/ending.rs"]
+mod ending;
+
+#[path = "gateways/signing_in.rs"]
+mod signing_in;
+
 fn key(seed: u8) -> PrivateKey {
     PrivateKey::new(
         KeypairData::Ed25519(Ed25519Keypair::from_seed(&[seed; 32])),
@@ -65,6 +71,18 @@ fn own_address() -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(127, b, c, d.max(1)))
 }
 
+/// The signals of a hang-up and an interrupt, at their defaults in this
+/// process before it starts anything: a run under nohup, or as a background
+/// job, has them ignored, and what is started inherits that, so that a
+/// command could be hung up or interrupted by nothing.
+fn signals_at_their_defaults() {
+    for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+        // SAFETY: SIG_DFL is a disposition every one of these signals may
+        // have, and nothing in this process handles them.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+}
+
 struct Gateways {
     running: Running,
     _directory: tempfile::TempDir,
@@ -82,6 +100,7 @@ struct Gateways {
 
 impl Gateways {
     async fn start() -> Self {
+        signals_at_their_defaults();
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("inside");
         std::fs::create_dir(&root).unwrap();

@@ -9,7 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::forward;
 use super::inside::{
-    Exec, ExecFailed, Exited, JoinFailed, Signal, Size, Typed, WORKER_DOES_NOT_ANSWER, Written,
+    Exec, ExecFailed, Exited, Forgot, JoinFailed, Signal, Size, Typed, WORKER_DOES_NOT_ANSWER,
+    Written,
 };
 use super::scp::{self, Scp};
 use super::server::Signed;
@@ -30,6 +31,11 @@ const TYPED_AGAIN_PIECE: usize = 32 << 10;
 /// goes on with nothing typed again.
 const JOINED_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const SFTP_PIPE: usize = 256 * 1024;
+/// How long a session that ended waits for its command's call to take the
+/// hang-up.
+const HANGING_UP: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long init is given to answer that it forgot a command.
+const FORGETTING: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How soon a join that found nobody inside to answer is tried again.
 const AGAIN: std::time::Duration = std::time::Duration::from_millis(300);
@@ -137,13 +143,10 @@ impl Asking {
                 None
             }
             ChannelMsg::RequestShell { .. } => Some(Asked::Shell),
-            ChannelMsg::Exec { command, .. } => {
-                let command = String::from_utf8_lossy(&command).into_owned();
-                Some(match scp::parse(&command) {
-                    Some(scp) => Asked::Scp(scp),
-                    None => Asked::Command(command),
-                })
-            }
+            ChannelMsg::Exec { command, .. } => Some(match scp::parse(&command) {
+                Some(scp) => Asked::Scp(scp),
+                None => Asked::Command(String::from_utf8_lossy(&command).into_owned()),
+            }),
             ChannelMsg::RequestSubsystem { name, .. } => {
                 Subsystem::parse(&name).map(Asked::Subsystem)
             }
@@ -152,7 +155,14 @@ impl Asking {
     }
 }
 
-pub async fn run(mut channel: Channel<Msg>, signed: Signed, handle: Handle) {
+/// Serves a session the client opened, until it ends: when its client closes
+/// it, or when `ends`, the connection's end.
+pub async fn run(
+    mut channel: Channel<Msg>,
+    signed: Signed,
+    handle: Handle,
+    ends: CancellationToken,
+) {
     let mut asking = Asking::default();
     let asked = loop {
         match channel.wait().await {
@@ -200,7 +210,7 @@ pub async fn run(mut channel: Channel<Msg>, signed: Signed, handle: Handle) {
         }
         Asked::Shell | Asked::Command(_) => {
             if let Some(command) = started(&asked) {
-                exec(channel, signed, handle, asking, command).await;
+                exec(channel, signed, handle, asking, command, ends).await;
             }
         }
     }
@@ -260,9 +270,17 @@ async fn exec(
     handle: Handle,
     asking: Asking,
     command: Vec<String>,
+    ends: CancellationToken,
 ) {
-    let ends = CancellationToken::new();
     let _ending = ends.clone().drop_guard();
+    // What ends what the session started when the session ends: a shell's
+    // terminal is hung up; a command without one has its input ended, and
+    // goes on as it would once its input ends.
+    let hang_up = if asking.terminal.is_some() {
+        Typed::Signal(Signal::Hup)
+    } else {
+        Typed::End
+    };
     let mut env = asking.env;
     if let Some(terminal) = &asking.terminal {
         env.insert("TERM".to_owned(), terminal.name.clone());
@@ -304,6 +322,9 @@ async fn exec(
     );
     let (typing, typed) = mpsc::channel(TYPED_WAITING);
     let (first, inside) = mpsc::channel(TYPED_WAITING);
+    // The call that has the command now, whatever is still typed again into
+    // it: the hang-up goes through it.
+    let mut call = first.clone();
     let target = std::sync::Arc::new(Target::at(first));
     let mut written = match signed.init.exec(exec, inside).await {
         Ok(written) => written,
@@ -317,32 +338,45 @@ async fn exec(
             return;
         }
     };
-    let typing = tokio::spawn(type_in(reading, typing));
+    let typing = tokio::spawn(type_in(reading, typing, ends.clone()));
     let pumping = tokio::spawn(aim(typed, std::sync::Arc::clone(&target)));
     let id = writing.id();
     // How many bytes of what the command wrote the person has had: a join
     // goes on exactly after them.
     let mut had = 0u64;
+    // Whether the person was given how the command ended: init is told so
+    // then, and keeps nothing of it.
+    let mut told_end = false;
     let mut next: Option<Written> = None;
     let mut replaying: Option<tokio::task::JoinHandle<()>> = None;
+    let mut ended = false;
     loop {
         let said = match next.take() {
             Some(said) => Some(said),
-            None => written.recv().await,
+            None => tokio::select! {
+                biased;
+                () = ends.cancelled() => {
+                    ended = true;
+                    break;
+                }
+                said = written.recv() => said,
+            },
         };
         let broke = match said {
             None => false,
             Some(Written::Unavailable) => true,
             Some(Written::Output(bytes)) => {
                 had += bytes.len() as u64;
-                if writing.data_bytes(bytes).await.is_err() {
+                if !sent(&ends, writing.data_bytes(bytes)).await {
+                    ended = true;
                     break;
                 }
                 continue;
             }
             Some(Written::Errors(bytes)) => {
                 had += bytes.len() as u64;
-                if writing.extended_data_bytes(ERRORS, bytes).await.is_err() {
+                if !sent(&ends, writing.extended_data_bytes(ERRORS, bytes)).await {
+                    ended = true;
                     break;
                 }
                 continue;
@@ -355,34 +389,42 @@ async fn exec(
                 had += gone;
                 tracing::warn!(machine = %signed.machine, gone, "what a command wrote while its call was broken is not all kept");
                 let said = format!("{gone} bytes the command wrote meanwhile are gone\r\n");
-                if writing
-                    .extended_data_bytes(ERRORS, Bytes::from(said))
-                    .await
-                    .is_err()
+                if !sent(
+                    &ends,
+                    writing.extended_data_bytes(ERRORS, Bytes::from(said)),
+                )
+                .await
                 {
+                    ended = true;
                     break;
                 }
                 continue;
             }
             Some(Written::Exited(Exited::Code(code))) => {
-                let _ = writing
-                    .exit_status(u32::from_ne_bytes(code.to_ne_bytes()))
-                    .await;
+                told_end = sent(
+                    &ends,
+                    writing.exit_status(u32::from_ne_bytes(code.to_ne_bytes())),
+                )
+                .await;
                 break;
             }
             Some(Written::Exited(Exited::Signal(name))) => {
-                let _ = handle
-                    .exit_signal_request(id, sig(&name), false, String::new(), String::new())
-                    .await;
+                told_end = sent(
+                    &ends,
+                    handle.exit_signal_request(id, sig(&name), false, String::new(), String::new()),
+                )
+                .await;
                 break;
             }
             Some(Written::Taken) => {
-                let _ = writing
-                    .extended_data_bytes(
+                sent(
+                    &ends,
+                    writing.extended_data_bytes(
                         ERRORS,
                         Bytes::from_static(b"the command was taken up by another connection\r\n"),
-                    )
-                    .await;
+                    ),
+                )
+                .await;
                 break;
             }
         };
@@ -390,16 +432,27 @@ async fn exec(
             replaying.abort();
         }
         target.aim_at(None).await;
-        match rejoin(&signed, &name, had, &target).await {
-            Ok((again, first, replay)) => {
+        let joined = tokio::select! {
+            biased;
+            () = ends.cancelled() => {
+                hang_up_where_it_moved(&signed, &name, had, hang_up.clone()).await;
+                break;
+            }
+            joined = rejoin(&signed, &name, had, &target) => joined,
+        };
+        match joined {
+            Ok((again, first, replay, aim)) => {
                 written = again;
+                call = aim;
                 next = first;
                 replaying = Some(replay);
             }
             Err(why) => {
-                let _ = writing
-                    .extended_data_bytes(ERRORS, Bytes::from(not_joined(broke, &why)))
-                    .await;
+                sent(
+                    &ends,
+                    writing.extended_data_bytes(ERRORS, Bytes::from(not_joined(broke, &why))),
+                )
+                .await;
                 break;
             }
         }
@@ -409,7 +462,82 @@ async fn exec(
     if let Some(replaying) = replaying {
         replaying.abort();
     }
-    end(&writing, None).await;
+    target.aimed.lock().await.to = None;
+    drop(target);
+    if ended {
+        hang(call, written, hang_up).await;
+    } else {
+        drop(call);
+        drop(written);
+    }
+    // Bounded as every write here is: a session's end is said to a client
+    // that may be gone without a word.
+    let _ = tokio::time::timeout(HANGING_UP, end(&writing, None)).await;
+    if told_end {
+        forget(&signed, &name).await;
+    }
+}
+
+/// Tells init the person has had the end of the kept command `name`: it is
+/// forgotten in the machine at once, not kept its hour.
+async fn forget(signed: &Signed, name: &str) {
+    let forgot = tokio::time::timeout(FORGETTING, signed.init.forget(name)).await;
+    match forgot {
+        Ok(Forgot::Forgotten | Forgot::NoSuchExec | Forgot::Unknown) => {}
+        Ok(Forgot::Runs) => {
+            tracing::warn!(machine = %signed.machine, exec = name, "init says a command whose end it gave still runs; it keeps it its hour");
+        }
+        Ok(Forgot::Unreachable(why)) => {
+            tracing::info!(machine = %signed.machine, exec = name, %why, "init could not be told a command's end was had; it keeps it its hour");
+        }
+        Err(_) => {
+            tracing::info!(machine = %signed.machine, exec = name, "init did not answer forget in time; it keeps the command its hour");
+        }
+    }
+}
+
+/// Gives the call that has the command the hang-up, and ends what is typed
+/// into it after it; then holds the call, letting go of what the command
+/// writes, until it ends or [`HANGING_UP`] passes: a call let go at once
+/// would be cut before the hang-up is on its way, and to init a cut call is
+/// a caller gone, whose kept command runs on.
+async fn hang(to: mpsc::Sender<Typed>, mut written: mpsc::Receiver<Written>, hang_up: Typed) {
+    let until = tokio::time::Instant::now() + HANGING_UP;
+    if tokio::time::timeout_at(until, to.send(hang_up))
+        .await
+        .is_err()
+    {
+        tracing::info!("a command whose session ended took no hang-up");
+    }
+    drop(to);
+    while let Ok(Some(
+        Written::Output(_) | Written::Errors(_) | Written::Joined(_) | Written::Missed(_),
+    )) = tokio::time::timeout_at(until, written.recv()).await
+    {}
+}
+
+/// Hangs up a command whose session ended while its machine moved: joined
+/// where the machine lands only to be given the hang-up, never what the
+/// person typed, nor to hear what it writes.
+async fn hang_up_where_it_moved(signed: &Signed, name: &str, had: u64, hang_up: Typed) {
+    match join_again(signed, name, had).await {
+        Ok((written, to)) => hang(to, written, hang_up).await,
+        Err(why) => {
+            tracing::info!(machine = %signed.machine, exec = name, why, "a command whose session ended while its machine moved is not hung up");
+        }
+    }
+}
+
+/// Writes `write` to the person unless the session ends first: whether it
+/// was written. A client gone without a word leaves a write waiting at a
+/// window it never opens again, for good; only the session's end, its
+/// connection's keepalive gone unanswered among them, comes back from it.
+async fn sent<E>(ends: &CancellationToken, write: impl Future<Output = Result<(), E>>) -> bool {
+    tokio::select! {
+        biased;
+        () = ends.cancelled() => false,
+        written = write => written.is_ok(),
+    }
 }
 
 /// What a person is told when their command's call broke, or ended with no
@@ -568,9 +696,33 @@ async fn rejoin(
         mpsc::Receiver<Written>,
         Option<Written>,
         tokio::task::JoinHandle<()>,
+        mpsc::Sender<Typed>,
     ),
     String,
 > {
+    let (mut again, aim) = join_again(signed, name, had).await?;
+    let first = tokio::time::timeout(JOINED_WAIT, again.recv())
+        .await
+        .unwrap_or(None);
+    let (read, first) = match first {
+        Some(Written::Joined(read)) => (Some(read), None),
+        // An init before joins said what was read types again
+        // nothing.
+        other => (None, other),
+    };
+    let call = aim.clone();
+    let replay = tokio::spawn(type_again(std::sync::Arc::clone(target), aim, read));
+    tracing::info!(machine = %signed.machine, exec = name, "a command whose call broke is joined again");
+    Ok((again, first, replay, call))
+}
+
+/// Joins a command again where its machine is, after the `had` bytes the
+/// person has had, as [`rejoin`] says: the call, and where to type into it.
+async fn join_again(
+    signed: &Signed,
+    name: &str,
+    had: u64,
+) -> Result<(mpsc::Receiver<Written>, mpsc::Sender<Typed>), String> {
     let until = tokio::time::Instant::now() + super::server::LANDING;
     loop {
         let left = until.saturating_duration_since(tokio::time::Instant::now());
@@ -584,20 +736,7 @@ async fn rejoin(
         }
         let (aim, inside) = mpsc::channel(TYPED_WAITING);
         match signed.init.join(name, had, inside).await {
-            Ok(mut again) => {
-                let first = tokio::time::timeout(JOINED_WAIT, again.recv())
-                    .await
-                    .unwrap_or(None);
-                let (read, first) = match first {
-                    Some(Written::Joined(read)) => (Some(read), None),
-                    // An init before joins said what was read types again
-                    // nothing.
-                    other => (None, other),
-                };
-                let replay = tokio::spawn(type_again(std::sync::Arc::clone(target), aim, read));
-                tracing::info!(machine = %signed.machine, exec = name, "a command whose call broke is joined again");
-                return Ok((again, first, replay));
-            }
+            Ok(again) => return Ok((again, aim)),
             Err(JoinFailed::NoSuchExec(_)) => {
                 return Err(String::from("the command is no longer kept in the machine"));
             }
@@ -650,7 +789,14 @@ async fn type_again(target: std::sync::Arc<Target>, to: mpsc::Sender<Typed>, rea
     target.changed.send_modify(|changed| *changed += 1);
 }
 
-async fn type_in(mut reading: ChannelReadHalf, typing: mpsc::Sender<Typed>) {
+/// Passes on what the person gives the session until its client closes it,
+/// and then ends the session with `ends`.
+async fn type_in(
+    mut reading: ChannelReadHalf,
+    typing: mpsc::Sender<Typed>,
+    ends: CancellationToken,
+) {
+    let _ending = ends.drop_guard();
     while let Some(message) = reading.wait().await {
         let typed = match message {
             ChannelMsg::Data { data } => Typed::Chunk(data),

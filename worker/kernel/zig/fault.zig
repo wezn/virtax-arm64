@@ -16,8 +16,12 @@ const Copying = struct {
     current: ?*kernel.Page,
     zapped: bool = false,
 
-    pub fn before(copying: *Copying, original: *kernel.Page) void {
-        if (copying.current == null and !kernel.page.isMapped(original)) return;
+    /// The page below needs unmapping only where this region may map it:
+    /// the fault's own mapping has it, or a read fault of the region mapped
+    /// it, or a freeze left it there. Other regions that map it (machines
+    /// started from the same point) have it in mappings of their own.
+    pub fn before(copying: *Copying) void {
+        if (copying.current == null and !copying.region.mayMapBelow(copying.index)) return;
         copying.region.zap(copying.index, 1);
         copying.zapped = true;
     }
@@ -26,19 +30,29 @@ const Copying = struct {
 fn served(region: *Region, index: u64, fault: *kernel.VmFault, write: bool, current: ?*kernel.Page) Layer.Error!u32 {
     const chain = @atomicLoad(*Chain, &region.chain, .acquire);
     if (!write) {
-        const page = (try chain.below(index, chain.depth)) orelse kernel.page.zero();
+        if (try chain.top().lookup(index)) |page| return kernel.page.insert(fault, page, false);
+        const page = (try chain.below(index, chain.depth - 1)) orelse kernel.page.zero();
+        region.markMappedBelow(index);
         return kernel.page.insert(fault, page, false);
     }
     var copying = Copying{ .region = region, .index = index, .current = current };
     const own = try chain.owned(index, &copying);
     if (own.displaced != null) kernel.hooks.holdCopied();
     region.markWritten(index);
+    // The page displaced is mapped in this region only where the region may
+    // map it from below, or, for the zero page its own layer held, wherever
+    // the zero page is: a page below that only other regions map is mapped
+    // in none of this region's mappings. A page no layer has is mapped from
+    // below only by a read fault, which marks it first, so the mark alone
+    // says whether the zero page may be mapped in its place: the zero page
+    // mapped for other pages, of this region or of any other, is not.
     const stale = !copying.zapped and if (current) |mapped|
         mapped != own.page
     else if (own.displaced) |displaced|
-        kernel.page.isMapped(displaced)
+        region.mayMapBelow(index) or (own.held and kernel.page.isMapped(displaced))
     else
         false;
+    if (own.displaced != null) region.clearMappedBelow(index);
     if (stale) region.zap(index, 1);
     return kernel.page.insert(fault, own.page, true);
 }
@@ -104,6 +118,7 @@ fn around(memory: *Memory, region: *Region, offset: u64, index: u64, fault: *ker
         var located: u64 = 0;
         if (memory.locate(near, &located) != region or located != at) continue;
         const page = resident(chain, at) orelse continue;
+        if (kernel.store.get(chain.top().store, at) != page) region.markMappedBelow(at);
         _ = kernel.page.insertNear(fault, @as(i64, @intCast(at)) - @as(i64, @intCast(index)), page);
     }
 }

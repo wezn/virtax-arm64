@@ -27,6 +27,17 @@ service Nodes {
   // heard it since it began to lead: asked by a control node that does not
   // lead, to answer with. Never agreed.
   rpc Seen(SeenRequest) returns (SeenAnswer);
+  // How far the cluster has agreed, as the leader knows it while it is sure
+  // that it leads: everything agreed before this question is at or before
+  // that position. Asked of the leader by a control node that does not lead;
+  // a node that does not lead answers NoLeader. Never agreed.
+  rpc AgreedUpTo(AgreedUpToRequest) returns (AgreedUpToAnswer);
+}
+
+message AgreedUpToRequest {}
+
+message AgreedUpToAnswer {
+  uint64 at = 1;
 }
 
 message SeenRequest {}
@@ -137,6 +148,10 @@ message Usage {
   // How far each layer that was ordered pinned is on the worker's own disk,
   // as its storage server told it. A leader of rules 9 keeps it.
   repeated PinnedHere pinned = 21;
+  // On a worker that puts memory away: the bytes of its memory it lets its
+  // machines hold, the rest of the host its own. A leader of rules 14 keeps
+  // it.
+  optional uint64 memory_kept = 22;
 }
 
 message PinnedHere {
@@ -209,10 +224,4 @@ message KeyTooLong {
   string kind = 1;
   uint64 length = 2;
   uint64 most = 3;
-}
-
-// A join refused for its node's name: longer than a name in DNS may be.
-message NodeNameTooLong {
-  uint64 length = 1;
-  uint64 most = 2;
 }

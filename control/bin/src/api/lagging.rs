@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use prost::Message;
@@ -17,6 +18,8 @@ pub struct Lagging {
     pub leader: Mutex<State>,
     /// What others get agreed just before each change proposed here.
     pub crossing: Mutex<Crossing>,
+    /// How many times this node was asked to catch up with the leader.
+    pub caught_up: AtomicUsize,
 }
 
 pub type Crossing = Box<dyn FnMut(&mut State) + Send>;
@@ -27,6 +30,7 @@ impl Lagging {
             seen: Mutex::new(seen.into()),
             leader: Mutex::new(leader.into()),
             crossing: Mutex::new(Box::new(|_| {})),
+            caught_up: AtomicUsize::new(0),
         }
     }
 
@@ -40,6 +44,12 @@ impl Lagging {
 impl Agrees for Lagging {
     fn state(&self) -> Arc<State> {
         Arc::new(self.seen.lock().expect("seen").clone())
+    }
+
+    fn caught_up(&self) -> impl Future<Output = Result<(), Status>> + Send {
+        self.caught_up.fetch_add(1, Ordering::Relaxed);
+        *self.seen.lock().expect("seen") = self.leader.lock().expect("leader").clone();
+        async { Ok(()) }
     }
 
     fn propose<A: Message + Default + Send>(

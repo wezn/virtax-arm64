@@ -8,8 +8,11 @@ import "virtax/cluster/cluster.proto";
 service Hosted {
   // The machine on this worker that has the address; NoSuchCaller when none has.
   rpc WhoIs(WhoIsRequest) returns (Placed);
-  // One call to a guest service of a machine on this worker: the first message starts it,
-  // the rest carry what is said; NoSuchCaller when the machine is not on this worker.
+  // One call to a guest service of a machine on this worker: the first message starts it.
+  // Each chunk after it is one whole message of the request, and each chunk answered one of
+  // the answer; a call with no chunk said has no message, and an operation that takes one
+  // empty message is called with one chunk of no bytes. NoSuchCaller when the machine is not
+  // on this worker.
   rpc Call(stream HostedCallRequest) returns (stream HostedChunk);
 }
 

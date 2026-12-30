@@ -141,6 +141,17 @@ impl Connection {
         }
     }
 
+    /// Ends the connection as reset: what the host had not read is let go,
+    /// counted as taken, and both sides are woken to see it.
+    fn cut(&mut self) {
+        let unread = u32::try_from(self.incoming.len()).unwrap_or(u32::MAX);
+        self.consumed = self.consumed.wrapping_add(unread);
+        self.incoming = VecDeque::new();
+        self.outgoing.clear();
+        self.state = State::Reset;
+        self.wake();
+    }
+
     fn wake(&mut self) {
         self.wake_reader();
         self.wake_writer();
@@ -320,6 +331,21 @@ impl Connections {
                 connection.wake_writer();
                 self.owe(key, Op::Rst, 0);
             }
+            // A frame whose length is not what came with it is never taken
+            // in part: its connection ends, as the machine would count bytes
+            // the host never had.
+            (State::Established, Op::Rw)
+                if usize::try_from(header.len).ok() != Some(payload.len()) =>
+            {
+                tracing::debug!(
+                    ?key,
+                    said = header.len,
+                    came = payload.len(),
+                    "the machine sent a frame whose length is not what came with it: the connection is reset"
+                );
+                connection.cut();
+                self.owe(key, Op::Rst, 0);
+            }
             (State::Established, Op::Rw) => match connection.handle {
                 Handle::Held if connection.incoming.len() + payload.len() > ROOM => {
                     tracing::debug!(
@@ -328,12 +354,7 @@ impl Connections {
                         sent = payload.len(),
                         "the machine sent past the room the vmm said it has: the connection is reset"
                     );
-                    let unread = u32::try_from(connection.incoming.len()).unwrap_or(u32::MAX);
-                    connection.consumed = connection.consumed.wrapping_add(unread);
-                    connection.incoming = VecDeque::new();
-                    connection.outgoing.clear();
-                    connection.state = State::Reset;
-                    connection.wake();
+                    connection.cut();
                     self.owe(key, Op::Rst, 0);
                 }
                 Handle::Held => {
@@ -1124,6 +1145,26 @@ mod tests {
         };
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
         assert_eq!(sent(&mut connections), vec![(Op::Rst, 0, vec![])]);
+    }
+
+    /// A frame whose length is not what came with it, more or less, ends its
+    /// connection: none of it is taken, and the host's side is told it reset.
+    #[test]
+    fn a_frame_whose_length_is_not_what_came_with_it_resets_its_connection() {
+        for (said, came) in [(10, 4), (2, 4)] {
+            let mut connections = Connections::default();
+            let key = established(&mut connections);
+            connections.receive(&guest(key, Op::Rw, 0, said), &vec![7u8; came]);
+            assert_eq!(unread(&connections, key), 0, "none of it is taken");
+            let mut space = [0u8; 16];
+            let mut buffer = ReadBuf::new(&mut space);
+            let Poll::Ready(Err(error)) = connections.poll_read(key, &context(), &mut buffer)
+            else {
+                panic!("the host's side sees the connection ended: {said} said, {came} came");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+            assert_eq!(sent(&mut connections), vec![(Op::Rst, 0, vec![])]);
+        }
     }
 
     /// The guest's sender as Linux's: it sends at most the room the host

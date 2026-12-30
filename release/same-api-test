@@ -23,7 +23,9 @@ done
 sed -i 's/returns (\.virtax\.control\.cluster\.Totals);/returns (Totals);/' "$work/short/control/api/proto/virtax/control/cluster.proto"
 grep -q 'returns (Totals);' "$work/short/control/api/proto/virtax/control/cluster.proto"
 sed -i 's/^  Pinned pinned = 14;$/  Pinned pinned = 14;\n  string kept_by_the_test = 99;/' "$work/added/machine/proto/virtax/machine/model.proto"
-sed -i 's/^  Pinned pinned = 14;$/  Pinned pinned = 15;/' "$work/renumbered/machine/proto/virtax/machine/model.proto"
+# Renumbered to a number no field of Disk has: one it has (15 is lost's) makes the copy no .proto at all.
+sed -i 's/^  Pinned pinned = 14;$/  Pinned pinned = 98;/' "$work/renumbered/machine/proto/virtax/machine/model.proto"
+grep -q '^  Pinned pinned = 98;$' "$work/renumbered/machine/proto/virtax/machine/model.proto"
 
 same_api "$repo" "$work/same" >/dev/null || { echo "same-api-test: FAILED: a copy is said to be another API" >&2; exit 1; }
 same_api "$repo" "$work/short" >/dev/null || { echo "same-api-test: FAILED: a name written short is said to be another API" >&2; exit 1; }
@@ -41,7 +43,7 @@ if same_api "$repo" "$work/renumbered" >/dev/null 2>"$work/said"; then
     echo "same-api-test: FAILED: a field renumbered is said to be the same API" >&2
     exit 1
 fi
-grep -qF "field .virtax.machine.Disk.pinned = 15" "$work/said" && grep -qF "field .virtax.machine.Disk.pinned = 14" "$work/said" || {
+grep -qF "field .virtax.machine.Disk.pinned = 98" "$work/said" && grep -qF "field .virtax.machine.Disk.pinned = 14" "$work/said" || {
     echo "same-api-test: FAILED: the field renumbered is not named both ways:" >&2
     cat "$work/said" >&2
     exit 1

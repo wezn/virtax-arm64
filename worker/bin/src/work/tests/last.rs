@@ -13,6 +13,8 @@ mod unsaved;
 /// A worker a machine is moving to, with the machine expected and its regions
 /// known: what each test of a move's last starts from.
 struct Coming {
+    /// The machine moving here.
+    name: String,
     _directory: tempfile::TempDir,
     local: Arc<Local>,
     memory: FakeMemory,
@@ -47,6 +49,21 @@ async fn coming_networked(
     shape: impl FnOnce(&mut State),
     network: Option<Arc<Mutex<virtax_network::Network>>>,
 ) -> Coming {
+    coming_as("m", built, shape, network, false).await
+}
+
+/// As [`coming_networked`], for a machine named `name`: one no other test
+/// names, where what the test reads is kept by the machine's name for the
+/// whole process (its `waiting`). With `storage_outlives`, the stand-in
+/// storage server is not ended by the worker's stop: a worker started again
+/// over the same directory hears it, as one does a real one.
+async fn coming_as(
+    name: &str,
+    built: Option<vmm::AsBuilt>,
+    shape: impl FnOnce(&mut State),
+    network: Option<Arc<Mutex<virtax_network::Network>>>,
+    storage_outlives: bool,
+) -> Coming {
     let mut shape = Some(shape);
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
@@ -60,7 +77,7 @@ async fn coming_networked(
     want(
         &local,
         Want::Volume {
-            volume: "m.root".into(),
+            volume: format!("{name}.root").as_str().into(),
             size: 64 * MIB,
             over: Vec::new(),
         },
@@ -69,7 +86,7 @@ async fn coming_networked(
     want(
         &local,
         Want::Create {
-            machine: "m".into(),
+            machine: name.into(),
             shape: Shape {
                 cpus: 1,
                 memory: 64 * MIB,
@@ -83,7 +100,7 @@ async fn coming_networked(
             },
             disks: vec![Disk {
                 name: "root".into(),
-                volume: "m.root".into(),
+                volume: format!("{name}.root").as_str().into(),
             }],
             begin: None,
         },
@@ -91,18 +108,22 @@ async fn coming_networked(
     .await;
     local
         .change(|state| {
-            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+            if let Some(m) = state.machines.get_mut(&MachineId::from(name)) {
                 m.on = Some("worker-0".into());
                 m.wanted = Phase::Stopped;
             }
         })
         .unwrap();
     let stop = CancellationToken::new();
+    let serving_stop = match storage_outlives {
+        true => CancellationToken::new(),
+        false => stop.clone(),
+    };
     let here: Arc<Mutex<Here>> = Arc::default();
     let kept: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
     kept.lock()
         .unwrap()
-        .insert(String::from("m.moved"), vec![4, 2]);
+        .insert(format!("{name}.moved"), vec![4, 2]);
     let serving = {
         let storage = FakeStorage {
             cluster: local.clone(),
@@ -110,7 +131,7 @@ async fn coming_networked(
             here: here.clone(),
             lives: Arc::default(),
         };
-        let (at, stop) = (directory.path().join("link.sock"), stop.clone());
+        let (at, stop) = (directory.path().join("link.sock"), serving_stop.clone());
         tokio::spawn(async move {
             virtax_program::serve_unix(
                 tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
@@ -127,7 +148,7 @@ async fn coming_networked(
         .lock()
         .unwrap()
         .layers
-        .insert(MemoryLayerName::from("m.base"));
+        .insert(MemoryLayerName::from(format!("{name}.base").as_str()));
     let (peers, asked) = crate::peers::peers();
     let workers_at = directory.path().join("workers.sock");
     let workers_serving = {
@@ -167,15 +188,18 @@ async fn coming_networked(
     let worker = worker.with_steps(steps.clone());
     let shared = worker.shared();
     let working = tokio::spawn(worker.work(stop.clone()));
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    let tap = crate::taps::first("vx", name, "eth0");
     local
         .change(|state| {
-            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+            if let Some(m) = state.machines.get_mut(&MachineId::from(name)) {
                 m.moving = Some("worker-1".into());
                 m.regions = vec![Region {
                     at: 0,
                     size: 64 * MIB,
-                    layers: vec!["m.base".into(), "m.own".into()],
+                    layers: vec![
+                        format!("{name}.base").as_str().into(),
+                        format!("{name}.own").as_str().into(),
+                    ],
                 }];
             }
             if let Some(shape) = shape.take() {
@@ -199,7 +223,7 @@ async fn coming_networked(
             regions: Vec::new(),
             assets: false,
             attempt: String::new(),
-            machine: "m".into(),
+            machine: name.into(),
             from: "worker-0".into(),
             built,
         })
@@ -207,6 +231,7 @@ async fn coming_networked(
         .expect("a machine moving here is expected");
     let _ = (&tap, serving, workers_serving);
     Coming {
+        name: name.to_owned(),
         _directory: directory,
         local,
         memory,
@@ -221,8 +246,12 @@ async fn coming_networked(
 }
 
 fn page(at: u64, byte: u8) -> crate::proto::PageChunk {
+    page_of("m", at, byte)
+}
+
+fn page_of(machine: &str, at: u64, byte: u8) -> crate::proto::PageChunk {
     crate::proto::PageChunk {
-        machine: "m".into(),
+        machine: machine.into(),
         round: 0,
         at,
         data: vec![byte; 4096].into(),
@@ -235,9 +264,13 @@ fn page(at: u64, byte: u8) -> crate::proto::PageChunk {
 }
 
 fn last(state: &[u8], at: u64, byte: u8) -> Vec<crate::proto::LastChunk> {
+    last_of("m", state, at, byte)
+}
+
+fn last_of(machine: &str, state: &[u8], at: u64, byte: u8) -> Vec<crate::proto::LastChunk> {
     vec![
         crate::proto::LastChunk {
-            machine: "m".into(),
+            machine: machine.into(),
             state: state.to_vec(),
             at: 0,
             data: bytes::Bytes::new(),
@@ -245,7 +278,7 @@ fn last(state: &[u8], at: u64, byte: u8) -> Vec<crate::proto::LastChunk> {
             ..Default::default()
         },
         crate::proto::LastChunk {
-            machine: "m".into(),
+            machine: machine.into(),
             state: Vec::new(),
             at,
             data: vec![byte; 4096].into(),
@@ -286,11 +319,11 @@ impl Coming {
     /// Round 0 and the last: the pages at 0, the last page at 4096, the state.
     async fn sent(&mut self) -> u64 {
         self.client
-            .pages(tokio_stream::iter(vec![page(0, 0xab)]))
+            .pages(tokio_stream::iter(vec![page_of(&self.name, 0, 0xab)]))
             .await
             .expect("the pages are held");
         self.client
-            .last(tokio_stream::iter(last(&[9, 9], 4096, 0xcd)))
+            .last(tokio_stream::iter(last_of(&self.name, &[9, 9], 4096, 0xcd)))
             .await
             .expect("the last is taken")
             .into_inner()
@@ -312,6 +345,7 @@ impl Coming {
                         shape,
                         boot,
                         taken: Some(crate::state::Taken {
+                            of: None,
                             on: "worker-0".into(),
                             state: Saved(Vec::new()),
                             memory: vec![Region {
@@ -602,11 +636,15 @@ async fn a_called_off_attempt_that_is_no_longer_expected_leaves_the_newer_one() 
 #[tokio::test]
 async fn a_machine_whose_last_came_before_this_worker_started_again_is_never_started_from_its_disks()
  {
-    let mut coming = coming().await;
+    // A name of its own: what it waits for, the machine's `waiting`, is kept
+    // by the machine's name for the whole process, and other tests' "m" say
+    // the same words.
+    const NAME: &str = "m-last-before-restart";
+    let mut coming = coming_as(NAME, None, |_| {}, None, true).await;
     coming
         .local
         .change(|state| {
-            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+            if let Some(m) = state.machines.get_mut(&MachineId::from(NAME)) {
                 m.wanted = Phase::Running;
             }
         })
@@ -639,7 +677,7 @@ async fn a_machine_whose_last_came_before_this_worker_started_again_is_never_sta
     coming
         .local
         .change(|state| {
-            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+            if let Some(m) = state.machines.get_mut(&MachineId::from(NAME)) {
                 m.on = Some("worker-1".into());
                 m.moving = None;
                 m.from = None;
@@ -650,7 +688,7 @@ async fn a_machine_whose_last_came_before_this_worker_started_again_is_never_sta
     let said = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(why) =
-                crate::waiting::reason(&MachineId::from("m"), crate::waiting::Source::Worker)
+                crate::waiting::reason(&MachineId::from(NAME), crate::waiting::Source::Worker)
                 && why.contains("its memory did not come with it")
             {
                 return why;
@@ -992,7 +1030,7 @@ async fn a_machine_stopped_before_it_ran_here_leaves_nothing_of_its_coming() {
         })
         .unwrap();
     coming.sent().await;
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    let tap = crate::taps::first("vx", "m", "eth0");
     assert!(
         coming.processes.taps.lock().unwrap().contains(&tap),
         "the coming machine's tap is made"
@@ -1459,5 +1497,66 @@ async fn a_start_that_fails_after_the_last_was_taken_ends_its_window() {
             .await;
         }
     }
+    coming.end().await;
+}
+
+/// A machine that moved here runs on the device made for its net as it was
+/// expected: the one its vmm holds, the one this worker's table names for
+/// the net, and the one its address is pointed at; no other is made for it.
+#[tokio::test]
+async fn a_machine_moved_here_runs_on_the_device_made_for_it_as_it_was_expected() {
+    let mut coming = coming().await;
+    coming.sent().await;
+    coming.agreed(Phase::Running);
+    coming
+        .client
+        .run(crate::proto::RunRequest {
+            machine: "m".into(),
+            at: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("it runs");
+    coming.ran_from_its_last();
+    let named = coming.shared.parts.paths.taps.name("m", "eth0");
+    let held: Vec<Vec<String>> = coming
+        .processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .map(|(_, vmm)| vmm.0.lock().unwrap().held_taps.clone())
+        .filter(|taps| !taps.is_empty())
+        .collect();
+    assert_eq!(
+        held,
+        [vec![named.clone()]],
+        "its vmm holds the device named for its net"
+    );
+    assert_eq!(
+        coming
+            .processes
+            .taps
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        std::slice::from_ref(&named),
+        "that device alone is here"
+    );
+    assert_eq!(
+        coming
+            .processes
+            .taps_made
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "made once, as it was expected"
+    );
+    let pointed = crate::work::redirect::flips::tapped("worker-1", "m");
+    assert!(
+        pointed.iter().all(|tap| *tap == named),
+        "its address is pointed only at that device: {pointed:?}"
+    );
     coming.end().await;
 }

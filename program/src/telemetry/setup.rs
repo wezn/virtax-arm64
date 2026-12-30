@@ -124,8 +124,8 @@ fn virtax_log() -> String {
 // netlink_packet_route warns on every link dump when the kernel's IPv6 settings of
 // a link are longer than it knows, which newer kernels' are: silenced here, not
 // warned on every look at a link, unless the directives name it themselves. Only
-// the programs that read the host's links through it, the worker and the speaker,
-// are given it.
+// the programs that read the host's links through it, the worker, the speaker and
+// the ingress node (whose network it opens at every start), are given it.
 const NETLINK_QUIET: &str = "netlink_packet_route=error";
 
 // openraft says each try to reach a node it cannot, at WARN: its heartbeat,
@@ -141,7 +141,7 @@ const RAFT_TRIES_QUIET: [&str; 3] = [
 
 impl Service {
     const fn reads_links(self) -> bool {
-        matches!(self, Self::Worker | Self::Speaker)
+        matches!(self, Self::Worker | Self::Speaker | Self::Ingress)
     }
 
     const fn leads(self) -> bool {
@@ -487,7 +487,7 @@ mod tests {
     #[test]
     fn only_the_programs_that_read_the_host_s_links_quiet_netlink_s_warning() {
         use super::Service;
-        for service in [Service::Worker, Service::Speaker] {
+        for service in [Service::Worker, Service::Speaker, Service::Ingress] {
             let filter = super::log_filter("info", service).to_string();
             assert!(filter.contains("netlink_packet_route=error"), "{filter}");
         }
@@ -495,7 +495,6 @@ mod tests {
             Service::Control,
             Service::Storage,
             Service::Vmm,
-            Service::Ingress,
             Service::Console,
         ] {
             let filter = super::log_filter("info", service).to_string();

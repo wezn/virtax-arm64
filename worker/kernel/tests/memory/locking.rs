@@ -9,7 +9,7 @@ use virtax_machine::Bytes;
 
 use crate::abi::{self, Plain};
 use crate::away::{File, put_away};
-use crate::common::{Base, forgotten, freeze, frozen_layer, mapped, memory, own, removed};
+use crate::common::{Base, forgotten, frozen_layer, mapped, memory, own, removed};
 use crate::mapping::Address;
 
 const MIB: u64 = 1 << 20;
@@ -288,7 +288,9 @@ fn pages(shared: &Shared) {
 
 /// Lays bytes into a region no vmm has, read from a mapping of the faulting
 /// region whose pages are given back first, so that each copy from the
-/// caller faults there, while another thread freezes the region written to.
+/// caller faults there, while another thread freezes the region written to
+/// between its writes: a freeze asked during one is answered busy, and is
+/// asked again at once.
 fn write_from(shared: &Shared) {
     const SPAN: u64 = 256;
     let taken = Memory::take(&memory(&shared.memory))
@@ -306,7 +308,21 @@ fn write_from(shared: &Shared) {
             let mut current = target.clone();
             while !stop.load(Ordering::Acquire) && frozen.len() < 50 {
                 std::thread::sleep(Duration::from_millis(500));
-                current = freeze(&shared.control, &current);
+                let own = own();
+                let made = loop {
+                    match shared.control.freeze(&current.name, &own) {
+                        Err(busy) if busy.raw_os_error() == Some(libc::EBUSY) => {
+                            if stop.load(Ordering::Acquire) {
+                                break None;
+                            }
+                        }
+                        made => break Some(made),
+                    }
+                };
+                let Some(made) = made else { break };
+                current = made
+                    .expect("the test machine can do this")
+                    .expect("the region is frozen");
                 frozen.push(frozen_layer(&current));
             }
             frozen
@@ -330,6 +346,10 @@ fn write_from(shared: &Shared) {
         stop.store(true, Ordering::Release);
         freezer.join().expect("the freezer did not fail")
     });
+    println!(
+        "virtax-try: the region written was frozen {} times between its writes",
+        frozen.len()
+    );
     assert_eq!(
         shared
             .control
@@ -470,7 +490,7 @@ fn a_layers_runs_go_out_through_the_storage_device_while_the_same_process_faults
 
 #[test]
 #[ignore = "needs root and the host module loaded"]
-fn bytes_are_laid_from_a_faulting_regions_mapping_while_the_region_written_is_frozen_and_no_thread_is_stuck()
+fn bytes_are_laid_from_a_faulting_regions_mapping_while_the_region_written_is_frozen_between_writes_and_no_thread_is_stuck()
  {
     beside(Asker::WriteFrom, "write-from");
 }

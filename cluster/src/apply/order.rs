@@ -78,6 +78,17 @@ pub(super) fn its_worker(state: &State, reported: &proto::Reported) -> Result<()
     if placed.on.is_none() || placed.on.as_deref() == by || placed.moving.as_deref() == by {
         return Ok(());
     }
+    // From the fourteenth rules the worker a machine arrives from, which holds
+    // it still while the worker it went to takes it, says why it waits.
+    if crate::rules::fourteenth(state)
+        && matches!(reported.reported, Some(Reported::Waiting(_)))
+        && placed
+            .arriving
+            .as_ref()
+            .is_some_and(|arriving| Some(arriving.from.as_str()) == by)
+    {
+        return Ok(());
+    }
     Err(proto::NotItsWorker {
         machine: machine.clone(),
         node: reported.by.clone(),

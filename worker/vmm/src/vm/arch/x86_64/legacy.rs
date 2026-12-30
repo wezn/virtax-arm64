@@ -70,28 +70,47 @@ impl Device for Keyboard {
 pub const ACPI_TIMER_HZ: u128 = 3_579_545;
 const ACPI_TIMER_MASK: u128 = (1 << 24) - 1;
 
+/// The ACPI power-management timer an efi machine counts by: 24 bits at
+/// 3.579545 MHz, from what it had counted at `since`.
 pub struct AcpiTimer {
     since: Instant,
+    from: u32,
 }
 
 impl Default for AcpiTimer {
     fn default() -> Self {
         Self {
             since: Instant::now(),
+            from: 0,
         }
     }
 }
 
 impl AcpiTimer {
-    fn count(elapsed: Duration) -> u32 {
-        let ticks = elapsed.as_nanos() * ACPI_TIMER_HZ / 1_000_000_000;
+    /// What a timer that went on from `from` has counted `elapsed` later,
+    /// in its 24 bits.
+    fn counted(from: u32, elapsed: Duration) -> u32 {
+        let ticks = u128::from(from) + elapsed.as_nanos() * ACPI_TIMER_HZ / 1_000_000_000;
         u32::try_from(ticks & ACPI_TIMER_MASK).unwrap_or(0)
+    }
+
+    /// What the timer has counted now.
+    pub fn count(&self) -> u32 {
+        Self::counted(self.from, self.since.elapsed())
+    }
+
+    /// Goes on from `count`, as the state of the machine says it had
+    /// counted: it never starts again from nothing at a wake, a move or a
+    /// start from a point.
+    pub fn set_count(&mut self, count: u32) {
+        self.since = Instant::now();
+        self.from = u32::try_from(u128::from(count) & ACPI_TIMER_MASK).unwrap_or(0);
     }
 }
 
 impl Device for AcpiTimer {
     fn read(&mut self, offset: u64, data: &mut [u8]) {
-        let count = Self::count(self.since.elapsed()).to_le_bytes();
+        let count = self.count().to_le_bytes();
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
         for (index, byte) in data.iter_mut().enumerate() {
             *byte = start
@@ -136,6 +155,14 @@ impl Clock {
     pub fn index(&self) -> u8 {
         self.index
     }
+
+    /// What the machine set its real-time clock to: the CMOS clock takes no
+    /// setting, and reads the host's UTC.
+    pub fn setting(&self) -> i64 {
+        0
+    }
+
+    pub fn set_setting(&mut self, _setting: i64) {}
 
     pub fn set_index(&mut self, index: u8) {
         self.index = index;
@@ -195,13 +222,36 @@ mod tests {
 
     #[test]
     fn the_acpi_timer_counts_at_its_frequency_in_24_bits() {
-        assert_eq!(AcpiTimer::count(Duration::ZERO), 0);
-        assert_eq!(AcpiTimer::count(Duration::from_millis(1)), 3579);
-        assert_eq!(AcpiTimer::count(Duration::from_secs(1)), 3_579_545);
+        assert_eq!(AcpiTimer::counted(0, Duration::ZERO), 0);
+        assert_eq!(AcpiTimer::counted(0, Duration::from_millis(1)), 3579);
+        assert_eq!(AcpiTimer::counted(0, Duration::from_secs(1)), 3_579_545);
         assert_eq!(
-            AcpiTimer::count(Duration::from_secs(5)),
+            AcpiTimer::counted(0, Duration::from_secs(5)),
             u32::try_from((5 * ACPI_TIMER_HZ) & ACPI_TIMER_MASK).unwrap()
         );
+    }
+
+    #[test]
+    fn the_acpi_timer_goes_on_from_what_a_state_says_it_had_counted() {
+        assert_eq!(AcpiTimer::counted(1_000, Duration::from_millis(1)), 4_579);
+        assert_eq!(
+            AcpiTimer::counted(
+                u32::try_from(ACPI_TIMER_MASK).unwrap(),
+                Duration::from_millis(1)
+            ),
+            3_578,
+            "in its 24 bits"
+        );
+        let mut timer = AcpiTimer::default();
+        std::thread::sleep(Duration::from_millis(20));
+        timer.set_count(5_000_000);
+        let count = timer.count();
+        assert!(
+            (5_000_000..5_000_000 + 3_580 * 10).contains(&count),
+            "it counts on from the state's count, not from its build: {count}"
+        );
+        timer.set_count(u32::MAX);
+        assert!(timer.count() <= u32::try_from(ACPI_TIMER_MASK).unwrap());
     }
 
     #[test]

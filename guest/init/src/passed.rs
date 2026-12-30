@@ -34,8 +34,10 @@ pub enum Passed<M> {
 }
 
 /// Why a stream passed on failed, once it has; nothing when it ended where
-/// its sender ended it.
-pub struct Failed(oneshot::Receiver<Status>);
+/// its sender ended it. It also tells the passing on when the call it
+/// passes to has answered its end ([`failing`]): then nothing more of the
+/// stream is passed on.
+pub struct Failed(oneshot::Receiver<Status>, Option<oneshot::Sender<()>>);
 
 impl Failed {
     /// What the stream failed with, if it has failed by now: what a call
@@ -49,7 +51,10 @@ impl Failed {
 /// drop one), to `send`, the request of a call made with a FailingCodec.
 /// When `incoming` stops any other way than at its end, the call is sent
 /// Failed and what the stream failed with is in the returned `Failed`; the
-/// request is never ended.
+/// request is never ended. Once that call has answered its end (its answers
+/// read to their end through [`failing`]), its request is ended where it
+/// stands and nothing more of `incoming` is passed on: what a caller sends
+/// after its call is over never reaches the next call's connection.
 pub fn pass_on<T, U, S, F>(incoming: S, mut each: F, send: mpsc::Sender<Passed<U>>) -> Failed
 where
     S: Stream<Item = Result<T, Status>> + Send + 'static,
@@ -58,9 +63,28 @@ where
     U: Send + 'static,
 {
     let (fail, failed) = oneshot::channel();
+    let (over_told, mut over) = oneshot::channel::<()>();
     tokio::spawn(async move {
         let mut incoming = Box::pin(incoming);
-        while let Some(piece) = incoming.next().await {
+        // Listened to while the answers may still end: one dropped before
+        // their end (the caller gone) says nothing, and the stream goes on
+        // as before, to fail the next call where it fails.
+        let mut listening = true;
+        loop {
+            let piece = tokio::select! {
+                biased;
+                ended = &mut over, if listening => match ended {
+                    Ok(()) => return,
+                    Err(_) => {
+                        listening = false;
+                        continue;
+                    }
+                },
+                piece = incoming.next() => piece,
+            };
+            let Some(piece) = piece else {
+                return;
+            };
             match piece {
                 Ok(piece) => {
                     if let Some(passed) = each(piece)
@@ -78,7 +102,7 @@ where
             }
         }
     });
-    Failed(failed)
+    Failed(failed, Some(over_told))
 }
 
 /// What an operation whose stream failed answers: a caller that cancelled
@@ -101,6 +125,7 @@ where
     Failing {
         answers: Box::pin(answers),
         failed: Some(failed.0),
+        answered: failed.1,
         done: false,
     }
 }
@@ -108,6 +133,9 @@ where
 pub struct Failing<A> {
     answers: Pin<Box<dyn Stream<Item = Result<A, Status>> + Send>>,
     failed: Option<oneshot::Receiver<Status>>,
+    /// Told once the answers have ended, at their end or at an error: the
+    /// passing on then ends the request it passes to.
+    answered: Option<oneshot::Sender<()>>,
     done: bool,
 }
 
@@ -128,7 +156,15 @@ impl<A> Stream for Failing<A> {
                 Poll::Pending => {}
             }
         }
-        self.answers.as_mut().poll_next(cx)
+        let answer = self.answers.as_mut().poll_next(cx);
+        // An error is an end too: tonic sends it as the trailers and never
+        // asks for more.
+        if let Poll::Ready(None | Some(Err(_))) = answer
+            && let Some(answered) = self.answered.take()
+        {
+            let _ = answered.send(());
+        }
+        answer
     }
 }
 
@@ -218,6 +254,92 @@ fn caller_cancelled() -> Status {
     status
 }
 
+/// How long the rest of a request body its call let go is still read: what
+/// its caller sent before it learned that the call is over, which comes a
+/// round trip after it is. A caller whose input never ends is held this long
+/// at each hop, no more.
+const READ_TO_THE_END: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How much of it is read at most, in frames and in bytes: HTTP/2's budget
+/// is spent by many streams each leaving a frame or two unread, not by one
+/// that sends much, and one that does is let go as before (its reset tells
+/// its sender).
+const READ_AT_MOST_FRAMES: usize = 64;
+const READ_AT_MOST_BYTES: usize = 1 << 20;
+
+/// How many such bodies a process reads at once at most: past it, one is let
+/// go as before, which charges only the connection of whoever holds
+/// thousands of calls open that way.
+const READERS_AT_MOST: usize = 4096;
+
+static READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A place among [`READERS_AT_MOST`] readers of `readers`, given back when
+/// dropped; none when all are taken.
+struct Reader(&'static std::sync::atomic::AtomicUsize);
+
+impl Reader {
+    fn of(readers: &'static std::sync::atomic::AtomicUsize, most: usize) -> Option<Self> {
+        readers
+            .try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |reading| (reading < most).then_some(reading + 1),
+            )
+            .ok()
+            .map(|_| Self(readers))
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Reads `rest` on, letting what it carries go, until its end, a failure,
+/// [`READ_AT_MOST_FRAMES`] or [`READ_AT_MOST_BYTES`]: how many frames it read.
+async fn read_on<B>(mut rest: B) -> usize
+where
+    B: http_body::Body<Data = Bytes> + Unpin,
+{
+    let (mut frames, mut bytes) = (0, 0);
+    while frames < READ_AT_MOST_FRAMES && bytes < READ_AT_MOST_BYTES {
+        let Some(Ok(frame)) =
+            std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut rest), cx)).await
+        else {
+            break;
+        };
+        frames += 1;
+        bytes += frame.data_ref().map_or(0, Bytes::len);
+    }
+    frames
+}
+
+/// A request body its call lets go before its end is still read to it, and
+/// what it carries let go, within [`READ_TO_THE_END`] and the bounds above:
+/// HTTP/2 charges a frame of a stream nobody reads to the connection that all
+/// the calls after it share, and ends that connection once enough of them
+/// are left unread (public 3096).
+impl Drop for Uncancelled {
+    fn drop(&mut self) {
+        if http_body::Body::is_end_stream(&self.0) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Some(reader) = Reader::of(&READERS, READERS_AT_MOST) else {
+            return;
+        };
+        let rest = std::mem::replace(&mut self.0, tonic::body::Body::empty());
+        runtime.spawn(async move {
+            let _ = tokio::time::timeout(READ_TO_THE_END, read_on(rest)).await;
+            drop(reader);
+        });
+    }
+}
+
 impl http_body::Body for Uncancelled {
     type Data = Bytes;
     type Error = Status;
@@ -255,6 +377,68 @@ mod tests {
     use virtax_init_proto::files::{Chunk, Entry, WriteRequest};
 
     use super::*;
+
+    /// A body of `count` frames of `size` bytes, then its end.
+    struct Frames {
+        count: usize,
+        size: usize,
+    }
+
+    impl http_body::Body for Frames {
+        type Data = Bytes;
+        type Error = Status;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+            if self.count == 0 {
+                return Poll::Ready(None);
+            }
+            self.count -= 1;
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from(vec![0; self.size])))))
+        }
+    }
+
+    /// A body let go is read on to its end, but no further than its frames
+    /// and its bytes allow: a sender that keeps sending is let go as before.
+    #[tokio::test]
+    async fn a_body_let_go_is_read_on_within_its_frames_and_bytes() {
+        assert_eq!(read_on(Frames { count: 3, size: 9 }).await, 3, "to its end");
+        assert_eq!(
+            read_on(Frames {
+                count: 1000,
+                size: 9
+            })
+            .await,
+            READ_AT_MOST_FRAMES,
+            "no more frames than that"
+        );
+        assert_eq!(
+            read_on(Frames {
+                count: 1000,
+                size: 512 << 10
+            })
+            .await,
+            2,
+            "no more bytes than that"
+        );
+    }
+
+    /// Past the bound on readers no reader is had, and one let go gives its
+    /// place back.
+    #[test]
+    fn past_the_bound_no_body_is_read_on() {
+        static READING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let first = Reader::of(&READING, 2).expect("a first place");
+        let _second = Reader::of(&READING, 2).expect("a second place");
+        assert!(Reader::of(&READING, 2).is_none(), "the bound holds");
+        drop(first);
+        assert!(
+            Reader::of(&READING, 2).is_some(),
+            "a place given back is had again"
+        );
+    }
 
     /// A Files whose write notes how its stream ended: whole or failed.
     #[derive(Clone, Default)]
@@ -473,5 +657,83 @@ mod tests {
             Some(tonic::Code::OutOfRange),
             "what the stream failed with is kept for its caller"
         );
+    }
+
+    /// A caller's stream that never ends, and the next call's request it is
+    /// passed on to.
+    fn passing_on() -> (
+        mpsc::Sender<Result<u32, Status>>,
+        mpsc::Receiver<Passed<u32>>,
+        Failed,
+    ) {
+        let (caller, incoming) = mpsc::channel(16);
+        let (send, receive) = mpsc::channel(16);
+        let failed = pass_on(
+            tokio_stream::wrappers::ReceiverStream::new(incoming),
+            Some,
+            send,
+        );
+        (caller, receive, failed)
+    }
+
+    /// Once the call a stream is passed on to has answered its end, its
+    /// request is ended, and what the caller sends after that never reaches
+    /// it: the caller's late input stays off the next call's connection.
+    #[tokio::test]
+    async fn a_stream_passed_on_ends_once_the_call_it_goes_to_has_answered_its_end() {
+        let (caller, mut next, failed) = passing_on();
+        caller.send(Ok(1)).await.expect("sent");
+        assert!(matches!(next.recv().await, Some(Passed::Message(1))));
+        let answers: Vec<_> = failing(tokio_stream::iter([Ok::<_, Status>(())]), failed)
+            .collect()
+            .await;
+        assert_eq!(answers.len(), 1, "answered whole");
+        let _ = caller.send(Ok(2)).await;
+        let ended = tokio::time::timeout(Duration::from_secs(5), next.recv())
+            .await
+            .expect("the next call's request ends");
+        assert!(ended.is_none(), "nothing sent after the end is passed on");
+    }
+
+    /// An answer that is an error is the call's end too: tonic sends it as
+    /// the trailers and never asks the answers for more, so the stream is
+    /// ended there, and what the caller sends after is not passed on.
+    #[tokio::test]
+    async fn a_stream_passed_on_ends_once_the_call_it_goes_to_has_answered_an_error() {
+        let (caller, mut next, failed) = passing_on();
+        caller.send(Ok(1)).await.expect("sent");
+        assert!(matches!(next.recv().await, Some(Passed::Message(1))));
+        let mut answers = failing(
+            tokio_stream::iter([Err::<(), _>(Status::unavailable("the tunnel broke"))]),
+            failed,
+        );
+        assert!(
+            matches!(answers.next().await, Some(Err(_))),
+            "the error is answered"
+        );
+        drop(answers);
+        let _ = caller.send(Ok(2)).await;
+        let ended = tokio::time::timeout(Duration::from_secs(5), next.recv())
+            .await
+            .expect("the next call's request ends");
+        assert!(ended.is_none(), "nothing sent after the error is passed on");
+    }
+
+    /// Answers let go before their end (the caller gone) end nothing: the
+    /// stream is passed on as before, and its failure fails the next call.
+    #[tokio::test]
+    async fn answers_let_go_before_their_end_leave_the_stream_passed_on_as_before() {
+        let (caller, mut next, failed) = passing_on();
+        drop(failing(
+            tokio_stream::pending::<Result<(), Status>>(),
+            failed,
+        ));
+        caller.send(Ok(3)).await.expect("sent");
+        assert!(matches!(next.recv().await, Some(Passed::Message(3))));
+        caller
+            .send(Err(Status::aborted("the caller is gone")))
+            .await
+            .expect("sent");
+        assert!(matches!(next.recv().await, Some(Passed::Failed)));
     }
 }

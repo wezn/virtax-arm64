@@ -78,6 +78,12 @@ fn knock(tap: &str, broadcast: &str) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds a machine ahead with KVM and a tap of the host: needs root, KVM, the tap VIRTAX_TRY_TAP and its subnet's broadcast address VIRTAX_TRY_TAP_BROADCAST"]
 async fn a_vmm_built_ahead_writes_nothing_into_the_machine_s_memory() {
+    if !crate::lacking::vhost_net() {
+        return;
+    }
+    let Some(tap) = crate::lacking::given("VIRTAX_TRY_TAP") else {
+        return;
+    };
     virtax_program::logs();
     let directory = tempfile::tempdir().expect("a directory is made");
     let disk = directory.path().join("boot.img");
@@ -87,7 +93,6 @@ async fn a_vmm_built_ahead_writes_nothing_into_the_machine_s_memory() {
         file.write_all_at(&page(index), index * PAGE)
             .expect("the pattern is written");
     }
-    let tap = wanted("VIRTAX_TRY_TAP");
     virtio::tap::hold(&tap).expect("the tap is held, as it is for a machine on its way");
     let boot = BlockName::from("boot");
     let net = NetName::from("eth0");

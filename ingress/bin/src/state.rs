@@ -236,6 +236,10 @@ pub struct Machine {
     /// The phase the cluster wants it in; as it is, unless said.
     #[serde(default, deserialize_with = "wanted_phase")]
     pub wanted: Option<Phase>,
+    /// What the machine waits on, as the cluster's record says it: among
+    /// them, why a wake failed and is tried again.
+    #[serde(default)]
+    pub waiting: Option<String>,
     #[serde(default)]
     pub nets: Vec<Net>,
 }
@@ -538,6 +542,10 @@ pub struct View {
     /// answered in the order of their keys, not in the order they were set.
     #[serde(default)]
     pub keyed: bool,
+    /// The cluster applies rules 14 or later: an API connection copied to a
+    /// control node opens with a header naming its caller, vouched for.
+    #[serde(default, rename = "carries-callers")]
+    pub carries_callers: bool,
     #[serde(skip)]
     pub names: Names,
 }

@@ -51,6 +51,18 @@ const CALLERS: Block = Block {
     mask: [255, 255, 255, 0],
 };
 
+/// A machine of the cluster, at an address of the machines' block the
+/// config gives (10.192.0.0/10), and a port whose from is that address alone.
+const A_MACHINE: Address = [10, 192, 0, 9];
+const MACHINES_PORT: u16 = 2424;
+const THE_MACHINE: Block = Block {
+    address: A_MACHINE,
+    mask: [255, 255, 255, 255],
+};
+
+/// A port the ingress node itself answers, no public port.
+const ITS_OWN_PORT: u16 = 22;
+
 const UNTOUCHED: Trace = Trace {
     action: u32::MAX,
     ifindex: u32::MAX,
@@ -77,7 +89,7 @@ impl Program {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Transport {
     Tcp,
     Udp { checksummed: bool },
@@ -239,6 +251,18 @@ impl Kernel {
             (GUARDED_PORT, protocol::UDP, MACHINE, Some(&[CALLERS][..])),
             (OPEN_PORT, protocol::TCP, MACHINE, None),
             (CLOSED_PORT, protocol::TCP, MACHINE, Some(&[][..])),
+            (
+                MACHINES_PORT,
+                protocol::TCP,
+                MACHINE,
+                Some(&[THE_MACHINE][..]),
+            ),
+            (
+                MACHINES_PORT,
+                protocol::UDP,
+                MACHINE,
+                Some(&[THE_MACHINE][..]),
+            ),
             (LOCAL_PORT, protocol::TCP, LOCAL_MACHINE, None),
             (SAME_TARGET_PORT, protocol::TCP, MACHINE, None),
         ] {
@@ -246,6 +270,15 @@ impl Kernel {
                 .insert(&key(PUBLIC, port, transport), &public(to, from), 0)
                 .expect("public port");
         }
+    }
+
+    /// The programs told they are a single node's ingress node's.
+    fn single_node(&mut self) {
+        let mut config: Config = self.array(names::CONFIG).get(&0, 0).expect("config");
+        config.flags |= flags::SINGLE_NODE;
+        self.array(names::CONFIG)
+            .set(0, &config, 0)
+            .expect("config");
     }
 
     fn hash<K: Pod, V: Pod>(&mut self, name: &str) -> HashMap<&mut MapData, K, V> {
@@ -568,6 +601,83 @@ fn a_port_with_no_from_is_open_to_everyone() {
         destination: (MACHINE, MACHINE_PORT),
     };
     assert_carries(&run.packet, Transport::Tcp, &ends);
+}
+
+/// An entry of from inside the machines' block lets in a machine's call that
+/// a worker handed across, its frame the machine's own, and no packet from
+/// outside bearing that address: a frame from any other sender is no
+/// machine's.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn an_entry_inside_the_machines_block_lets_in_a_machine_alone() {
+    let mut kernel = Kernel::new();
+    kernel.single_node();
+    for transport in [Transport::Tcp, Transport::Udp { checksummed: true }] {
+        let mut called = inward(transport, A_MACHINE, MACHINES_PORT);
+        let run = kernel.at_the_edge(&called);
+        assert_eq!(run.action, DROPPED, "from outside, {transport:?}");
+        assert_eq!(run.trace.reason, reason::BLOCKED);
+        called[6..12].copy_from_slice(&hardware(A_MACHINE));
+        let run = kernel.at_the_edge(&called);
+        assert_wrapped_to_the_worker(&run);
+    }
+}
+
+/// The programs of a node of several nodes let nothing in by an entry
+/// inside the machines' block, should one ever reach them, in any frame: a
+/// machine's call arrives there under its worker's address.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn of_several_nodes_an_entry_inside_the_machines_block_lets_nothing_in() {
+    let mut kernel = Kernel::new();
+    let mut called = inward(Transport::Tcp, A_MACHINE, MACHINES_PORT);
+    for sender in [CALLER_HARDWARE, hardware(A_MACHINE)] {
+        called[6..12].copy_from_slice(&sender);
+        let run = kernel.at_the_edge(&called);
+        assert_eq!(run.action, DROPPED);
+        assert_eq!(run.trace.reason, reason::BLOCKED);
+    }
+}
+
+/// On a cluster of several nodes nothing from outside bears the very
+/// address of one of its machines rightly: dropped, counted with its
+/// reason, at a port that lets everyone in, at one whose from names others,
+/// and at one this node answers itself, in any frame. An address of the
+/// machines' block that no machine has is a caller's like any.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn of_several_nodes_a_machines_own_address_from_outside_is_dropped_whatever_from_says() {
+    let mut kernel = Kernel::new();
+    for machine in [MACHINE, LOCAL_MACHINE] {
+        for port in [OPEN_PORT, GUARDED_PORT, ITS_OWN_PORT] {
+            let mut called = inward(Transport::Tcp, machine, port);
+            for sender in [CALLER_HARDWARE, hardware(machine)] {
+                called[6..12].copy_from_slice(&sender);
+                let run = kernel.at_the_edge(&called);
+                assert_eq!(run.action, DROPPED, "{machine:?} at {port}");
+                assert_eq!(run.trace.reason, reason::MACHINES_ADDRESS_FROM_OUTSIDE);
+            }
+        }
+    }
+    let run = kernel.at_the_edge(&inward(Transport::Tcp, A_MACHINE, OPEN_PORT));
+    assert_wrapped_to_the_worker(&run);
+}
+
+/// On a single node a machine's call comes across from the worker in its
+/// own frame, and is carried as any call; its address in any other frame is
+/// from outside, and dropped.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn on_a_single_node_a_machines_own_address_is_taken_only_in_its_own_frame() {
+    let mut kernel = Kernel::new();
+    kernel.single_node();
+    let mut called = inward(Transport::Tcp, LOCAL_MACHINE, OPEN_PORT);
+    let run = kernel.at_the_edge(&called);
+    assert_eq!(run.action, DROPPED);
+    assert_eq!(run.trace.reason, reason::MACHINES_ADDRESS_FROM_OUTSIDE);
+    called[6..12].copy_from_slice(&hardware(LOCAL_MACHINE));
+    let run = kernel.at_the_edge(&called);
+    assert_wrapped_to_the_worker(&run);
 }
 
 #[test]

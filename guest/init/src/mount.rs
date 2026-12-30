@@ -66,6 +66,36 @@ impl Context {
         Ok(self)
     }
 
+    /// The context of the file system that the mount `mounted` is of, to be
+    /// configured again through that very descriptor.
+    pub fn pick(mounted: BorrowedFd<'_>) -> io::Result<Self> {
+        // SAFETY: fspick takes an open descriptor, an empty C string and flags.
+        let context = unsafe {
+            libc::syscall(
+                libc::SYS_fspick,
+                mounted.as_raw_fd(),
+                c"".as_ptr(),
+                libc::FSPICK_EMPTY_PATH | libc::FSPICK_CLOEXEC,
+            )
+        };
+        descriptor(context).map(Self)
+    }
+
+    /// Applies to the file system what was set since [`Self::pick`].
+    pub fn reconfigure(&self) -> io::Result<()> {
+        // SAFETY: FSCONFIG_CMD_RECONFIGURE takes no key or value.
+        done(unsafe {
+            libc::syscall(
+                libc::SYS_fsconfig,
+                self.0.as_raw_fd(),
+                libc::FSCONFIG_CMD_RECONFIGURE,
+                std::ptr::null::<libc::c_char>(),
+                std::ptr::null::<c_void>(),
+                0,
+            )
+        })
+    }
+
     pub fn mount(&self, attributes: u64) -> io::Result<OwnedFd> {
         // SAFETY: FSCONFIG_CMD_CREATE takes no key or value.
         done(unsafe {
@@ -103,6 +133,23 @@ pub fn attach(mount: BorrowedFd<'_>, at: &CStr) -> io::Result<()> {
             c"".as_ptr(),
             libc::AT_FDCWD,
             at.as_ptr(),
+            libc::MOVE_MOUNT_F_EMPTY_PATH,
+        )
+    })
+}
+
+/// Attaches the detached mount at `name` in the open directory `holding`, a
+/// link at the name not followed.
+pub fn attach_at(mount: BorrowedFd<'_>, holding: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
+    // SAFETY: move_mount takes the detached mount by descriptor, an open directory and a C
+    // string name in it.
+    done(unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            mount.as_raw_fd(),
+            c"".as_ptr(),
+            holding.as_raw_fd(),
+            name.as_ptr(),
             libc::MOVE_MOUNT_F_EMPTY_PATH,
         )
     })

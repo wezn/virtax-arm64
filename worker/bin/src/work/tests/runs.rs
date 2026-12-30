@@ -256,3 +256,38 @@ async fn a_guest_whose_pause_answer_is_lost_too_is_still_never_promised() {
     assert!(!runs_here::promised(&bench.runs, &id));
     bench.end().await;
 }
+
+/// As the record has it from the fourteenth rules, the cluster here takes
+/// why a machine waits from the worker it arrives from, which holds it still,
+/// and below them turns it down: the worker the machine is on reports it.
+#[tokio::test]
+async fn from_the_fourteenth_rules_the_worker_a_machine_arrives_from_says_why_it_waits() {
+    let bench = Bench::new().await;
+    bench.create("runs-waits", "10.64.0.4").await;
+    want(&bench.local, phase_of("runs-waits", Phase::Running)).await;
+    bench
+        .local
+        .change(|state| {
+            let m = state
+                .machines
+                .get_mut(&MachineId::from("runs-waits"))
+                .unwrap();
+            m.on = Some("worker-9".into());
+            m.arriving = Some(bench.local.node().clone());
+        })
+        .unwrap();
+    let waits = || Change::Waiting {
+        machine: MachineId::from("runs-waits"),
+        why: Some(String::from("held still")),
+    };
+    let refused = bench.local.decide(waits()).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|why| why.contains("its worker reports it")),
+        "{refused:?}"
+    );
+    bench.local.at_the_fourteenth_rules();
+    assert_eq!(bench.local.decide(waits()).await, Ok(()));
+    bench.end().await;
+}

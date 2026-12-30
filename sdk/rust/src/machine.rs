@@ -260,13 +260,16 @@ impl Doing {
     }
 }
 
-/// How far a machine can be grown while it runs: a limit on its processors, its memory, or both.
+/// How far a machine can be grown while it runs: a limit on its processors, its memory, or both. Without it, or for
+/// whichever of the two it leaves out, the machine cannot be grown past what it starts with: the room to grow is set
+/// aside when the machine's guest first boots, and a machine made from a point carries the room of the machine the
+/// point was taken of. So the limit is given when a machine is first made from a disk or an image, and not later.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Most {
-    /// The most processors; any number the worker has when not given.
+    /// The most processors; as many as it starts with when not given.
     pub cpus: Option<u32>,
-    /// The most memory; whatever the worker can give when not given.
+    /// The most memory; as much as it starts with when not given.
     pub memory: Option<Bytes>,
 }
 
@@ -330,7 +333,7 @@ pub struct Size {
     pub cpus: u32,
     /// Memory.
     pub memory: Bytes,
-    /// How far it may be grown while it runs; as far as its worker allows when not given.
+    /// How far it may be grown while it runs; not past what it starts with when not given ([`Most`]).
     pub most: Option<Most>,
 }
 

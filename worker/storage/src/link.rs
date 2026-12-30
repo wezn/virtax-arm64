@@ -68,7 +68,7 @@ struct Said {
     spoken: BTreeSet<VolumeName>,
     /// The volumes not served here, each with its live layer: told on every
     /// link until the volume is dropped.
-    behind: BTreeMap<VolumeName, LayerName>,
+    behind: BTreeMap<VolumeName, (LayerName, Option<String>)>,
     failed: Vec<crate::TellFailed>,
     sizes: Option<crate::TellSizes>,
 }
@@ -185,8 +185,9 @@ impl Said {
                     .or_default()
                     .extend(segments.iter().cloned());
             }
-            Told::Behind { volume, live } => {
-                self.behind.insert(volume.clone(), live.clone());
+            Told::Behind { volume, live, why } => {
+                self.behind
+                    .insert(volume.clone(), (live.clone(), why.clone()));
             }
             Told::Pinned { of, whole, lacks } => {
                 self.pinned.insert(of.clone(), (*whole, *lacks));
@@ -247,10 +248,15 @@ impl Said {
                 (!self.unheard_deleted.is_empty())
                     .then(|| Told::Deleted(self.unheard_deleted.clone())),
             )
-            .chain(self.behind.iter().map(|(volume, live)| Told::Behind {
-                volume: volume.clone(),
-                live: live.clone(),
-            }));
+            .chain(
+                self.behind
+                    .iter()
+                    .map(|(volume, (live, why))| Told::Behind {
+                        volume: volume.clone(),
+                        live: live.clone(),
+                        why: why.clone(),
+                    }),
+            );
         let followed = self
             .followed
             .iter()
@@ -632,7 +638,11 @@ impl Link {
     /// what of its volumes it refused, as a worker opening the link must hear.
     pub fn keep_identity(&self, identity: Arc<crate::identity::Identity>) {
         for (volume, live) in identity.behind() {
-            self.tell(Told::Behind { volume, live });
+            self.tell(Told::Behind {
+                volume,
+                live,
+                why: None,
+            });
         }
         let _ = self.identity.set(identity);
     }
@@ -695,6 +705,22 @@ impl Link {
         self.fail(order, why, takes_writes, Remembered::Yes);
     }
 
+    /// As [`Self::failed`], for a failure the engine said in its log once
+    /// already (what of the worker's disk could not be read): each try of
+    /// the order is logged only at debug.
+    pub fn failed_said(&self, order: crate::Ordered, why: String) {
+        tracing::debug!(?order, %why, "an order failed, as said");
+        self.tell_failed(order, why, false, false, Remembered::Yes);
+    }
+
+    /// As [`Self::failed`], for a bring of memory the host module has no room
+    /// to take, however long it is waited for: the worker is told so by the
+    /// answer's kind, and does not order it again until the host changes.
+    pub fn failed_for_room(&self, order: crate::Ordered, why: String) {
+        tracing::warn!(?order, %why, "a bring failed: the host module has no room for it");
+        self.tell_failed(order, why, false, true, Remembered::Yes);
+    }
+
     #[cfg(test)]
     pub fn failures(&self) -> Vec<crate::TellFailed> {
         self.state().said.failed.clone()
@@ -711,10 +737,22 @@ impl Link {
 
     fn fail(&self, order: crate::Ordered, why: String, takes_writes: bool, remembered: Remembered) {
         tracing::warn!(?order, %why, takes_writes, "an order failed");
+        self.tell_failed(order, why, takes_writes, false, remembered);
+    }
+
+    fn tell_failed(
+        &self,
+        order: crate::Ordered,
+        why: String,
+        takes_writes: bool,
+        no_room: bool,
+        remembered: Remembered,
+    ) {
         let failed = crate::TellFailed {
             order: Some(order),
             why,
             takes_writes,
+            no_room,
         };
         let mut state = self.state();
         let heard = state.talk.as_ref().is_some_and(|talk| {

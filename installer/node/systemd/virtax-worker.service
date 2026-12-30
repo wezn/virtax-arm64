@@ -5,13 +5,18 @@ After=network-online.target virtax-storage.service
 StartLimitIntervalSec=0
 
 [Service]
+# Ended by the kernel only when nothing else is left: a machine's vmm goes first (the worker sets it so).
+OOMScoreAdjust=-900
 Type=simple
 Environment=VIRTAX_LOG=info
 EnvironmentFile=/usr/share/virtax/guest/manifest
 EnvironmentFile=/etc/virtax/worker.env
 RuntimeDirectory=virtax/vmm
 RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0700
 StateDirectory=virtax/worker
+StateDirectoryMode=0700
+UMask=0077
 # Waits for a live storage server: its unit active, not only its sockets, which a server killed hard leaves behind.
 ExecStartPre=/bin/sh -c 'for _ in $(seq 1 300); do systemctl is-active --quiet virtax-storage.service && [ -S /run/virtax/storage/link.sock ] && [ -S /run/virtax/storage/blocks.sock ] && exit 0; sleep 0.1; done; echo "the worker waits for its storage server, which has not made its sockets in 30 seconds: journalctl -u virtax-storage.service says why" >&2; exit 1'
 ExecStartPre=/sbin/modprobe virtax_host

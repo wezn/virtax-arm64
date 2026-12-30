@@ -73,6 +73,21 @@ enum Told {
     Pending,
 }
 
+/// The point `wanted` is started from when it is another machine's: a
+/// machine carried on from it, whose nets were the other machine's at the
+/// point. None for a wake (a point of its own), a move or a boot.
+pub(super) fn carried_from<'s>(
+    state: &'s State,
+    id: &MachineId,
+    wanted: &Machine,
+) -> Option<&'s Point> {
+    wanted
+        .from
+        .as_ref()
+        .and_then(|point| state.points.get(point))
+        .filter(|point| point.of != *id)
+}
+
 impl Told {
     fn without(&self, device: &Device<'_>) -> bool {
         match (self, device) {
@@ -325,6 +340,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         running.phase = phase(busy.phase)?;
         running.has = busy.holding.as_ref().map(Has::from).unwrap_or_default();
         running.altered.asked = Some(size);
+        // A size ordered anew is told what the machine keeps of it, the same
+        // size asked again among them.
+        running.altered.reached = None;
         let kept = kept(running.has.memory, size.1);
         self.tell_reached(id, wanted);
         Ok(kept)
@@ -404,8 +422,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
-    pub(super) fn told(&self, wanted: &Machine) -> Option<anyhow::Result<init::BeginRequest>> {
+    pub(super) fn told(
+        &self,
+        id: &MachineId,
+        wanted: &Machine,
+    ) -> Option<anyhow::Result<init::BeginRequest>> {
         let begin = wanted.begin.as_ref()?;
+        // A machine carried on from a point of another machine: each net's
+        // address there, which its device is still named for.
+        let former = carried_from(&self.parts.cluster.state(), id, wanted)
+            .map(|point| point.shape.nets.clone())
+            .unwrap_or_default();
         let has = &self.running.as_ref()?.has;
         // In the order the machine has them, the nets it started with and then
         // those plugged since, whatever order the cluster lists them in: init
@@ -418,7 +445,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .cloned()
             .collect();
         Some(
-            crate::inside::told(begin, self.parts.nets.settings(&nets)).map(|mut told| {
+            crate::inside::told(begin, self.parts.nets.settings(&nets, &former)).map(|mut told| {
                 // A mount is told only of the disk the record has under its
                 // block's name: one held under that name that has not left
                 // yet is not the record's, and init is told to let it go.
@@ -434,7 +461,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     pub(super) fn tap(&mut self, id: &MachineId, net: &Net) -> anyhow::Result<String> {
-        let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
+        // Its own device, never another net's: the one allotted to it, or
+        // one allotted now. One made for it before, under a name of its own
+        // the record lists for this machine, is taken as its own.
+        let listed = lock(&self.held)
+            .0
+            .get(id)
+            .map(|entry| entry.taps.clone())
+            .unwrap_or_default();
+        let tap = self
+            .parts
+            .paths
+            .taps
+            .allot(&id.0, &net.name.0, &listed, &|tap| {
+                self.parts.processes.has_tap(tap)
+            })?;
         // A tap the record lists is not taken as there: the record outlives
         // a host's restart, which takes every tap with it, and a vmm that
         // opens a tap that is not there makes a bare one, down.
@@ -476,6 +517,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     pub(super) fn untap(&self, tap: &str) {
+        let untapped = self.untap_device(tap);
+        if untapped {
+            self.parts.paths.taps.release(tap);
+        }
+    }
+
+    /// Takes the device `tap` away: whether it is gone.
+    fn untap_device(&self, tap: &str) -> bool {
         match &self.parts.network {
             Some(network) => {
                 let untapped = tap.parse().and_then(|tap| {
@@ -484,11 +533,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         .expect("the network is not poisoned")
                         .untap(&tap)
                 });
-                if let Err(error) = untapped {
-                    tracing::warn!(%tap, "the tap stays: {error:#}");
+                match untapped {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(%tap, "the tap stays: {error:#}");
+                        false
+                    }
                 }
             }
-            None => self.parts.processes.remove_tap(tap),
+            None => {
+                self.parts.processes.remove_tap(tap);
+                true
+            }
         }
     }
 

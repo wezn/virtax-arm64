@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Each architecture's guest kernel configuration builds in what Istio's ambient mode writes in a pod's network: policy
+# routing on IPv4 and IPv6, conntrack's zones (its DNS capture's CT --zone and nft's ct zone), the raw, mangle and nat
+# tables of both families, conntrack's marks, the mark, owner and REDIRECT matches and targets, and the CT target.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+options=(
+    IP_MULTIPLE_TABLES IPV6_MULTIPLE_TABLES
+    NF_CONNTRACK_ZONES NF_CONNTRACK_MARK NETFILTER_XT_TARGET_CT NFT_CT
+    IP_NF_RAW IP6_NF_RAW IP_NF_MANGLE IP6_NF_MANGLE IP_NF_NAT IP6_NF_NAT
+    NETFILTER_XT_CONNMARK NETFILTER_XT_MARK NETFILTER_XT_MATCH_OWNER NETFILTER_XT_TARGET_REDIRECT
+)
+configs=("$here"/configs/*/*.config)
+[ -e "${configs[0]}" ] || { echo "guest/linux: no configuration under configs/" >&2; exit 1; }
+lacking=0
+for config in "${configs[@]}"; do
+    for option in "${options[@]}"; do
+        grep -qx "CONFIG_$option=y" "$config" || { echo "guest/linux: ${config#"$here"/} does not build in CONFIG_$option" >&2; lacking=1; }
+    done
+done
+[ "$lacking" = 0 ] || exit 1
+echo "guest/linux: each configuration carries what Istio's ambient mode writes in a pod's network"

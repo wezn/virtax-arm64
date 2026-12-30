@@ -168,6 +168,7 @@ fn at_the_raise_a_certificate_is_shown_with_the_pair_its_secrets_hold() {
     crate::apply::eleventh::at_the_raise(
         &mut state,
         &proto::RaiseRules {
+            controls: Vec::new(),
             to: 11,
             judged: vec![judged(
                 b"CERT-1",

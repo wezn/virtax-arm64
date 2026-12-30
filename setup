@@ -28,6 +28,7 @@ x86_64)
     node_sha256=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
     go_arch=amd64
     go_sha256=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+    go_module_sha256=4759eb3a2fe575e774414e1d470f4ba6306dabcd41721064d788ef09836a1476
     pebble_sha256=7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2
     uv_arch=x86_64-unknown-linux-gnu
     uv_sha256=bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
@@ -48,6 +49,7 @@ aarch64)
     node_sha256=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8
     go_arch=arm64
     go_sha256=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+    go_module_sha256=925e6c32e83fc4081e5728484cfb43feefb530e39d38ee355a9753dba7d0993e
     pebble_sha256=1dc8fa9b1dd68529eb62fe685d3a40d5929cea8a17fefbff0940aed0901a1a47
     uv_arch=aarch64-unknown-linux-gnu
     uv_sha256=14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2
@@ -144,7 +146,8 @@ say "packages from Ubuntu$([ "$release" = no ] || echo ", what a release's build
 as_root apt-get update -qq
 packages=(bc bison build-essential ca-certificates cpio curl e2fsprogs erofs-utils flex git gnupg libelf-dev
     libssl-dev rpm unzip xz-utils zstd iproute2 util-linux busybox-static file "${other[@]}")
-[ "$release" = yes ] || packages+=(linux-headers-generic "$qemu" nftables python3-venv)
+# qemu-utils for qemu-storage-daemon, which serves the disk of the vmm's tests that save a whole machine (./check).
+[ "$release" = yes ] || packages+=(linux-headers-generic "$qemu" qemu-utils nftables python3-venv)
 apt_install "${packages[@]}"
 
 say "clang, lld and llvm $llvm_major from apt.llvm.org"
@@ -177,10 +180,21 @@ fi
 
 say "go $go_version"
 if [ "$(/usr/local/bin/go env GOVERSION 2>/dev/null || true)" != "go$go_version" ]; then
-    verified_download "https://go.dev/dl/go$go_version.linux-$go_arch.tar.gz" "$scratch/go.tar.gz" "$go_sha256"
+    archive=go$go_version.linux-$go_arch.tar.gz
+    module=v0.0.1-go$go_version.linux-$go_arch
     as_root rm -rf "/usr/local/lib/go-$go_version"
     as_root mkdir -p "/usr/local/lib/go-$go_version"
-    as_root tar -xzf "$scratch/go.tar.gz" -C "/usr/local/lib/go-$go_version" --strip-components=1
+    if verified_download "https://go.dev/dl/$archive" "$scratch/go.tar.gz" "$go_sha256"; then
+        as_root tar -xzf "$scratch/go.tar.gz" -C "/usr/local/lib/go-$go_version" --strip-components=1
+    else
+        # go.dev's download is dl.google.com's. The same Go is the module golang.org/toolchain on proxy.golang.org,
+        # another host, which the go command itself runs when it switches to that version: the archive's files
+        # byte for byte, without its api, doc and misc, held to a sha256 of its own (and logged on sum.golang.org).
+        say "go.dev did not give $archive: fetching Go $go_version as golang.org/toolchain@$module from proxy.golang.org"
+        verified_download "https://proxy.golang.org/golang.org/toolchain/@v/$module.zip" "$scratch/go.zip" "$go_module_sha256"
+        unzip -q "$scratch/go.zip" -d "$scratch/go"
+        as_root cp -a "$scratch/go/golang.org/toolchain@$module/." "/usr/local/lib/go-$go_version/"
+    fi
     for tool in go gofmt; do
         as_root ln -sfn "/usr/local/lib/go-$go_version/bin/$tool" "/usr/local/bin/.$tool.new"
         as_root mv -T "/usr/local/bin/.$tool.new" "/usr/local/bin/$tool"

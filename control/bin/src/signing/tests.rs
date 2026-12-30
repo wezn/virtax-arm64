@@ -11,7 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tonic::Code;
 
-use super::{ISSUER_NOT_HTTPS, Signing, same_issuer};
+use super::{ISSUER_NOT_HTTPS, Signing, client, direct, endpoint_reached_safely, same_issuer};
 
 const CLIENT: &str = "virtax";
 
@@ -25,9 +25,25 @@ struct Answers {
     azp: Option<String>,
     redirect_to: Option<String>,
     nonce: Arc<Mutex<String>>,
+    /// Bytes of nothing a provider adds to its configuration, and to its
+    /// tokens.
+    configuration_padding: usize,
+    tokens_padding: usize,
+    /// The configuration sent as a stream with no length said: so many
+    /// bytes of it, or none for one that never ends.
+    configuration_streamed: Option<Option<usize>>,
 }
 
 async fn discovery(State(answers): State<Answers>) -> Response {
+    if let Some(bytes) = answers.configuration_streamed {
+        const CHUNK: usize = 64 << 10;
+        let chunks = bytes.map_or(usize::MAX, |bytes| bytes.div_ceil(CHUNK));
+        let stream = tokio_stream::iter(
+            (0..chunks)
+                .map(|_| Ok::<_, std::convert::Infallible>(bytes::Bytes::from(vec![b' '; CHUNK]))),
+        );
+        return axum::body::Body::from_stream(stream).into_response();
+    }
     if let Some(to) = &answers.redirect_to {
         return Redirect::temporary(&format!("{to}/.well-known/openid-configuration"))
             .into_response();
@@ -36,6 +52,7 @@ async fn discovery(State(answers): State<Answers>) -> Response {
         "issuer": answers.issuer,
         "authorization_endpoint": format!("{}/authorize", answers.at),
         "token_endpoint": answers.token_endpoint.clone().unwrap_or_else(|| format!("{}/token", answers.at)),
+        "padding": "x".repeat(answers.configuration_padding),
     }))
     .into_response()
 }
@@ -54,7 +71,10 @@ async fn token(State(answers): State<Answers>) -> Json<serde_json::Value> {
         claims["azp"] = serde_json::json!(azp);
     }
     let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
-    Json(serde_json::json!({ "id_token": format!("e30.{payload}.c2ln") }))
+    Json(serde_json::json!({
+        "id_token": format!("e30.{payload}.c2ln"),
+        "padding": "x".repeat(answers.tokens_padding),
+    }))
 }
 
 /// A provider on this host's loopback: its address, and what it answers,
@@ -349,4 +369,137 @@ async fn a_provider_on_loopback_is_asked_past_any_proxy() {
         0,
         "nothing went to the proxy"
     );
+}
+
+/// An endpoint is reached as safely as the issuer: an https issuer's are
+/// https; plain http on the loopback only for an issuer itself there.
+#[test]
+fn an_endpoint_is_reached_as_safely_as_its_issuer() {
+    for (issuer, endpoint, reached) in [
+        (
+            "https://accounts.virtax.test",
+            "https://accounts.virtax.test/token",
+            true,
+        ),
+        (
+            "https://accounts.virtax.test",
+            "http://127.0.0.1:8080/token",
+            false,
+        ),
+        (
+            "https://accounts.virtax.test",
+            "http://localhost/token",
+            false,
+        ),
+        ("https://accounts.virtax.test", "http://[::1]/token", false),
+        ("http://127.0.0.1:8080", "http://127.0.0.1:8080/token", true),
+        ("http://localhost:8080", "http://127.0.0.1:9090/token", true),
+        (
+            "http://127.0.0.1:8080",
+            "https://accounts.virtax.test/token",
+            true,
+        ),
+        ("http://127.0.0.1:8080", "http://192.0.2.7/token", false),
+        (
+            "https://accounts.virtax.test",
+            "ftp://accounts.virtax.test/token",
+            false,
+        ),
+    ] {
+        assert_eq!(
+            endpoint_reached_safely(issuer, endpoint),
+            reached,
+            "{issuer} {endpoint}"
+        );
+    }
+}
+
+/// A provider's configuration or tokens larger than any are refused as a
+/// provider that answers badly, never read whole.
+#[tokio::test]
+async fn an_answer_larger_than_any_is_not_read_whole() {
+    let (at, answers) = provider(|at| Answers {
+        issuer: at.to_owned(),
+        configuration_padding: 2 << 20,
+        ..Answers::default()
+    })
+    .await;
+    let refused = signed_in(&at, &answers).await.expect_err("refused");
+    assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+    assert!(refused.message().contains("larger than"), "{refused:?}");
+
+    let (at, answers) = provider(|at| Answers {
+        issuer: at.to_owned(),
+        tokens_padding: 2 << 20,
+        ..Answers::default()
+    })
+    .await;
+    let refused = signed_in(&at, &answers).await.expect_err("refused");
+    assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+    assert!(refused.message().contains("larger than"), "{refused:?}");
+
+    let (at, answers) = provider(|at| Answers {
+        issuer: at.to_owned(),
+        configuration_padding: 512 << 10,
+        tokens_padding: 512 << 10,
+        ..Answers::default()
+    })
+    .await;
+    signed_in(&at, &answers)
+        .await
+        .expect("answers within the bound vouch");
+}
+
+/// Clients that cannot be made sign nobody in: no sign-in is asked with
+/// lesser ones (no timeouts, redirects followed).
+#[tokio::test]
+async fn clients_that_cannot_be_made_sign_nobody_in() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (at, answers) = provider(|at| Answers {
+        issuer: at.to_owned(),
+        ..Answers::default()
+    })
+    .await;
+    let unmade = Signing::of(client(), direct(client()).use_preconfigured_tls(()));
+    let refused = signed_in_by(&unmade, &at, &answers)
+        .await
+        .expect_err("refused");
+    assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+    assert!(
+        refused
+            .message()
+            .contains("control cannot ask the sign-in provider"),
+        "{refused:?}"
+    );
+}
+
+/// A configuration streamed with no length said is read only up to the
+/// bound: one of 2 MiB is refused, and so is one that never ends, which
+/// could not be held whole.
+#[tokio::test]
+async fn a_streamed_answer_larger_than_any_is_refused_at_the_bound() {
+    for streamed in [Some(2 << 20), None] {
+        let (at, _) = provider(|at| Answers {
+            issuer: at.to_owned(),
+            configuration_streamed: Some(streamed),
+            ..Answers::default()
+        })
+        .await;
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            signing().begin(&configured(&at)),
+        )
+        .await
+        .expect("refused at the bound, not read on")
+        .expect_err("refused");
+        assert_eq!(
+            refused.code(),
+            Code::Unavailable,
+            "{streamed:?}: {refused:?}"
+        );
+        assert!(
+            refused.message().contains("larger than"),
+            "{streamed:?}: {refused:?}"
+        );
+    }
 }

@@ -1,10 +1,11 @@
 module github.com/boxd-sh/virtax/worker/images
 
-go 1.25
+go 1.26.0
 
 require (
 	github.com/boxd-sh/tar2ext4 v0.0.0-20261201004813-391a7dd0333a
 	github.com/google/go-containerregistry v0.20.2
+	golang.org/x/net v0.65.0
 )
 
 require (
@@ -23,6 +24,6 @@ require (
 	go.opentelemetry.io/otel v1.28.0 // indirect
 	go.opentelemetry.io/otel/trace v1.28.0 // indirect
 	golang.org/x/sync v0.2.0 // indirect
-	golang.org/x/sys v0.15.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 	google.golang.org/protobuf v1.34.2 // indirect
 )

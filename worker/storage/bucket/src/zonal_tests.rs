@@ -1662,9 +1662,19 @@ fn calls_held_on_a_key_come_back_apart() {
             })
         })
         .collect();
+    // Each is refused by its deadline: Throttled, or Late where its last try
+    // was still on its way at the deadline (a try sent and not answered may
+    // have landed, so the call does not say the store refused it whole).
+    // Either way the store took no delete of the key, and it is still there.
     for delete in deletes {
-        assert_eq!(delete.join().expect("a delete"), Err(Failure::Throttled));
+        let ended = delete.join().expect("a delete");
+        assert!(
+            matches!(ended, Err(Failure::Throttled | Failure::Late)),
+            "{ended:?}"
+        );
     }
+    assert_eq!(rig.count("p/a", "delete"), 0, "no delete taken");
+    assert!(rig.stand_in.object("p/a").is_some(), "the key is there");
     let refused: Vec<Instant> = rig
         .stand_in
         .landings()
@@ -1843,6 +1853,20 @@ fn ended_after(
     held: Option<Instant>,
     answer: impl Fn(usize) -> Option<Status>,
 ) -> Failure {
+    ended_after_with(zonal, by, None, held, answer)
+}
+
+/// As [`ended_after`], the call's deadline set `after_first` past the end of
+/// its first try where one is given: whatever that try's answer made the
+/// key's slow-down, it was made before, so the deadline is past it however
+/// late the try is answered.
+fn ended_after_with(
+    zonal: &Zonal,
+    by: Instant,
+    after_first: Option<Duration>,
+    held: Option<Instant>,
+    answer: impl Fn(usize) -> Option<Status>,
+) -> Failure {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1851,6 +1875,11 @@ fn ended_after(
         let mut tries = Tries::of_key(&zonal.inner, by, "p/a");
         let mut n = 0;
         loop {
+            if n == 1
+                && let Some(after_first) = after_first
+            {
+                tries.by = Instant::now() + after_first;
+            }
             if n == 1
                 && let Some(held) = held
             {
@@ -1899,11 +1928,20 @@ fn a_call_with_a_sent_try_cut_never_ends_throttled() {
         Failure::Throttled,
         "every try answered RESOURCE_EXHAUSTED"
     );
+    // The deadline is set past the slow-down the first answer made, so the
+    // next try is sent and cut however late that answer was handled; after a
+    // cut, every way the call ends is Late.
     assert_eq!(
-        ended_after(&zonal, soon(), None, |n| match n {
-            0 => exhausted(),
-            _ => None,
-        }),
+        ended_after_with(
+            &zonal,
+            Instant::now() + Duration::from_secs(60),
+            Some(Duration::from_millis(400)),
+            None,
+            |n| match n {
+                0 => exhausted(),
+                _ => None,
+            }
+        ),
         Failure::Late,
         "a slow-down, then tries cut by their time"
     );
@@ -2319,9 +2357,9 @@ fn a_read_answered_in_ranges_and_an_empty_last_is_read_whole() {
 }
 
 /// A writing read back to go on after a cut is judged on the bytes that came:
-/// a description that says more than came is not taken as the start of
-/// these bytes, nor read past, and the try is asked again: once, the next
-/// try writes it whole.
+/// a description that says more than came fails its read as DATA_LOSS, is
+/// not taken as the start of these bytes, nor read past, and the try is
+/// asked again: once, the next try writes it whole.
 #[test]
 fn a_writing_read_back_after_a_cut_is_judged_on_the_bytes_that_came() {
     let data = pattern(1, MESSAGE + 4096);
@@ -2343,10 +2381,104 @@ fn a_writing_read_back_after_a_cut_is_judged_on_the_bytes_that_came() {
                 assert_eq!(Tag::of(&tag).map(|tag| tag.size), Some(data.len() as u64));
             }
             false => assert!(
-                matches!(&written, Err(Failure::Gone(why)) if why.contains("says more bytes than came")),
+                matches!(&written, Err(Failure::Gone(why)) if why.starts_with("DataLoss")),
                 "{written:?}"
             ),
         }
         rig.clean();
     }
+}
+
+/// A read gives every byte it asked that the object holds by its
+/// description, or fails as DATA_LOSS: a read ended short of them never
+/// gives fewer, whose rest would be taken as zeros; asked again, a whole
+/// answer is taken. Past the object's end, what it holds is all.
+#[test]
+fn a_read_gives_every_byte_asked_that_the_object_holds() {
+    let content = pattern(1, 12288);
+    for (from, len) in [(4096, 4096), (8192, 8192)] {
+        let rig = rig_with(|switches| switches.misreads = Some((u32::MAX, Misread::Short(16))));
+        let zonal = client(&rig);
+        rig.put("p/a", &content, false);
+        let by = Instant::now() + Duration::from_secs(1);
+        let read = wait(|done| zonal.read("p/a", from, vec![0; len], by, done));
+        assert!(
+            matches!(&read, Err(Failure::Gone(why)) if why.starts_with("DataLoss")),
+            "{from}: {:?}",
+            read.map(|(_, found)| found)
+        );
+        rig.stand_in
+            .switch(|switches| switches.misreads = Some((1, Misread::Short(16))));
+        let (read, found) = wait(|done| zonal.read("p/a", from, vec![0; len], soon(), done))
+            .unwrap_or_else(|failed| panic!("{from}, short once: {failed}"));
+        let came = (content.len() - from as usize).min(len);
+        assert_eq!(found, Read::Bytes(came), "{from}");
+        assert!(
+            read[..came] == content[from as usize..from as usize + came],
+            "{from}"
+        );
+        rig.clean();
+    }
+}
+
+/// A piece that grows, its writing found finalized by a life after the one
+/// that wrote it (settled for a whole write that never came, or finalized
+/// by another), is never appended to: where the record says this worker
+/// holds the place, the piece is put whole on that tag, and grows by
+/// appends again after.
+#[test]
+fn a_finalized_writing_of_a_growing_piece_is_put_whole_on_its_tag_where_held() {
+    const MIB: u64 = 1 << 20;
+    let rig = rig();
+    let pool_of = |zonal: Zonal| {
+        let mut settings = crate::pool::Settings::new("cluster/pool-z", 4 * 64 * MIB, 64 * MIB);
+        settings.patience = Duration::from_secs(4);
+        let pool = crate::pool::BucketPool::new(Arc::new(zonal), settings);
+        pool.held_by(Arc::new(|_| crate::Holding::Holds));
+        pool
+    };
+    let first = pattern(1, 64 * 1024);
+    let before = pool_of(client(&rig));
+    before.write(0, &first).expect("written");
+    before.flush().expect("flushed");
+    let key = before.key(0);
+    drop(before);
+    // The earlier life's writing, finalized as it is.
+    let kept = rig.data(&key);
+    rig.stand_in.put(&key, &kept);
+    assert!(
+        rig.stand_in
+            .object(&key)
+            .is_some_and(|object| object.finalized)
+    );
+
+    let after = pool_of(client(&rig));
+    let more = pattern(2, 64 * 1024);
+    after.write(first.len() as u64, &more).expect("written");
+    after
+        .flush()
+        .expect("put whole on the finalized writing's tag, not appended to");
+    let mut read = vec![0; first.len() + more.len()];
+    after.read(0, &mut read).expect("read");
+    assert_eq!(&read[..first.len()], first.as_slice());
+    assert_eq!(&read[first.len()..], more.as_slice());
+    assert!(
+        rig.stand_in
+            .object(&key)
+            .is_some_and(|object| !object.finalized),
+        "the piece grows by appends again"
+    );
+    let grown = pattern(3, 64 * 1024);
+    after
+        .write((first.len() + more.len()) as u64, &grown)
+        .expect("written");
+    after.flush().expect("appended");
+    drop(after);
+    let fresh = pool_of(client(&rig));
+    let mut read = vec![0; grown.len()];
+    fresh
+        .read((first.len() + more.len()) as u64, &mut read)
+        .expect("read by a new life");
+    assert_eq!(read, grown);
+    rig.clean();
 }

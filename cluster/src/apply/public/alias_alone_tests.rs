@@ -125,6 +125,7 @@ fn at_the_raise_a_callers_alias_beside_the_clusters_record_goes() {
     crate::apply::eleventh::at_the_raise(
         &mut state,
         &proto::RaiseRules {
+            controls: Vec::new(),
             to: 11,
             judged: Vec::new(),
         },

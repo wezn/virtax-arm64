@@ -112,8 +112,14 @@ pub struct Disk {
     pub says: Option<ImageSays>,
     /// Why what the disk holds cannot be vouched for: a layer it shares was told whole naming a place in the pool that
     /// another layer holds. Such a disk is not copied and no machine is started from it
-    /// ([`Conflict::DiskInDoubt`](crate::Conflict::DiskInDoubt)).
+    /// ([`Conflict::DiskInDoubt`](crate::Conflict::DiskInDoubt)), from rules 5. From the rules that hold it, it is put
+    /// to no new use either: no machine is made with it, it is plugged into none, and no machine that has it is
+    /// captured. A machine that has it runs on.
     pub doubtful: Option<String>,
+    /// The worker whose local store does not have the disk's newest writes, as it said: such a disk can be removed
+    /// and is not used ([`Conflict::DiskLost`](crate::Conflict::DiskLost)) unless that worker's store comes back with
+    /// them. From rules 12.
+    pub lost: Option<NodeName>,
     /// For a disk made from an image, the architecture of the image's variant it was made of, kept with every copy;
     /// none for a disk made empty or from an address, which says nothing of what it holds, and for one the cluster made
     /// before it knew architectures.
@@ -155,6 +161,7 @@ impl Disk {
                     stop_signal: says.stop_signal,
                 }),
             doubtful: disk.doubtful.and_then(wire::some),
+            lost: disk.lost.and_then(wire::some).map(NodeName::from),
             architecture,
             pinned: Pinned::from_wire(disk.pinned),
         }
@@ -293,8 +300,9 @@ impl DiskHandle {
     ///
     /// # Errors
     ///
-    /// [`Invalid::NotSmaller`](crate::Invalid::NotSmaller) for a smaller size, and
-    /// [`Conflict::DiskFrozen`](crate::Conflict::DiskFrozen) for a frozen disk.
+    /// [`Invalid::NotSmaller`](crate::Invalid::NotSmaller) for a smaller size,
+    /// [`Conflict::DiskFrozen`](crate::Conflict::DiskFrozen) for a frozen disk, and
+    /// [`Conflict::NotReady`](crate::Conflict::NotReady) for a disk still being made: grow it once it is ready.
     pub async fn grow(&self, size: Bytes) -> Result<Disk, Error> {
         let request = api::GrowRequest {
             disk: self.id.clone().into(),

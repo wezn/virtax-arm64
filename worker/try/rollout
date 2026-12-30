@@ -1024,6 +1024,23 @@ for m in json.load(sys.stdin).get("machines", []):
     print("\t".join([m.get("name") or m.get("id"), m.get("phase") or "stopped", m.get("on") or "-"]))'
 }
 
+# Where HOST's vmms keep the assets they saw, one a line: the cache its worker names (--vmm-assets), the worker's
+# disk (/var/lib/virtax/vmm-assets, for builds that keep them there) and tmpfs (/run/virtax/assets, for builds
+# before); each once, while workers of both kinds of build exist.
+seen_caches() {
+    local host=$1 named
+    named=$(systemctl show -p ExecStart --value "virtax-worker-$host" 2>/dev/null | grep -o -- '--vmm-assets [^ ;]*' | cut -d' ' -f2)
+    printf '%s\n' ${named:+"$named"} /var/lib/virtax/vmm-assets /run/virtax/assets | awk '!seen[$0]++'
+}
+
+# The newest .seen pointer in the caches given, by its time: none when they have none.
+newest_seen() {
+    local cache
+    for cache in "$@"; do
+        stat -c '%Y %n' "$cache"/*.seen 2>/dev/null
+    done | sort -n | tail -n 1 | cut -d' ' -f2-
+}
+
 on_worker_host() {
     local host=$1 node_dir=$2 sha=$3
     local run=$node_dir/run/$host unit pid
@@ -1041,10 +1058,11 @@ on_worker_host() {
     printf '  kernel %s; module %s; bin/virtax_host.ko %s\n' "$(uname -r)" "$(module_loaded_from "$node_dir/bin")" \
         "$(sha256sum "$node_dir/bin/virtax_host.ko" 2>/dev/null | cut -c1-16)"
     printf '  assets %s (one digest of every file under bin/assets)\n' "$(cd "$node_dir/bin/assets" && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-16)"
-    local pointer
-    pointer=$(stat -c '%Y %n' /run/virtax/assets/*.seen 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2)
+    local pointer caches
+    mapfile -t caches < <(seen_caches "$host")
+    pointer=$(newest_seen "${caches[@]}")
     if [ -n "$pointer" ]; then
-        printf '  newest seen assets: %s -> %s (the vmm'"'"'s name of the image last built here)\n' "$(basename "$pointer" .seen | cut -c1-16)" "$(head -c 64 "$pointer" | cut -c1-16)"
+        printf '  newest seen assets: %s -> %s (the vmm'"'"'s name of the image last built here, in %s)\n' "$(basename "$pointer" .seen | cut -c1-16)" "$(head -c 64 "$pointer" | cut -c1-16)" "$(dirname "$pointer")"
     fi
     printf '  library %s\n' "$(systemctl show -p ExecStart --value "virtax-worker-$host" | grep -o -- '--library [0-9a-f]*' | cut -d' ' -f2 | cut -c1-16)"
     printf '  [own] move_* keys: %s\n' "$(sed -n '/^\[own\]/,/^\[/p' "$run/worker/node.toml" | grep -E '^move_' | tr '\n' ' ' || :)"
@@ -1108,7 +1126,7 @@ status() {
     local shown digests=()
     for host in "${workers[@]}"; do
         say "$host (staged: $(ssh "$host" 'ls -d /var/tmp/virtax-*/SHA256SUMS 2>/dev/null' | sed 's|/var/tmp/virtax-||; s|/SHA256SUMS||' | cut -c1-12 | tr '\n' ' '))"
-        shown=$(ssh "$host" "sudo bash -s" <<<"$(shipped pids_named on_worker_host module_loaded_from module_way module_differs package_source_here); on_worker_host $host $node_dir '$sha'") || fail "$host could not be read for its status: its host script stopped (see above)"
+        shown=$(ssh "$host" "sudo bash -s" <<<"$(shipped pids_named seen_caches newest_seen on_worker_host module_loaded_from module_way module_differs package_source_here); on_worker_host $host $node_dir '$sha'") || fail "$host could not be read for its status: its host script stopped (see above)"
         printf '%s\n' "$shown"
         digests+=("$(grep -o 'assets [0-9a-f]*' <<<"$shown")")
     done
@@ -2037,7 +2055,7 @@ worker_preflight() {
             package_module_built "$new" "$node_dir/bin" || package_module_ready "$new" "$node_dir/bin" || { echo "REFUSED on $host: the host module was not built here from ${sha:0:12}'s package (above); the worker is not changed" >&2; exit 1; }
         fi
     fi
-    echo "preflight on $host: $new verifies; libraries kept: $(cd "$node_dir/bin/assets/init" && ls -d [0-9a-f]* | cut -c1-12 | tr '\n' ' ')"
+    echo "preflight on $host: $new verifies; its assets become ${sha:0:12}'s tree whole, init library $(cd "$new/assets/init" && ls -d [0-9a-f]* | cut -c1-12 | tr '\n' ' ')(no library kept beside: now $(cd "$node_dir/bin/assets/init" && ls -d [0-9a-f]* | wc -l) here)"
 }
 
 # What a roll onto SHA changes on this worker, read only.
@@ -2080,9 +2098,10 @@ worker_plan() {
     printf '  %s: --library %s -> %s; worker unit stop timeout %s -> 1min\n' "$host" \
         "$(systemctl show -p ExecStart --value "virtax-worker-$host" | grep -o -- '--library [0-9a-f]*' | cut -d' ' -f2 | cut -c1-12)" \
         "$(sed -n 's/^library=//p' "$new/manifest" | cut -c1-12)" "$(systemctl show -p TimeoutStopUSec --value "virtax-worker-$host")"
-    printf '  %s: assets become the build'"'"'s (%s) with the libraries kept beside: %s\n' "$host" \
+    printf '  %s: assets become the build'"'"'s tree whole (%s), init library %s alone; the %s libraries there now are kept for a roll back, not beside\n' "$host" \
         "$(cd "$new/assets" && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-12)" \
-        "$(cd "$bin/assets/init" && ls -d [0-9a-f]* | cut -c1-12 | tr '\n' ' ')"
+        "$(cd "$new/assets/init" && ls -d [0-9a-f]* | cut -c1-12 | tr '\n' ' ' | sed 's/ $//')" \
+        "$(cd "$bin/assets/init" && ls -d [0-9a-f]* | wc -l)"
     local kv now
     for kv in "$@"; do
         now=$(sed -n '/^\[own\]/,/^\[/p' "$node_dir/run/$host/worker/node.toml" | grep -E "^${kv%%=*}[[:space:]]*=" | cut -d= -f2- | sed 's/^ *//')
@@ -2107,9 +2126,8 @@ worker_libraries() {
 }
 
 # The init libraries each worker holds (held_libraries[WORKER], words), read
-# from the workers; with ROLLED workers, each of those also holds SHA's
-# library, as worker_swap leaves it (the build's assets with every library
-# kept beside).
+# from the workers; with ROLLED workers, each of those holds SHA's library
+# alone, as worker_swap leaves it (the build's tree whole).
 declare -A held_libraries
 read_libraries() {
     local sha=$1
@@ -2121,8 +2139,27 @@ read_libraries() {
         held_libraries[$host]=$(ssh "$host" "$(shipped worker_libraries); worker_libraries $node_dir" | sort -u | tr '\n' ' ')
     done
     for host in "$@"; do
-        held_libraries[$host]=$(printf '%s\n' ${held_libraries[$host]} "$library" | sort -u | tr '\n' ' ')
+        held_libraries[$host]="$library "
     done
+}
+
+# Whether WORKER may be drained onto every other worker: the libraries its
+# machines may run that a target lacks mean those moves go through a point,
+# which --through-points allows (the guest assets differ, and assets_check
+# said so) and nothing else does.
+drain_lacks() {
+    local worker=$1 target missing lacking=""
+    for target in "${workers[@]}"; do
+        [ "$target" != "$worker" ] || continue
+        missing=$(uncovered "$target" "$worker")
+        [ -z "$missing" ] || lacking="$lacking $target lacks $missing;"
+    done
+    [ -n "$lacking" ] || return 0
+    if [ -n "$through_points" ]; then
+        say "draining $worker moves its machines through a point:${lacking% ;} (the init libraries they may run; --through-points)"
+        return 0
+    fi
+    fail "draining $worker would move machines through a point:${lacking%;} (the init libraries they may run): roll with --through-points to go on"
 }
 
 # The libraries SOURCE holds that TARGET does not (as read_libraries read
@@ -2253,13 +2290,15 @@ worker_swap() {
         install -m 0755 -o root -g root "$new/virtax-module-look" "$bin/virtax-module-look.new" && mv "$bin/virtax-module-look.new" "$bin/virtax-module-look"
     fi
     for name in guest-bzImage firmware.fd; do cmp -s "$new/$name" "$bin/$name" || install -m 0644 "$new/$name" "$bin/$name"; done
-    # The guest assets become the build's, with every library the worker had
-    # kept beside the build's: the same on every worker, so that a machine
-    # made on one is built byte for byte the same on the other. A running
-    # guest maps its own image, never this directory.
+    # The guest assets become the build's tree whole, as the installer lays it:
+    # its one init library and nothing kept beside, the same on every worker
+    # of the build. A fresh machine boots the tree and is told the build's
+    # library; a running guest maps its own image, never this directory; a
+    # carried state names an image this tree no longer makes, and comes on
+    # from its seen file or its point's fetch. The assets before are kept for
+    # a roll back.
     cp -a "$bin/assets" "$kept/assets"
     rm -rf "$bin/assets.new" && cp -a "$new/assets" "$bin/assets.new"
-    (cd "$bin/assets/init" && find . -maxdepth 1 -name '[0-9a-f]*' -exec cp -a --update=none {} "$bin/assets.new/init/" \;)
     rm -rf "$bin/assets.old" && mv "$bin/assets" "$bin/assets.old" && mv "$bin/assets.new" "$bin/assets" && rm -rf "$bin/assets.old"
     if [ -n "$module" ] && module_differs "$new" "$bin"; then
         # Nothing held may be lost to the unload: a layer not yet in the pool
@@ -3874,11 +3913,7 @@ roll_one_by_one() {
         say "--- $worker"
         controls_on_build "$sha" 0 || fail "$worker is not rolled: roll control onto ${sha:0:12} first; it is not drained, and nothing of it is changed"
         read_libraries "$sha" "${done_workers[@]}"
-        for target in "${workers[@]}"; do
-            [ "$target" != "$worker" ] || continue
-            missing=$(uncovered "$target" "$worker")
-            [ -z "$missing" ] || fail "$target lacks the init libraries $missing that machines on $worker may run: draining $worker would move them through a point"
-        done
+        drain_lacks "$worker"
         # The package's module is built before the drain: a build that fails leaves the worker serving, undrained.
         on "$worker" "worker_module_build $worker $node_dir $sha" ||
             fail "$worker's host module was not built (above): it is not drained, and nothing of it is changed"

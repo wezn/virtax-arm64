@@ -2,8 +2,9 @@
 //! lacks a driver the worker uses, each named with what the worker does with
 //! it: a driver is had when the kernel is built with it, or when modinfo finds
 //! a module of that name for the kernel (one DKMS built included); a module the
-//! kernel would load whose file is not there is not had. A control node and an
-//! ingress node are never asked.
+//! kernel would load whose file is not there is not had. An ingress node's
+//! kernel is asked, in the same words, for what the cluster's own network
+//! needs on its host; a control node's is never asked.
 
 use std::process::Command;
 
@@ -11,7 +12,7 @@ use tempfile::TempDir;
 
 /// The lines of a kernel's configuration that build in everything a worker
 /// uses of it, an endpoint's too.
-pub(crate) const A_WORKER_S_KERNEL: &str = "CONFIG_DUMMY=y\nCONFIG_GENEVE=y\nCONFIG_TUN=y\nCONFIG_VHOST_NET=y\nCONFIG_NF_TABLES=y\nCONFIG_NFT_NAT=y\nCONFIG_NFT_MASQ=y\nCONFIG_NFT_SOCKET=y\nCONFIG_NF_SOCKET_IPV4=y\nCONFIG_VXLAN=y\nCONFIG_NFT_FIB_INET=y\nCONFIG_NF_TABLES_IPV4=y\nCONFIG_NF_TABLES_INET=y\nCONFIG_VETH=y\nCONFIG_BPF_SYSCALL=y\nCONFIG_NET_XGRESS=y\n";
+pub(crate) const A_WORKER_S_KERNEL: &str = "CONFIG_DUMMY=y\nCONFIG_GENEVE=y\nCONFIG_TUN=y\nCONFIG_VHOST_NET=y\nCONFIG_NF_TABLES=y\nCONFIG_NFT_NAT=y\nCONFIG_NFT_MASQ=y\nCONFIG_NFT_SOCKET=y\nCONFIG_NF_SOCKET_IPV4=y\nCONFIG_VXLAN=y\nCONFIG_NFT_FIB_INET=y\nCONFIG_NF_TABLES_IPV4=y\nCONFIG_NF_TABLES_INET=y\nCONFIG_VETH=y\nCONFIG_BPF_SYSCALL=y\nCONFIG_NET_XGRESS=y\nCONFIG_NF_CT_NETLINK=y\n";
 
 const RUNNING: &str = "6.18.0-boxd5";
 
@@ -65,8 +66,13 @@ fn judged_with(
             }
         ),
     );
-    let function = crate::up::install_node_function("worker_drivers")
-        .expect("install-node.sh's worker_drivers")
+    let function = ["drivers_lacked", "worker_drivers"]
+        .iter()
+        .map(|name| {
+            crate::up::install_node_function(name)
+                .unwrap_or_else(|| panic!("install-node.sh's {name}"))
+        })
+        .collect::<String>()
         .replace(
             "/lib/modules/$running/build/include/config/auto.conf",
             &auto.display().to_string(),
@@ -245,7 +251,7 @@ fn with_no_configuration_to_read_nothing_is_said_here_as_the_module_s_check_refu
 }
 
 #[test]
-fn only_a_worker_s_preflight_asks_for_the_drivers_and_with_the_module_s_check_beside_it() {
+fn a_worker_s_preflight_asks_for_its_drivers_and_a_control_node_s_for_none() {
     let worker = crate::up::kernel_check("r2", true, false, false);
     assert!(worker.contains(
         "worker_drivers \"$running\" \"\" \"\" || lacks=1\nmodule_buildable \"$running\" || lacks=1\n"
@@ -254,13 +260,137 @@ fn only_a_worker_s_preflight_asks_for_the_drivers_and_with_the_module_s_check_be
         crate::up::kernel_check("r2", true, true, false)
             .contains("worker_drivers \"$running\" \"1\" \"\" || lacks=1")
     );
-    for role in ["control", "ingress"] {
-        let check = crate::up::host_check("r2", &[]) + &crate::up::packages_check(role);
-        assert!(
-            !check.contains("worker_drivers") && !check.contains("modinfo"),
-            "{role}: {check}"
-        );
+    let control = crate::up::host_check("r2", &[]) + &crate::up::packages_check("control");
+    assert!(
+        !control.contains("_drivers") && !control.contains("modinfo"),
+        "{control}"
+    );
+}
+
+#[test]
+fn an_ingress_node_s_preflight_asks_its_kernel_for_the_cluster_s_network_alone() {
+    let check = crate::up::ingress_kernel_check(false);
+    assert!(
+        crate::up::ingress_kernel_check(true)
+            .ends_with("ingress_drivers \"$(uname -r)\" \"1\" || exit 1\n")
+    );
+    assert!(
+        check.starts_with("drivers_lacked() {") && check.contains("\ningress_drivers() {"),
+        "{check}"
+    );
+    assert!(
+        check.ends_with("ingress_drivers \"$(uname -r)\" \"\" || exit 1\n"),
+        "{check}"
+    );
+    assert!(
+        !check.contains("worker_drivers") && !check.contains("module_buildable"),
+        "{check}"
+    );
+}
+
+/// What `ingress_drivers` says of a kernel whose configuration in /boot is
+/// `config`, for whose release modinfo finds the modules `found`: whether it
+/// passed, and what it said.
+fn ingress_judged(config: &str, found: &[&str]) -> (bool, String) {
+    ingress_judged_with(Some(config), found, false)
+}
+
+/// As [`ingress_judged`], with no configuration at all when `config` is
+/// `None`, for an ingress node given an edge card when `edge`.
+fn ingress_judged_with(config: Option<&str>, found: &[&str], edge: bool) -> (bool, String) {
+    let dir = TempDir::new().expect("a directory");
+    let file = dir.path().join("config");
+    if let Some(config) = config {
+        std::fs::write(&file, config).expect("the kernel's configuration");
     }
+    let modinfo = dir.path().join("modinfo");
+    crate::stubs::executable(
+        &modinfo,
+        &format!(
+            "#!/bin/sh\ncase \"$3\" in\n{}) exit 0 ;;\nesac\nexit 1\n",
+            if found.is_empty() {
+                "-".to_owned()
+            } else {
+                found.join("|")
+            }
+        ),
+    );
+    let functions = ["drivers_lacked", "ingress_drivers"]
+        .iter()
+        .map(|name| {
+            crate::up::install_node_function(name)
+                .unwrap_or_else(|| panic!("install-node.sh's {name}"))
+        })
+        .collect::<String>()
+        .replace(
+            "/lib/modules/$running/build/include/config/auto.conf",
+            &dir.path().join("none").display().to_string(),
+        )
+        .replace("/boot/config-$running", &file.display().to_string())
+        .replace("/sbin/modinfo", &modinfo.display().to_string());
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "set -eu\n{functions}ingress_drivers {RUNNING} {}",
+            if edge { "1" } else { "''" }
+        ))
+        .output()
+        .expect("sh runs");
+    let said = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr).trim(),
+        String::from_utf8_lossy(&output.stdout).trim()
+    );
+    (output.status.success(), said.trim().to_owned())
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn an_ingress_node_s_kernel_is_refused_naming_what_its_network_lacks_in_the_worker_s_words() {
+    let (passed, said) = ingress_judged(A_WORKER_S_KERNEL, &[]);
+    assert!(passed && said.is_empty(), "{said}");
+    let modular = A_WORKER_S_KERNEL.replace("CONFIG_GENEVE=y", "CONFIG_GENEVE=m");
+    let (passed, said) = ingress_judged(&modular, &["geneve"]);
+    assert!(passed && said.is_empty(), "a module of it is had: {said}");
+    let (passed, said) = ingress_judged(
+        &without(&["DUMMY"]).replace("CONFIG_GENEVE=y", "CONFIG_GENEVE=m"),
+        &[],
+    );
+    assert!(!passed);
+    assert_eq!(
+        said,
+        "this host runs kernel 6.18.0-boxd5, which an ingress node cannot run on: it lacks the kernel's dummy driver, for the device the cluster's network answers from on its host, which this kernel is built without (CONFIG_DUMMY) and no module of which is installed for it; the kernel's geneve driver, for the tunnel to the workers, which this kernel is built to load as a module whose file is not installed for it (CONFIG_GENEVE=m, and modinfo finds no geneve) (a distribution's generic kernel has them all; a driver this kernel is built without may be added as a module DKMS builds for it)"
+    );
+    let (passed, said) = ingress_judged(&without(&["BPF_SYSCALL", "NET_XGRESS"]), &["-"]);
+    assert!(!passed);
+    assert!(
+        said.contains("it lacks a kernel built with CONFIG_BPF_SYSCALL, for the BPF programs of the cluster's network; a kernel built with CONFIG_NET_XGRESS, for tc's links (tcx) its programs are attached by ("),
+        "{said}"
+    );
+    let (passed, said) = ingress_judged(
+        &without(&[
+            "TUN",
+            "VHOST_NET",
+            "NF_TABLES",
+            "NFT_NAT",
+            "NFT_MASQ",
+            "NFT_SOCKET",
+            "NF_SOCKET_IPV4",
+            "NF_TABLES_IPV4",
+            "VXLAN",
+            "NFT_FIB_INET",
+            "NF_TABLES_INET",
+            "VETH",
+        ]),
+        &[],
+    );
+    assert!(
+        passed && said.is_empty(),
+        "what a worker alone uses is not asked of an ingress node: {said}"
+    );
 }
 
 #[cfg_attr(
@@ -362,5 +492,75 @@ fn a_kernel_without_the_socket_match_is_warned_of_and_never_refused() {
     assert!(
         said.contains("warning: kernel") && said.contains("CONFIG_DUMMY"),
         "{said}"
+    );
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn an_ingress_node_s_kernel_with_no_configuration_to_read_is_warned_of_and_taken() {
+    for edge in [false, true] {
+        let (passed, said) = ingress_judged_with(None, &[], edge);
+        assert!(passed, "{said}");
+        assert_eq!(
+            said,
+            format!(
+                "warning: kernel {RUNNING}'s configuration is not on the host: the drivers the cluster's network needs (dummy, geneve, BPF, tcx) are not checked; the ingress node says at its start which it lacks"
+            )
+        );
+    }
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn an_ingress_node_with_an_edge_card_is_warned_of_a_kernel_without_the_socket_match_and_taken() {
+    let config = without(&["NFT_SOCKET", "NF_SOCKET_IPV4"]);
+    let (passed, said) = ingress_judged_with(Some(&config), &[], false);
+    assert!(
+        passed && said.is_empty(),
+        "without an edge card nothing is asked of it: {said}"
+    );
+    let (passed, said) = ingress_judged_with(Some(&config), &[], true);
+    assert!(passed, "{said}");
+    assert_eq!(
+        said,
+        format!(
+            "warning: kernel {RUNNING} has no nft_socket (CONFIG_NFT_SOCKET), nf_socket_ipv4 (CONFIG_NF_SOCKET_IPV4): the ingress node runs without the rule that keeps its host from answering a caller's segment for a public port before its programs carry it"
+        )
+    );
+    assert!(
+        ingress_judged_with(Some(&config), &["nft_socket", "nf_socket_ipv4"], true)
+            .1
+            .is_empty(),
+        "modules of them are had"
+    );
+    let (passed, said) = ingress_judged_with(Some(&without(&["NFT_SOCKET", "GENEVE"])), &[], true);
+    assert!(
+        !passed && said.contains("warning: kernel") && said.contains("(CONFIG_GENEVE)"),
+        "{said}"
+    );
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_worker_s_kernel_without_conntrack_s_netlink_is_refused_naming_it() {
+    let (passed, said, _) = judged(Some(&without(&["NF_CT_NETLINK"])), &[], WORKER);
+    assert!(!passed);
+    assert!(
+        said.contains("the kernel's nf_conntrack_netlink driver, for forgetting the host's tracking of a machine's connections when its address goes to another machine, which this kernel is built without (CONFIG_NF_CT_NETLINK)"),
+        "{said}"
+    );
+    let modular = A_WORKER_S_KERNEL.replace("CONFIG_NF_CT_NETLINK=y", "CONFIG_NF_CT_NETLINK=m");
+    assert!(
+        judged(Some(&modular), &["nf_conntrack_netlink"], WORKER).0,
+        "a module of it is had"
     );
 }

@@ -174,6 +174,16 @@ fn the_order_kept_beside_is_a_list_in_arrival_order_whatever_the_writes() {
 /// spec's rules-5 passage says, and are not read here.
 const ORDER_FREE: &[(&str, &str, &str)] = &[
     (
+        "control/bin/src/by_address.rs",
+        "follow_names",
+        "gathers the names the ingress members are at into a set, to resolve each",
+    ),
+    (
+        "control/bin/src/by_address.rs",
+        "ingress",
+        "asks whether any ingress node is at the caller's address",
+    ),
+    (
         "control/bin/src/network.rs",
         "seen",
         "counts the sessions up and named over every worker's endpoint",
@@ -187,6 +197,11 @@ const ORDER_FREE: &[(&str, &str, &str)] = &[
         "control/bin/src/cluster.rs",
         "totals",
         "sums the workers' processors and memory",
+    ),
+    (
+        "control/bin/src/cluster.rs",
+        "join",
+        "asks whether any other member or control node has the asked name's raft id, to refuse the join; which one does is not used",
     ),
     (
         "control/bin/src/cluster.rs",

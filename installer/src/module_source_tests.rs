@@ -229,6 +229,10 @@ fn a_kernel_whose_headers_or_compiler_cannot_be_had_is_refused_in_words_that_nam
     assert!(ok, "the kernel's own gcc here is enough");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_release_without_the_modules_package_is_refused_for_every_worker_in_words() {
     let output = Command::new("sh")

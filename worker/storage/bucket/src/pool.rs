@@ -314,6 +314,10 @@ struct State {
     /// The tag of each piece this worker wrote or read and let go of since,
     /// for the life of its grant: its next put goes on it, with no HEAD.
     tags: HashMap<u64, ETag>,
+    /// The pieces their writer said are written in the bucket (by what it
+    /// pushed and was answered), for the life of their grant: known as a
+    /// kept tag is, though no tag of them is kept here.
+    said_written: std::collections::HashSet<u64>,
     /// Segments one of whose fresh pieces the store refused as there
     /// already: an earlier life not deleted, or a put of it landed late. A
     /// first write of another of their pieces takes its tag first.
@@ -355,6 +359,10 @@ struct Inner {
     /// for a test that lets the piece go there.
     #[cfg(test)]
     between: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once after a write's look at the bucket for a piece and before it
+    /// holds what it read, for a test that writes the piece there.
+    #[cfg(test)]
+    while_looked: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The store's answers that failed, by kind, as `objects` counts them.
     failed: Arc<crate::counted::Failed>,
     settings: Settings,
@@ -421,6 +429,8 @@ impl BucketPool {
             inner: Arc::new(Inner {
                 #[cfg(test)]
                 between: Mutex::new(None),
+                #[cfg(test)]
+                while_looked: Mutex::new(None),
                 objects: Arc::new(crate::counted::Counted {
                     objects,
                     failed: Arc::clone(&failed),
@@ -682,6 +692,55 @@ impl BucketPool {
         }
     }
 
+    /// How long the bucket is asked again before what it answers is taken:
+    /// the volume's patience.
+    pub fn patience(&self) -> Duration {
+        self.inner.settings.patience
+    }
+
+    /// Notes the pieces holding any of `[at, at + len)` as written in the
+    /// bucket, as their writer knows from what it pushed and was answered:
+    /// one found missing is waited for, never taken as empty, though this
+    /// pool keeps no tag of it (after a start, or a forget).
+    pub fn written(&self, at: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let piece = self.inner.settings.piece;
+        let mut state = self.inner.lock();
+        for id in at / piece..(at + len).div_ceil(piece) {
+            if !state.fresh.contains(&id) {
+                state.said_written.insert(id);
+            }
+        }
+    }
+
+    /// Lets go of the writes into `[at, at + len)` the bucket does not have
+    /// yet and no one waits on: a save that failed there, to be written
+    /// again from its start or in places of its own, whose buffered pieces
+    /// a later flush must never put in a place that may be another's by
+    /// then. What the bucket has of a piece is known as before (its tag
+    /// kept); a piece whose put is on its way, or whose writes wait for it,
+    /// is left as it is.
+    pub fn let_go_unwritten(&self, at: u64, len: u64) {
+        let piece = self.inner.settings.piece;
+        let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
+        let mut state = self.inner.lock();
+        for id in &ids {
+            let unflushed = state.pieces.get(id).is_some_and(|piece| {
+                piece.dirty
+                    && !piece.putting
+                    && piece.waiting.is_empty()
+                    && piece.answering.is_empty()
+            });
+            if unflushed {
+                Inner::let_go(&mut state, *id);
+            }
+        }
+        state.kept.retain(|kept| !ids.contains(kept));
+        self.inner.changed.notify_all();
+    }
+
     /// Lets go of what it keeps of `[at, at + len)`: the copies of pieces
     /// whose writing the bucket has (clean), and the fresh mark of pieces not
     /// written yet, as another worker writes them from now on. A piece with
@@ -764,6 +823,7 @@ impl BucketPool {
             state.pieces.remove(id);
             state.fresh.insert(*id);
             state.tags.remove(id);
+            state.said_written.remove(id);
         }
         state.kept.retain(|kept| !ids.contains(kept));
     }
@@ -990,7 +1050,8 @@ impl BucketPool {
                     }
                     piece => {
                         let known = piece.is_some_and(|piece| piece.etag.is_some())
-                            || state.tags.contains_key(&id);
+                            || state.tags.contains_key(&id)
+                            || state.said_written.contains(&id);
                         Some((id, within, from, len, known))
                     }
                 })
@@ -1078,6 +1139,7 @@ impl Inner {
     fn unknown(&self, state: &mut State, ids: &[u64]) {
         for id in ids {
             state.tags.remove(id);
+            state.said_written.remove(id);
             let segment = self.segment_of(*id);
             state.occupied.remove(&segment);
             state.shapes.remove(&segment);
@@ -1218,18 +1280,25 @@ impl Inner {
 
     /// Answers whether it was held as empty, a fresh piece.
     fn ensure(self: &Arc<Self>, id: u64, whole: bool) -> Result<bool, BucketError> {
-        let (fresh, kept, occupied) = {
-            let mut state = self.lock();
+        let (fresh, kept, occupied, written) = {
+            let state = self.lock();
             if state.pieces.contains_key(&id) {
                 return Ok(false);
             }
             let segment = self.segment_of(id);
+            // Read, not taken: a look below that fails leaves the piece's
+            // marks as they were, and they are let go only once the piece
+            // that replaces them is held.
             (
-                state.fresh.remove(&id),
-                state.tags.remove(&id),
+                state.fresh.contains(&id),
+                state.tags.get(&id).cloned(),
                 state.occupied.contains(&segment),
+                state.said_written.contains(&id),
             )
         };
+        // Known to be written: its tag kept, or its writer said so. Found
+        // missing, it is waited for, never taken as empty.
+        let known = kept.is_some() || written;
         let (data, len, etag) = match (fresh, whole) {
             // Its first write goes on there being none, but where another
             // fresh piece of its segment was found there, on the tag there.
@@ -1244,39 +1313,70 @@ impl Inner {
             // Written whole over an object the store appends to: read first,
             // so that bytes the bucket already has are told from new ones and
             // not put whole again.
-            (false, true) if self.objects.appends() => self.filled(id, kept.is_some())?,
+            (false, true) if self.objects.appends() => self.filled(id, known)?,
             // Written whole: on the tag it had when let go, or one HEAD's.
             (false, true) => (
                 vec![0; HEADER + self.piece()],
                 0,
-                match kept {
+                match kept.clone() {
                     Some(etag) => Some(etag),
                     None => self.head(id)?.and_then(|(_, etag)| etag),
                 },
             ),
-            (false, false) => self.filled(id, kept.is_some())?,
+            (false, false) => self.filled(id, known)?,
         };
         // What the bucket has of it, and as which writing: its first put is
         // on that writing, and goes on from its end where the store appends.
         let put_len = if etag.is_some() { len } else { 0 };
         let over_held = fresh && occupied && etag.is_some();
-        self.lock().pieces.entry(id).or_insert(Piece {
-            data,
-            len,
-            etag,
-            put_len,
-            changed_from: usize::MAX,
-            whole_next: false,
-            landed_maybe: false,
-            over_held,
-            shape: None,
-            dirty: false,
-            denied_said: false,
-            putting: false,
-            sent: None,
-            waiting: Vec::new(),
-            answering: Vec::new(),
-        });
+        #[cfg(test)]
+        {
+            let then = self
+                .while_looked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(then) = then {
+                then();
+            }
+        }
+        let mut state = self.lock();
+        // Held by another write meanwhile, or its marks moved while it was
+        // looked at (a put of it settled and let go, a new life, a forget):
+        // what was read may be of an older writing, and nothing is held for
+        // it. The write looks again, by what is known now.
+        if state.pieces.contains_key(&id)
+            || state.fresh.contains(&id) != fresh
+            || state.tags.get(&id) != kept.as_ref()
+        {
+            return Ok(false);
+        }
+        if fresh {
+            state.fresh.remove(&id);
+        }
+        if kept.is_some() {
+            state.tags.remove(&id);
+        }
+        state.pieces.insert(
+            id,
+            Piece {
+                data,
+                len,
+                etag,
+                put_len,
+                changed_from: usize::MAX,
+                whole_next: false,
+                landed_maybe: false,
+                over_held,
+                shape: None,
+                dirty: false,
+                denied_said: false,
+                putting: false,
+                sent: None,
+                waiting: Vec::new(),
+                answering: Vec::new(),
+            },
+        );
         Ok(fresh)
     }
 
@@ -1457,9 +1557,12 @@ impl Inner {
         };
         // The tag there is the one the put was asked on: no one wrote since,
         // and the refusal was the store's alone. The same put is asked again,
-        // an append still an append, never the piece put whole for it.
+        // an append still an append, never the piece put whole for it; but
+        // an append on a writing the store holds finished is never asked
+        // again, and the piece is put whole on that tag below.
         if let (Condition::IfMatch(asked), Some(there)) = (&put.condition, &etag)
             && asked == there
+            && (put.append.is_none() || self.objects.appends_to(there))
         {
             let again = Put {
                 held: true,
@@ -1958,5 +2061,15 @@ impl BucketPool {
             .between
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(between));
+    }
+
+    /// Runs `then` once, the next time a write has looked at the bucket for
+    /// a piece and not yet held what it read.
+    fn while_looked(&self, then: impl FnOnce() + Send + 'static) {
+        *self
+            .inner
+            .while_looked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(then));
     }
 }

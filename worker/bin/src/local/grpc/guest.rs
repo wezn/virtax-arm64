@@ -15,6 +15,7 @@ fn typed(t: api::Typed) -> init::Typed {
             In::Bytes(bytes) => Out::Chunk(init::Chunk {
                 bytes,
                 ended: false,
+                cut: false,
             }),
             In::Resize(s) => Out::Resize(init::Resize {
                 columns: s.columns,
@@ -166,6 +167,7 @@ impl api::inside_server::Inside for Local {
                     sent: Some(init::Chunk {
                         bytes: c.bytes,
                         ended: c.ended,
+                        cut: c.cut,
                     }),
                     ..Default::default()
                 },

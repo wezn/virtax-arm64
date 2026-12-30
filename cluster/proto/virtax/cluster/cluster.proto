@@ -94,6 +94,20 @@ message Member {
   // From rules 8: what the member's host has, as it last said; a worker
   // that has not said is x86-64.
   optional virtax.machine.Has has = 23;
+  // From rules 14, for a worker that is draining: what its drain still
+  // waits for, worked out by control when it answers; never in the record.
+  optional Holding holding = 24;
+  // From rules 14, of a worker that puts memory away: the bytes of its
+  // memory it lets its machines hold, as it last said. The record's own:
+  // control answers no caller with it.
+  optional uint64 memory_kept = 25;
+}
+
+message Holding {
+  // The disks the worker holds and has not let go, but one it said lost.
+  repeated string disks = 1;
+  // The machines moved from it that are still on their way.
+  repeated string arriving = 2;
 }
 
 message WorkerPool {
@@ -412,6 +426,21 @@ message State {
   // From rules 9: what each worker last said it has of what is pinned to
   // it, by worker, in the order they first said it.
   repeated PinnedSaid pins_held = 68;
+  // From rules 14: while a machine arrives, what each of its two workers
+  // last said it waits for, by machine; the record's alone.
+  repeated WaitingSaid waiting_said = 69;
+}
+
+// What a machine's workers said it waits for while it arrives, in the order
+// they said it: the last stands as the machine's `waiting`.
+message WaitingSaid {
+  string machine = 1;
+  repeated WaitingWords words = 2;
+}
+
+message WaitingWords {
+  string by = 1;
+  string why = 2;
 }
 
 // A thing of an ordered kind and the number it was taken in under, counted
@@ -619,6 +648,18 @@ message Reported {
     uint64 asked = 2;
     uint64 memory = 3;
   }
+  // From rules 12: the worker's local store lost the newest writes of
+  // `volume`, whose live layer it names, before the pool had them.
+  message Lost {
+    string volume = 1;
+    string live = 2;
+  }
+  // From rules 12: the worker's storage server serves `volume` at `live`
+  // again: the mark its word Lost set is lifted.
+  message Found {
+    string volume = 1;
+    string live = 2;
+  }
   oneof reported {
     Transition transition = 1;
     Granted granted = 2;
@@ -650,6 +691,8 @@ message Reported {
     string holds_nothing = 25;
     // From rules 11: the record takes it as the machine's memory.
     Reached reached = 26;
+    Lost lost = 27;
+    Found found = 28;
   }
   string by = 100;
   uint64 incarnation = 101;
@@ -711,4 +754,19 @@ message KeptNetwork {
   // From rules 7: what the network is connected to outside the cluster, as
   // it was made and as its targets were last changed.
   optional virtax.machine.Extern extern = 7;
+}
+
+// The control API's join refuses these two, so they are in this file, which
+// the API's own files import, and every SDK names them.
+
+// A join refused for its node's name: longer than a name in DNS may be.
+message NodeNameTooLong {
+  uint64 length = 1;
+  uint64 most = 2;
+}
+
+// A join of a worker refused for its address: a host name or an IPv6
+// address, where the packet path to its machines is IPv4.
+message WorkerNotAtAnIpv4Address {
+  string at = 1;
 }

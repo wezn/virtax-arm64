@@ -26,6 +26,11 @@ use virtax_program::testing::loopback;
 const PATIENCE: Duration = Duration::from_secs(30);
 const DEVELOPMENT_LICENSE: &str = include_str!("../../license/tests/vectors/opt-out.txt");
 const UNSENT: &str = "a usage report could not be sent";
+/// How long a leader may take to say a report was lost: nine times the 10 s
+/// a send is given (`reports::GIVEN_UP_AFTER`) before it is given up, so that
+/// a loaded machine only makes the word later, never missed. A leader that
+/// never says it still fails.
+const SAID_WITHIN: Duration = Duration::from_secs(90);
 
 fn configure(directory: &Path, addresses: &[Ipv4Addr], at: usize, report_to: &str) -> PathBuf {
     let controls: Vec<String> = addresses
@@ -470,11 +475,11 @@ async fn receiving(receiver: &Receiver) -> (String, Option<tokio::task::JoinHand
     }
 }
 
-async fn said_once(node: &Node, within: Duration) {
+async fn said_once(node: &Node) {
     let started = Instant::now();
     while node.unsent() == 0 {
         assert!(
-            started.elapsed() < within,
+            started.elapsed() < SAID_WITHIN,
             "the leader never said a report was lost: {}",
             node.said()
         );
@@ -483,10 +488,6 @@ async fn said_once(node: &Node, within: Duration) {
 }
 
 async fn as_always(receiver: Receiver, test: u8) {
-    let within = match receiver {
-        Receiver::Silent => Duration::from_secs(25),
-        _ => Duration::from_secs(15),
-    };
     let directory = tempfile::tempdir().expect("a directory");
     let addresses = addresses(3, test);
     let (report_to, serving) = receiving(&receiver).await;
@@ -506,7 +507,7 @@ async fn as_always(receiver: Receiver, test: u8) {
     let first = leader(&apis["ctl-0"], &proof, None).await;
     identified(&apis[&first], &proof).await;
     a_network_is_made(&apis[&first], &proof).await;
-    said_once(&nodes[&first], within).await;
+    said_once(&nodes[&first]).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(nodes[&first].unsent(), 1, "{}", nodes[&first].said());
 
@@ -519,7 +520,7 @@ async fn as_always(receiver: Receiver, test: u8) {
         .expect("another control node");
     let second = leader(&apis[&other], &proof, Some(&first)).await;
     a_network_is_made(&apis[&second], &proof).await;
-    said_once(&nodes[&second], within).await;
+    said_once(&nodes[&second]).await;
     let follower = apis
         .keys()
         .find(|name| **name != first && **name != second)

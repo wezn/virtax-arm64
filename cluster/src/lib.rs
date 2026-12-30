@@ -1,7 +1,7 @@
 pub const BUILD: &str = env!("VIRTAX_CLUSTER_BUILD");
 
 /// The rules this build can apply changes by, oldest to newest.
-pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 11 };
+pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 15 };
 
 /// The rules `state` names; a state from before there were numbered rules
 /// names none, and is at the first.
@@ -11,6 +11,8 @@ pub fn rules_of(state: &state::State) -> u32 {
 
 pub mod agreed;
 pub mod apply;
+#[cfg(feature = "apply-held")]
+pub mod apply_held;
 pub mod configuration;
 pub mod fabric;
 pub mod figures;
@@ -34,14 +36,18 @@ mod traced;
 #[cfg(test)]
 mod build_id_tests;
 #[cfg(test)]
+mod learners_tests;
+#[cfg(test)]
 mod restore_cut_tests;
+#[cfg(test)]
+mod start_proof_tests;
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 pub use configuration::{Common, Configuration, IngressConfig, Overcommit, Own, WorkerConfig};
-pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, Worker};
+pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, Worker, known_by};
 use openraft::BasicNode;
 use openraft::async_runtime::watch::WatchReceiver;
 pub use proposer::{Helds, NotProposed, Proposer, Said, Seen, Usage, Usages, never_proposed};
@@ -77,6 +83,8 @@ pub enum Unstarted {
     Raft(#[from] raft::Unstarted),
     #[error("this control node takes no part in the cluster: {0}")]
     Held(String),
+    #[error(transparent)]
+    Proof(#[from] proof::Unprovable),
 }
 
 /// How long a stopping node waits for its state to be kept.
@@ -131,6 +139,7 @@ pub struct Cluster {
     /// no copy.
     network: Option<raft::Network>,
     _raft_metrics: Option<raft::metrics::MetricsGuard>,
+    _learners: Option<LearnersGuard>,
 }
 
 /// Follows the control node `me` takes to lead, by `raft`'s metrics and what
@@ -159,6 +168,217 @@ fn forget_who_left(raft: &Raft, network: raft::Network) {
             network.keep_only(&members);
         }
     });
+}
+
+/// What the leader changes of its raft's learners so that they are the
+/// record's members, each at the address it joined with: the learners that
+/// are no member, to take out; the members that are no learner, to put in;
+/// and the learners at another address than their member's, to set there.
+/// A voter, a control node, is never among them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Learners {
+    pub out: std::collections::BTreeSet<u64>,
+    pub in_: BTreeMap<u64, BasicNode>,
+    pub moved: BTreeMap<u64, BasicNode>,
+    /// The raft ids two or more members' names share, with those names: an
+    /// id is a hash of a name, so two names may meet on one. Nothing is
+    /// changed of such an id's learner, whichever name it was made for.
+    pub shared: BTreeMap<u64, Vec<String>>,
+}
+
+impl Learners {
+    /// Whether there is nothing to change of the raft's learners.
+    pub fn is_empty(&self) -> bool {
+        self.out.is_empty() && self.in_.is_empty() && self.moved.is_empty()
+    }
+}
+
+/// The learners the record's members want of `membership`, as [`Learners`]
+/// says.
+pub fn learners_wanted(
+    state: &state::State,
+    membership: &openraft::Membership<u64, BasicNode>,
+) -> Learners {
+    learners_wanted_by(state, membership, |name| {
+        raft::id(&NodeName::from(name.to_owned()))
+    })
+}
+
+/// [`learners_wanted`] when the state read, applied up to `applied`, holds
+/// all that came before `membership`, the entry at `membership_at`: none
+/// while it is below. The membership is the newest entry appended, not the
+/// newest applied, and a learner is put in only after its member's Join is
+/// applied: a state below the membership may lack the Join of a learner it
+/// has, and would take that live learner for no member.
+pub fn learners_settled(
+    state: &state::State,
+    applied: u64,
+    membership: &openraft::Membership<u64, BasicNode>,
+    membership_at: Option<u64>,
+) -> Option<Learners> {
+    (Some(applied) >= membership_at).then(|| learners_wanted(state, membership))
+}
+
+/// [`learners_wanted`], with `id_of` the raft id of a node's name.
+fn learners_wanted_by(
+    state: &state::State,
+    membership: &openraft::Membership<u64, BasicNode>,
+    id_of: impl Fn(&str) -> u64,
+) -> Learners {
+    let voters: std::collections::BTreeSet<u64> = membership.voter_ids().collect();
+    let mut by_id: BTreeMap<u64, Vec<(String, BasicNode)>> = BTreeMap::new();
+    let mut unaddressed = std::collections::BTreeSet::new();
+    for member in state.table::<state::Members>().in_order() {
+        let Some(kind) = member.node.as_ref().and_then(|node| node.kind.as_ref()) else {
+            continue;
+        };
+        let (name, at) = match kind {
+            proto::learner::Kind::Ingress(proto::Ingress { name, at })
+            | proto::learner::Kind::Worker(proto::Worker { name, at }) => (name, at),
+        };
+        // A member with no address (an older build's row, or a join that
+        // gave none) is a member: its learner is not taken out, and none is
+        // moved or put in at "".
+        if at.is_empty() {
+            unaddressed.insert(id_of(name));
+            continue;
+        }
+        by_id
+            .entry(id_of(name))
+            .or_default()
+            .push((name.clone(), BasicNode::new(at.as_str())));
+    }
+    let mut learners = Learners::default();
+    let mut wanted: BTreeMap<u64, BasicNode> = BTreeMap::new();
+    for (id, named) in by_id {
+        if voters.contains(&id) || unaddressed.contains(&id) {
+            continue;
+        }
+        match <[(String, BasicNode); 1]>::try_from(named) {
+            Ok([(_, node)]) => {
+                wanted.insert(id, node);
+            }
+            Err(named) => {
+                learners
+                    .shared
+                    .insert(id, named.into_iter().map(|(name, _)| name).collect());
+            }
+        }
+    }
+    for (id, node) in membership.nodes() {
+        if voters.contains(id) || learners.shared.contains_key(id) || unaddressed.contains(id) {
+            continue;
+        }
+        match wanted.get(id) {
+            None => {
+                learners.out.insert(*id);
+            }
+            Some(wanted) if wanted.addr != node.addr => {
+                learners.moved.insert(*id, wanted.clone());
+            }
+            Some(_) => {}
+        }
+    }
+    for (id, node) in wanted {
+        if membership.get_node(&id).is_none() {
+            learners.in_.insert(id, node);
+        }
+    }
+    learners
+}
+
+/// How often the leader looks that its raft's learners are the members.
+const LEARNERS_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// While this node leads, sets its raft's learners to the record's members
+/// ([`learners_wanted`]), whichever control node a join or a leave reached:
+/// a follower's own step of it is refused by the raft, and so is made here.
+/// One change of the membership at a time; what it cannot make now it makes
+/// at a later look.
+fn keep_learners(raft: &Raft, repository: Arc<Repository>) -> LearnersGuard {
+    let raft = raft.clone();
+    let task = tokio::spawn(async move {
+        let mut every = tokio::time::interval(LEARNERS_EVERY);
+        // The ids last said to be shared.
+        let mut shared: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            every.tick().await;
+            if !raft.is_leader() {
+                continue;
+            }
+            let (membership, membership_at) = {
+                let metrics = raft.metrics();
+                let metrics = metrics.borrow_watched();
+                (
+                    metrics.membership_config.membership().clone(),
+                    metrics
+                        .membership_config
+                        .log_id()
+                        .as_ref()
+                        .map(|at| at.index),
+                )
+            };
+            // The membership is the newest entry appended; the state read
+            // must hold all that came before it (learners_settled).
+            let (applied, state) = repository.agreed();
+            let Some(learners) = learners_settled(&state, applied.0, &membership, membership_at)
+            else {
+                continue;
+            };
+            if learners.shared != shared {
+                for (id, names) in &learners.shared {
+                    tracing::warn!(
+                        id,
+                        names = names.join(", "),
+                        "these members' names have one raft id: the leader changes nothing of that id's learner, which may be sent another member's changes or none; one of them should leave and join under another name"
+                    );
+                }
+                shared.clone_from(&learners.shared);
+            }
+            if learners.is_empty() {
+                continue;
+            }
+            tracing::info!(
+                ?learners,
+                "the leader sets its raft's learners to the members"
+            );
+            let changed = async {
+                if !learners.out.is_empty() {
+                    raft.change_membership(
+                        openraft::ChangeMembers::RemoveNodes(learners.out.clone()),
+                        false,
+                    )
+                    .await?;
+                }
+                if !learners.moved.is_empty() {
+                    raft.change_membership(
+                        openraft::ChangeMembers::SetNodes(learners.moved.clone()),
+                        false,
+                    )
+                    .await?;
+                }
+                for (id, node) in &learners.in_ {
+                    raft.add_learner(*id, node.clone(), false).await?;
+                }
+                anyhow::Ok(())
+            };
+            if let Err(error) = changed.await {
+                tracing::debug!(%error, "the raft's learners are set at a later look");
+            }
+        }
+    });
+    LearnersGuard(task.abort_handle())
+}
+
+/// Ends the leader's look at its raft's learners with the node: the look
+/// holds a handle of the raft, which would keep it, and its store, open.
+struct LearnersGuard(tokio::task::AbortHandle);
+
+impl Drop for LearnersGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 fn follow_leader(
@@ -208,8 +428,8 @@ impl Cluster {
         }
     }
 
-    pub fn new(node: Node, common: Common) -> Result<Self, virtax_program::Error> {
-        let proof = NodeProof::new(common.node_key.as_ref());
+    pub fn new(node: Node, common: Common) -> Result<Self, Unstarted> {
+        let proof = NodeProof::new(Some(&common.node_key))?;
         let heard = Arc::<heard::Heard>::default();
         let proposer = Proposer::new(
             node.name().clone(),
@@ -242,6 +462,7 @@ impl Cluster {
             reports_answer: ReportsAnswer::default(),
             network: None,
             _raft_metrics: None,
+            _learners: None,
         })
     }
 
@@ -268,7 +489,7 @@ impl Cluster {
         keep: &Path,
         applies: proto::Applies,
     ) -> Result<Self, Unstarted> {
-        let proof = NodeProof::new(common.node_key.as_ref());
+        let proof = NodeProof::new(Some(&common.node_key))?;
         let network = raft::Network::new(proof.clone());
         let (raft, shared) =
             raft::start_applying(node.name(), keep, network.clone(), applies).await?;
@@ -301,6 +522,7 @@ impl Cluster {
         let repository = Arc::new(Repository::new(Some(shared), node.name().as_str()));
         let raft_metrics = raft::metrics::observe(&raft, &common.controls, Arc::clone(&repository));
         forget_who_left(&raft, network.clone());
+        let learners = keep_learners(&raft, Arc::clone(&repository));
         let leader = follow_leader(&raft, raft::id(node.name()), Arc::clone(&heard));
         Ok(Self {
             node,
@@ -323,6 +545,7 @@ impl Cluster {
             reports_answer: ReportsAnswer::default(),
             network: Some(network),
             _raft_metrics: Some(raft_metrics),
+            _learners: Some(learners),
         })
     }
 
@@ -395,6 +618,34 @@ impl Cluster {
         .ok_or_else(|| tonic::Status::unavailable("the control node asked does not lead"))
     }
 
+    /// How far the cluster has agreed, as the leader knows it while it is
+    /// sure that it leads: answered here when this node leads, asked of the
+    /// leader otherwise. Unimplemented, as it came, from a leader whose build
+    /// does not answer it; [`NotProposed::NoLeader`] for anything else that
+    /// leaves it unknown: no leader known, none that answers within
+    /// [`raft::SURE_WITHIN`] once reached, or one not sure that it leads.
+    pub async fn agreed_up_to(&self) -> Result<Position, tonic::Status> {
+        if let Some(raft) = self.raft.as_ref().filter(|raft| raft.is_leader()) {
+            return raft::agreed_up_to(raft).await;
+        }
+        let no_leader = || NotProposed::NoLeader.status();
+        let leader = self.leader().ok_or_else(no_leader)?;
+        let channel = virtax_program::tcp_channel(leader.at.as_str(), ports::NODES)
+            .map_err(|_| no_leader())?;
+        let mut nodes =
+            proto::nodes_client::NodesClient::with_interceptor(channel, self.proof.carry());
+        match tokio::time::timeout(
+            raft::SURE_WITHIN,
+            nodes.agreed_up_to(proto::AgreedUpToRequest {}),
+        )
+        .await
+        {
+            Ok(Ok(answer)) => Ok(Position(answer.into_inner().at)),
+            Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => Err(status),
+            Ok(Err(_)) | Err(_) => Err(no_leader()),
+        }
+    }
+
     /// When the leader raises the rules, asked of the leader: (to, due) as it
     /// watches, None when it watches nothing; an error when no leader can be
     /// asked. This node answers itself when it leads.
@@ -435,6 +686,26 @@ impl Cluster {
 
     pub fn controls(&self) -> &[Control] {
         &self.common.controls
+    }
+
+    /// The control nodes of the cluster as this node's raft has them: its
+    /// voters, by their ids ([`raft::voters`]). A control node is among them
+    /// whether or not this node's configuration names it; a worker or an
+    /// ingress node never is, nor a member that left. None on a node with no
+    /// raft.
+    pub fn voters(&self) -> std::collections::BTreeSet<u64> {
+        use openraft::async_runtime::watch::WatchReceiver;
+        self.raft
+            .as_ref()
+            .map(|raft| {
+                raft::voters(
+                    raft.metrics()
+                        .borrow_watched()
+                        .membership_config
+                        .membership(),
+                )
+            })
+            .unwrap_or_default()
     }
 
     pub fn repository(&self) -> &Arc<Repository> {

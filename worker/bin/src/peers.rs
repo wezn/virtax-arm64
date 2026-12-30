@@ -339,9 +339,12 @@ impl Peers {
         let Some(built) = built else {
             return Ok(());
         };
-        if let Some(why) = self.lacks_msrs(built) {
-            tracing::warn!(%machine, "a coming machine is refused: {why}");
-            return Err(cannot_run_here(machine, why));
+        // What a state carries of MSRs is its host's list, not what the
+        // machine was shown: the restore here leaves out one this KVM does
+        // not take while it holds its reset value, and refuses one that
+        // holds anything else. It decides; this is only said.
+        if let Some(lacking) = self.lacks_msrs(built) {
+            tracing::info!(%machine, lacking, "a coming machine's state may carry MSRs this host's KVM does not take: its restore here leaves out those at their reset value and refuses any other");
         }
         let Some(here) = &self.processors else {
             return Ok(());
@@ -367,9 +370,9 @@ impl Peers {
         Err(cannot_run_here(machine, why))
     }
 
-    /// Why a machine built as `built` cannot be restored here for the MSRs its
-    /// state carries: those this host's KVM does not take; none when it takes
-    /// them all, or when either side does not say.
+    /// The MSRs a machine built as `built` may carry in its state that this
+    /// host's KVM does not take; none when it takes them all, or when either
+    /// side does not say.
     fn lacks_msrs(&self, built: &virtax_vmm::AsBuilt) -> Option<String> {
         let here = self.msrs.as_ref()?;
         let lacking: Vec<String> = built
@@ -378,12 +381,7 @@ impl Peers {
             .filter(|msr| !here.contains(msr))
             .map(|msr| format!("{msr:#x}"))
             .collect();
-        (!lacking.is_empty()).then(|| {
-            format!(
-                "its KVM does not take every MSR the machine's state carries; it lacks {}",
-                lacking.join(", ")
-            )
-        })
+        (!lacking.is_empty()).then(|| lacking.join(", "))
     }
 
     async fn ask(&self, asked: Asked) -> Result<(), Status> {

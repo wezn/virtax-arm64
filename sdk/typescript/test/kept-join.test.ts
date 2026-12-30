@@ -145,3 +145,72 @@ test("joinAgain goes on after what the caller had and writes again, once, what t
   expect(joined.missed()).toBe(3);
   await joined.close();
 });
+
+/** The exec takes nothing of what is typed, as if the end were lost with the call; the join says READ and records what is typed to it. */
+async function joinedAfterAnEnd(read: number): Promise<{ typed: string[] }> {
+  let exec: grpc.ServerDuplexStream<any, any> | undefined;
+  const typed: string[] = [];
+  cluster = await control({
+    handlers: {
+      "Inside.Exec": (call: grpc.ServerDuplexStream<any, any>) =>
+        new Promise<void>((resolve) => {
+          exec = call;
+          call.once("data", () => call.sendMetadata(new grpc.Metadata()));
+          call.on("cancelled", () => resolve());
+          call.on("finish", () => resolve());
+        }),
+      "Inside.Join": (call: grpc.ServerDuplexStream<any, any>) =>
+        new Promise<void>((resolve) => {
+          call.once("data", () => {
+            exec?.write({ taken: {} });
+            exec?.end();
+            call.sendMetadata(new grpc.Metadata());
+            call.write({ joined: { read } });
+            call.on("data", (more: any) => {
+              if (more["typed"]?.["bytes"]) typed.push(decoder.decode(more["typed"]["bytes"]));
+              if (more["typed"]?.["end"]) typed.push("<end>");
+            });
+          });
+          call.on("cancelled", () => resolve());
+          call.on("finish", () => resolve());
+        }),
+    },
+  });
+  return { typed };
+}
+
+test("joinAgain writes the end of the command's input again when it was written: on its own input always", async () => {
+  const { typed } = await joinedAfterAnEnd(8);
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  const first = await client.machine.spawn("mch_m1", ["wc", "-c"], { keep: true, as: "count" });
+  await first.write("12345678");
+  await first.end();
+  const joined = await within(first.joinAgain(), 3_000);
+  await Bun.sleep(200);
+  expect(typed).toEqual(["<end>"]);
+  await joined.close();
+});
+
+test("on a terminal, joinAgain writes the end again only when the command had not read all that was written", async () => {
+  const unread = await joinedAfterAnEnd(1);
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  let first = await client.machine.spawn("mch_m1", ["sh"], { keep: true, as: "shell", terminal: { columns: 80, rows: 24 } });
+  await first.write("ls\n");
+  await first.end();
+  let joined = await within(first.joinAgain(), 3_000);
+  await Bun.sleep(200);
+  expect(unread.typed).toEqual(["s\n", "<end>"]);
+  await joined.close();
+  await client.close();
+  await cluster?.close();
+
+  const all = await joinedAfterAnEnd(3);
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  first = await client.machine.spawn("mch_m1", ["sh"], { keep: true, as: "shell", terminal: { columns: 80, rows: 24 } });
+  await first.write("ls\n");
+  await first.end();
+  joined = await within(first.joinAgain(), 3_000);
+  await Bun.sleep(200);
+  expect(all.typed).toEqual([]);
+  await joined.close();
+});

@@ -1,9 +1,11 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/atomic.h>
+#include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/irq_work.h>
+#include <linux/kthread.h>
 #include <linux/kobject.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -51,6 +53,10 @@ void virtax_guest_forget_slots(struct virtax_page *page);
 void virtax_guest_take(struct virtax_page *page, struct virtax_taken *taken);
 const char *virtax_guest_why(u32 why);
 void virtax_guest_forget(struct virtax_taken *taken);
+void virtax_guest_know_reseeds(struct virtax_page *page);
+void virtax_guest_forget_reseeds(struct virtax_page *page);
+static void take_randomness(void);
+void virtax_guest_random(const struct virtax_page *page, u8 random[VIRTAX_RANDOM]);
 
 static struct virtax_page *page;
 static atomic64_t seen;
@@ -116,13 +122,118 @@ static void restore(struct work_struct *work)
 static DECLARE_WORK(restoring, restore);
 
 #ifdef CONFIG_X86
+/* The hotplug's registers, at the vmm's fixed address on x86-64. */
+#define VIRTAX_HOTPLUG 0xe0100000UL
+#define VIRTAX_HOTPLUG_EVENTS 0xc
+
+static void __iomem *hotplug;
+static atomic_t carried_heard = ATOMIC_INIT(0);
+
 static void queue(struct irq_work *work)
 {
+	if (atomic_xchg(&carried_heard, 0))
+		take_randomness();
 	schedule_work(&restoring);
 }
 
 static DEFINE_IRQ_WORK(queueing, queue);
 #endif
+
+/*
+ * A carry's new randomness is taken on the processor the carry is told on,
+ * before that processor runs anything else of the machine: a thread of the
+ * highest real-time class bound to it is woken where the notice is taken,
+ * and the processor goes to it before it goes back to whatever it ran. It
+ * mixes the vmm's fresh bytes into the kernel's pool and has the kernel
+ * reseed its generator from it, so that every later draw on any processor
+ * is of the new seed, and then rings the vmm (the generation's bit written
+ * to the hotplug's EVENTS), which holds the machine's other processors until
+ * it does. The restore that follows gives the same bytes again, credited.
+ */
+#define VIRTAX_EVENT_GENERATION 1
+
+static struct task_struct *reseeder;
+static struct file *urandom;
+static void __iomem *ring;
+static atomic_t to_reseed = ATOMIC_INIT(0);
+
+static int reseed(void *unused)
+{
+	u8 random[VIRTAX_RANDOM];
+	long reseeded;
+
+	while (!kthread_should_stop()) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (!atomic_xchg(&to_reseed, 0)) {
+			schedule();
+			continue;
+		}
+		__set_current_state(TASK_RUNNING);
+		virtax_guest_random(page, random);
+		add_device_randomness(random, sizeof(random));
+		memzero_explicit(random, sizeof(random));
+		reseeded = urandom->f_op->unlocked_ioctl(urandom, RNDRESEEDCRNG, 0);
+		writel(VIRTAX_EVENT_GENERATION, ring);
+		if (reseeded)
+			pr_warn("the kernel's generator was not reseeded at the carry: %ld\n", reseeded);
+	}
+	__set_current_state(TASK_RUNNING);
+	return 0;
+}
+
+/* Where the carry is heard, on processor 0: its new randomness is taken next. */
+static void take_randomness(void)
+{
+	if (!reseeder)
+		return;
+	atomic_set(&to_reseed, 1);
+	wake_up_process(reseeder);
+}
+
+/*
+ * Starts taking carries' randomness, ringing at `rung` (the hotplug's EVENTS),
+ * and says so to the vmm; without a generator to reseed, a ring or the
+ * thread, nothing is said and the vmm holds no processor.
+ */
+static void start_reseeding(void __iomem *rung)
+{
+	struct task_struct *thread;
+
+	if (!rung)
+		return;
+	urandom = filp_open("/dev/urandom", O_RDONLY, 0);
+	if (IS_ERR(urandom) || !urandom->f_op->unlocked_ioctl) {
+		pr_warn("/dev/urandom cannot be opened: a carry's randomness is taken by the work that follows its notice\n");
+		if (!IS_ERR(urandom))
+			filp_close(urandom, NULL);
+		urandom = NULL;
+		return;
+	}
+	thread = kthread_create(reseed, NULL, "virtax-reseed");
+	if (IS_ERR(thread)) {
+		filp_close(urandom, NULL);
+		urandom = NULL;
+		return;
+	}
+	kthread_bind(thread, 0);
+	sched_set_fifo(thread);
+	ring = rung;
+	reseeder = thread;
+	wake_up_process(thread);
+	virtax_guest_know_reseeds(page);
+}
+
+static void stop_reseeding(void)
+{
+	if (reseeder) {
+		virtax_guest_forget_reseeds(page);
+		kthread_stop(reseeder);
+	}
+	reseeder = NULL;
+	if (urandom)
+		filp_close(urandom, NULL);
+	urandom = NULL;
+}
 
 static bool changed(atomic64_t *seen_value, u64 now)
 {
@@ -139,6 +250,8 @@ static int nmi(unsigned int type, struct pt_regs *regs)
 
 	if (!carried && !resumed)
 		return NMI_DONE;
+	if (carried)
+		atomic_set(&carried_heard, 1);
 	irq_work_queue(&queueing);
 	return NMI_HANDLED;
 }
@@ -187,7 +300,10 @@ static int __init virtax_guest_init(void)
 	if (error)
 		goto remove;
 	virtax_guest_know_resumes(page);
-	pr_info("ready at sequence %llu\n", last_sequence);
+	hotplug = ioremap(VIRTAX_HOTPLUG, PAGE_SIZE);
+	start_reseeding(hotplug ? hotplug + VIRTAX_HOTPLUG_EVENTS : NULL);
+	pr_info("ready at sequence %llu%s\n", last_sequence,
+		reseeder ? ", taking carries' randomness first" : "");
 	return 0;
 remove:
 	kobject_put(directory);
@@ -200,6 +316,9 @@ static void __exit virtax_guest_exit(void)
 {
 	unregister_nmi_handler(NMI_LOCAL, "virtax");
 	irq_work_sync(&queueing);
+	stop_reseeding();
+	if (hotplug)
+		iounmap(hotplug);
 	cancel_work_sync(&restoring);
 	kobject_put(directory);
 	memunmap(page);
@@ -445,6 +564,8 @@ static irqreturn_t notice(int irq, void *unused)
 		atomic_inc(&regivens);
 		mod_delayed_work(system_wq, &following, 0);
 	}
+	if (carried)
+		take_randomness();
 	if (carried || resumed)
 		schedule_work(&restoring);
 	/*
@@ -509,7 +630,10 @@ static int virtax_guest_probe(struct platform_device *device)
 	error = request_irq(irq, notice, 0, "virtax", NULL);
 	if (error)
 		goto unslot;
+	/* Taken on processor 0, which runs alone after a carry until it rings. */
+	irq_set_affinity(irq, cpumask_of(0));
 	virtax_guest_know_resumes(page);
+	start_reseeding(slots ? slots + VIRTAX_SLOTS_EVENTS : NULL);
 	/* Said only once the slots are mapped and the notice taken. */
 	/*
 	 * Said, and then what the vmm may have told before the line was taken
@@ -549,6 +673,7 @@ static void virtax_guest_remove(struct platform_device *device)
 	if (slots)
 		virtax_guest_forget_slots(page);
 	free_irq(platform_get_irq(device, 0), NULL);
+	stop_reseeding();
 	/*
 	 * Nothing new comes once the line is freed; what came already is done,
 	 * so that each device asked to go is let go and written back, and the

@@ -23,7 +23,9 @@ fn ticks(stat: &str) -> Option<Ticks> {
         .map(str::parse)
         .collect::<Result<_, _>>()
         .ok()?;
-    let all: u64 = counts.iter().sum();
+    // user, nice, system, idle, iowait, irq, softirq and steal: what follows
+    // (guest, guest_nice) is counted in user and nice already.
+    let all: u64 = counts.iter().take(8).sum();
     let idle = counts.get(3).copied().unwrap_or(0) + counts.get(4).copied().unwrap_or(0);
     Some(Ticks {
         busy: all - idle,
@@ -195,6 +197,11 @@ fn read(path: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
+/// The bytes the kernel could hand out now without swapping.
+pub fn memory_available() -> Option<u64> {
+    bytes(&read("/proc/meminfo"), "MemAvailable:")
+}
+
 pub fn host_memory() -> u64 {
     memory_total(&read("/proc/meminfo")).unwrap_or(0)
 }
@@ -237,6 +244,27 @@ async fn on_own_thread_every<C: Cluster>(
         .map_err(anyhow::Error::from)
 }
 
+/// What a worker says of the memory it puts away: nothing when its
+/// configuration puts none away; else what its host module holds, or, when
+/// the module cannot be read this time, what it last said (none read yet:
+/// nothing put away and no room), so that the cluster, which counts a worker
+/// that puts memory away apart from one that does not, never sees it flip
+/// between the two while its configuration stays as it is.
+fn put_away_said(
+    putting_away: bool,
+    held: impl FnOnce() -> Option<(u64, u64)>,
+    last: &mut Option<(u64, u64)>,
+) -> Option<(u64, u64)> {
+    if !putting_away {
+        return None;
+    }
+    let held = held();
+    if held.is_some() {
+        *last = held;
+    }
+    Some(last.unwrap_or((0, 0)))
+}
+
 async fn measure<C: Cluster>(
     cluster: Arc<C>,
     stop: CancellationToken,
@@ -255,6 +283,7 @@ async fn measure<C: Cluster>(
     let mut before_psi_io = None;
     let mut before_swap: Option<SwapPages> = None;
     let mut last_at = Instant::now();
+    let mut last_away = None;
     let mut every = tokio::time::interval(every);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -268,7 +297,7 @@ async fn measure<C: Cluster>(
 
         let after = ticks(&read("/proc/stat"));
         let meminfo = read("/proc/meminfo");
-        let away = putting_away.then(crate::away::held).flatten();
+        let away = put_away_said(putting_away, crate::away::held, &mut last_away);
         let disk = heard.disk();
         let usage = Usage {
             load: load(&read("/proc/loadavg"), cpus).unwrap_or(0.0),
@@ -338,6 +367,28 @@ mod own_thread_tests;
 mod tests {
     use super::*;
 
+    /// A worker that puts memory away says so at every report, a reading of
+    /// its host module that fails included: what it last read, or none put
+    /// away and no room before it has read once. One that puts none away
+    /// says nothing of it.
+    #[test]
+    fn a_worker_that_puts_memory_away_says_so_at_every_report() {
+        let mut last = None;
+        assert_eq!(put_away_said(true, || None, &mut last), Some((0, 0)));
+        assert_eq!(
+            put_away_said(true, || Some((5, 9)), &mut last),
+            Some((5, 9))
+        );
+        assert_eq!(put_away_said(true, || None, &mut last), Some((5, 9)));
+        assert_eq!(
+            put_away_said(true, || Some((6, 8)), &mut last),
+            Some((6, 8))
+        );
+        let mut none = None;
+        assert_eq!(put_away_said(false, || Some((5, 9)), &mut none), None);
+        assert_eq!(put_away_said(false, || None, &mut none), None);
+    }
+
     /// The report says of each pinned layer what the storage server last
     /// told: whole; not yet, with no room named while it is being fetched;
     /// or not, with the room the worker's own disk lacks for it.
@@ -405,6 +456,42 @@ mod tests {
         assert!((load("3.00 2.00 1.00 1/100 42", 4).unwrap() - 0.75).abs() < 1e-9);
         let used = memory("MemTotal: 1000 kB\nMemFree: 10 kB\nMemAvailable: 250 kB\n").unwrap();
         assert!((used - 0.75).abs() < 1e-9);
+    }
+
+    /// The time the processors run machines is counted once: Linux counts a
+    /// guest's time in user and again in guest, and a niced guest's in nice
+    /// and again in guest_nice. A host whose processors run machines half
+    /// the time and are idle the rest is half busy. A line of a kernel that
+    /// gives fewer columns reads as well.
+    #[test]
+    fn a_host_s_time_running_machines_is_counted_busy_once() {
+        let before = ticks(
+            "cpu  0 0 0 0 0 0 0 0 0 0
+",
+        )
+        .unwrap();
+        let after = ticks(
+            "cpu  400 100 0 500 0 0 0 0 400 100
+",
+        )
+        .unwrap();
+        assert!(
+            (busy(before, after) - 0.5).abs() < 1e-9,
+            "{}",
+            busy(before, after)
+        );
+        let short = ticks(
+            "cpu  100 0 100 800
+",
+        )
+        .unwrap();
+        assert_eq!(
+            short,
+            Ticks {
+                busy: 200,
+                all: 1000
+            }
+        );
     }
 
     #[test]

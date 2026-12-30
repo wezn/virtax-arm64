@@ -6,29 +6,9 @@ use std::time::{Duration, Instant};
 
 use crate::{Config, PoolVolume, Target};
 
-const SUBSYSTEM: &str = "nqn.2024-08.com.vastdata:67d8742a-30d3-5c08-80df-405e43fae9a3:storage-test-32715:storage-test-32715-block";
-const HOST_NQN: &str = "nqn.2014-08.sh.latitude:id:sv-ogXka9ZxM0JdB";
-const STORAGE_1: [u8; 16] = nguid("ce523a37-6d45-4c82-8c87-26be7a23ffe0");
-const STORAGE_2: [u8; 16] = nguid("91cfa70d-b9f2-45d5-8c87-26d8c80e4e54");
 const OURS: u64 = 64 << 30;
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
-
-const fn nguid(text: &str) -> [u8; 16] {
-    let t = text.as_bytes();
-    let mut out = [0u8; 16];
-    let (mut i, mut o) = (0, 0);
-    while o < 16 {
-        if t[i] == b'-' {
-            i += 1;
-            continue;
-        }
-        out[o] = (nibble(t[i]) << 4) | nibble(t[i + 1]);
-        i += 2;
-        o += 1;
-    }
-    out
-}
 
 const fn nibble(c: u8) -> u8 {
     match c {
@@ -47,22 +27,56 @@ fn logs() {
         .try_init();
 }
 
+/// What reaches the pool, from the environment: its first address, its
+/// subsystem and this host's NQN and id, each named by the variable that
+/// gives it when it is missing.
+/// The NGUID the variable `name` gives, of a volume of the pool.
+fn volume(name: &str) -> [u8; 16] {
+    let text = std::env::var(name)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| panic!("{name} is not set: this test needs the pool"));
+    let hex: Vec<u8> = text.bytes().filter(|c| *c != b'-').collect();
+    assert_eq!(hex.len(), 32, "{name} is a UUID");
+    let mut id = [0u8; 16];
+    for (o, pair) in id.iter_mut().zip(hex.as_chunks::<2>().0) {
+        *o = (nibble(pair[0]) << 4) | nibble(pair[1]);
+    }
+    id
+}
+
+/// storage-2, the volume these tests write to.
+fn storage_2() -> [u8; 16] {
+    volume("VIRTAX_TRY_POOL_NGUID")
+}
+
 fn target() -> Target {
-    let host_id =
-        std::env::var("VIRTAX_POOL_HOST_ID").expect("VIRTAX_POOL_HOST_ID names this host's id");
+    let given = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| panic!("{name} is not set: this test needs the pool"))
+    };
+    let addr = given("VIRTAX_TRY_POOL_ADDR");
+    let subsystem = given("VIRTAX_TRY_POOL_SUBSYSTEM");
+    let host_nqn = given("VIRTAX_TRY_POOL_HOST_NQN");
+    let host_id = given("VIRTAX_POOL_HOST_ID");
     let hex: Vec<u8> = host_id.bytes().filter(|c| *c != b'-').collect();
     assert_eq!(hex.len(), 32, "the host id is a UUID");
     let mut id = [0u8; 16];
     for (o, pair) in id.iter_mut().zip(hex.as_chunks::<2>().0) {
         *o = (nibble(pair[0]) << 4) | nibble(pair[1]);
     }
-    let base = u32::from(Ipv4Addr::new(10, 248, 213, 180));
+    let base = u32::from(
+        addr.parse::<Ipv4Addr>()
+            .expect("VIRTAX_TRY_POOL_ADDR is an IPv4 address"),
+    );
     Target {
         paths: (0..16)
             .map(|i| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(base + i), 4420)))
             .collect(),
-        subsystem: SUBSYSTEM.to_owned(),
-        host_nqn: HOST_NQN.to_owned(),
+        subsystem,
+        host_nqn,
         host_id: id,
     }
 }
@@ -140,7 +154,10 @@ fn identify_both_volumes() {
         c.in_capsule(),
         id.max_h2c_data
     );
-    for (name, nguid) in [("storage-1", STORAGE_1), ("storage-2", STORAGE_2)] {
+    for (name, nguid) in [
+        ("storage-1", volume("VIRTAX_TRY_POOL_SECOND_NGUID")),
+        ("storage-2", storage_2()),
+    ] {
         let n = id
             .namespaces
             .iter()
@@ -164,7 +181,7 @@ fn writes_flush_and_read_back_over_several_connections() {
     logs();
     let seed = seed();
     let base = ours(0, GIB);
-    let v = open(STORAGE_2, 8, 0);
+    let v = open(storage_2(), 8, 0);
     let started = Instant::now();
     thread::scope(|s| {
         for t in 0..16u64 {
@@ -188,7 +205,7 @@ fn writes_flush_and_read_back_over_several_connections() {
         started.elapsed().as_secs_f64() * 1e3
     );
     drop(v);
-    let other = open(STORAGE_2, 4, 8);
+    let other = open(storage_2(), 4, 8);
     let mut bad = 0;
     for n in 0..256u64 {
         let at = base + n * 2 * MIB;
@@ -207,7 +224,7 @@ fn a_connection_killed_mid_run_is_made_again_and_the_io_completes() {
     logs();
     let seed = seed();
     let base = ours(GIB, GIB);
-    let v = open(STORAGE_2, 2, 2);
+    let v = open(storage_2(), 2, 2);
     let total = 512u64;
     let size = 256 << 10;
     let (tx, rx) = mpsc::channel();
@@ -281,7 +298,7 @@ fn commands_over_1_mib_are_split() {
     logs();
     let seed = seed();
     let at = ours(2 * GIB, 16 * MIB);
-    let v = open(STORAGE_2, 2, 4);
+    let v = open(storage_2(), 2, 4);
     assert!(v.largest_command() <= MIB);
     let data = pattern(seed, at, (16 * MIB) as usize);
     v.write(at, &data).expect("writes 16 MiB in one call");

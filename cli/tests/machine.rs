@@ -639,6 +639,7 @@ impl i::inside_server::Inside for Fake {
             i::Chunk {
                 bytes: answer.into_bytes(),
                 ended: false,
+                cut: false,
             },
         )]))))
     }
@@ -725,6 +726,7 @@ impl i::inside_server::Inside for Fake {
             let ended = || i::Chunk {
                 bytes: Vec::new(),
                 ended: true,
+                cut: false,
             };
             let mut first_ends = false;
             while let Ok(Some(message)) = sent.message().await {
@@ -741,6 +743,7 @@ impl i::inside_server::Inside for Fake {
                                 .send(Ok(i::Chunk {
                                     bytes: b"bye".to_vec(),
                                     ended: false,
+                                    cut: false,
                                 }))
                                 .await;
                             let _ = sender.send(Ok(ended())).await;
@@ -767,6 +770,7 @@ impl i::inside_server::Inside for Fake {
                             .send(Ok(i::Chunk {
                                 bytes,
                                 ended: false,
+                                cut: false,
                             }))
                             .await;
                     }
@@ -1332,6 +1336,210 @@ async fn exec_passes_bytes_and_exits_as_the_command() {
     assert_eq!(lines[2]["exited"]["code"], 3);
 }
 
+/// A file read to a standard output that cannot be written, as a full
+/// disk, fails as unavailable: a script never takes a cut file for whole.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn fs_read_to_a_full_disk_fails() {
+    let api = serve(83).await;
+    let (home, api) = (home("home"), api.to_string());
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(CLI)
+            .args(["machine", "fs", "read", "m-1", "hello.txt"])
+            .env("VIRTAX_API", api)
+            .env("VIRTAX_API_KEY", "secret")
+            .env("HOME", &home)
+            .env("LOCALAPPDATA", &home)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::create("/dev/full").expect("/dev/full"))
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("vx to end")
+    })
+    .await
+    .expect("vx is waited for");
+    assert_eq!(output.status.code(), Some(7), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).starts_with("error: standard output cannot be written\n"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+/// A file read to a named pipe is written into it, and the pipe stays a
+/// pipe: what is there and is neither a file nor a directory is written to
+/// as it is, never replaced.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fs_read_to_a_pipe_writes_into_it_and_leaves_it_a_pipe() {
+    use std::io::Read as _;
+    use std::os::unix::fs::FileTypeExt as _;
+    let api = serve(84).await;
+    let directory = home("to-a-pipe");
+    let pipe = directory.join("pipe");
+    let _ = std::fs::remove_file(&pipe);
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).expect("a named pipe");
+    let (came, reading) = std::sync::mpsc::channel();
+    {
+        let pipe = pipe.clone();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            std::fs::File::open(&pipe)
+                .expect("the pipe opens")
+                .read_to_end(&mut bytes)
+                .expect("the pipe is read");
+            let _ = came.send(bytes);
+        });
+    }
+    let to = pipe.to_str().unwrap();
+    let output = vx(
+        api,
+        &["machine", "fs", "read", "m-1", "hello.txt", "--output", to],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let came = reading.recv_timeout(std::time::Duration::from_secs(5));
+    // A reader left waiting is let go by a writer of its own.
+    if came.is_err() {
+        let _ = std::fs::OpenOptions::new().write(true).open(&pipe);
+    }
+    assert_eq!(
+        came.ok().as_deref(),
+        Some(&b"hello world"[..]),
+        "the bytes reach the pipe"
+    );
+    assert!(
+        std::fs::symlink_metadata(&pipe)
+            .unwrap()
+            .file_type()
+            .is_fifo(),
+        "still a pipe"
+    );
+    let parts: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".vx-"))
+        .collect();
+    assert!(parts.is_empty(), "no part file beside the pipe: {parts:?}");
+}
+
+/// A file read to a named pipe that nobody reads waits for a reader, and an
+/// interrupt ends that wait: vx never stands still past Ctrl-C.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fs_read_to_a_pipe_nobody_reads_ends_on_an_interrupt() {
+    use std::os::unix::fs::FileTypeExt as _;
+    let api = serve(86).await;
+    let directory = home("to-an-unread-pipe");
+    let pipe = directory.join("pipe");
+    let _ = std::fs::remove_file(&pipe);
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).expect("a named pipe");
+    let child = Command::new(CLI)
+        .args([
+            "machine",
+            "fs",
+            "read",
+            "m-1",
+            "hello.txt",
+            "--output",
+            pipe.to_str().unwrap(),
+        ])
+        .env("VIRTAX_API", api.to_string())
+        .env("VIRTAX_API_KEY", "secret")
+        .env("HOME", home("home"))
+        .env("LOCALAPPDATA", home("home"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("vx to start");
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id().expect("running")).unwrap());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).expect("the signal is sent");
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait_with_output())
+        .await
+        .expect("vx ends within seconds of the interrupt")
+        .expect("vx is waited for");
+    assert_eq!(ended.status.code(), Some(130), "{}", text(&ended.stderr));
+    assert!(
+        std::fs::symlink_metadata(&pipe)
+            .unwrap()
+            .file_type()
+            .is_fifo(),
+        "still a pipe"
+    );
+}
+
+/// A file read to a link is saved in the file the link leads to, and the
+/// link stays; a link inside a directory, under the machine's own name for
+/// the file, is never followed: it is replaced, and its file is left.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fs_read_to_a_link_follows_it_and_one_in_a_directory_is_not_followed() {
+    let api = serve(85).await;
+    let directory = home("to-a-link");
+    let file = directory.join("behind");
+    let link = directory.join("link");
+    let _ = std::fs::remove_file(&link);
+    std::fs::write(&file, b"old").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let output = vx(
+        api,
+        &[
+            "machine",
+            "fs",
+            "read",
+            "m-1",
+            "hello.txt",
+            "--output",
+            link.to_str().unwrap(),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(std::fs::read(&file).unwrap(), b"hello world");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "still a link"
+    );
+
+    let into = directory.join("into");
+    let _ = std::fs::remove_dir_all(&into);
+    std::fs::create_dir_all(&into).unwrap();
+    let elsewhere = directory.join("elsewhere");
+    std::fs::write(&elsewhere, b"left").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, into.join("hello.txt")).unwrap();
+    let output = vx(
+        api,
+        &[
+            "machine",
+            "fs",
+            "read",
+            "m-1",
+            "hello.txt",
+            "--output",
+            into.to_str().unwrap(),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        std::fs::read(&elsewhere).unwrap(),
+        b"left",
+        "the link's file is left"
+    );
+    let saved = into.join("hello.txt");
+    assert!(std::fs::symlink_metadata(&saved).unwrap().is_file());
+    assert_eq!(std::fs::read(&saved).unwrap(), b"hello world");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn fs_reads_lists_and_saves() {
     let api = serve(5).await;
@@ -1377,6 +1585,89 @@ async fn fs_reads_lists_and_saves() {
         text(&output.stdout),
         "NAME   TYPE       SIZE   MODE  MODIFIED\na      directory  4 KiB  0644  2026-12-01 00:00:00Z\nb.txt  file       2 KiB  0644  2026-12-01 00:00:00Z\n"
     );
+}
+
+/// A file is saved under any name the file system here takes, the longest
+/// among them: what is written beside it while it comes has a name no
+/// longer than its own may be. A name too long for the file system is
+/// refused as it was, and nothing is left beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_saved_under_the_longest_name_the_file_system_takes() {
+    let api = serve(87).await;
+    let directory = home("longest-names");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let to = directory.to_str().unwrap();
+    for name in ["a".repeat(240), "日".repeat(85), "b".repeat(255)] {
+        let asked = format!("named:{name}");
+        let output = vx(
+            api,
+            &["machine", "fs", "read", "m-1", &asked, "--output", to],
+            b"",
+        )
+        .await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{} bytes into the directory: {}",
+            name.len(),
+            text(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read(directory.join(&name)).unwrap(),
+            b"hello world",
+            "{} bytes",
+            name.len()
+        );
+        std::fs::remove_file(directory.join(&name)).unwrap();
+        let path = directory.join(&name);
+        let output = vx(
+            api,
+            &[
+                "machine",
+                "fs",
+                "read",
+                "m-1",
+                "hello.txt",
+                "--output",
+                path.to_str().unwrap(),
+            ],
+            b"",
+        )
+        .await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{} bytes named: {}",
+            name.len(),
+            text(&output.stderr)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
+        std::fs::remove_file(&path).unwrap();
+    }
+    let name = "c".repeat(256);
+    let path = directory.join(&name);
+    for words in [
+        ["named:".to_owned() + &name, to.to_owned()],
+        ["hello.txt".to_owned(), path.to_str().unwrap().to_owned()],
+    ] {
+        let output = vx(
+            api,
+            &[
+                "machine", "fs", "read", "m-1", &words[0], "--output", &words[1],
+            ],
+            b"",
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(7), "{}", text(&output.stderr));
+        assert!(
+            text(&output.stderr).starts_with("error: the file here cannot be used: "),
+            "{}",
+            text(&output.stderr)
+        );
+        let left: Vec<_> = std::fs::read_dir(&directory).unwrap().collect();
+        assert!(left.is_empty(), "nothing beside it: {left:?}");
+    }
 }
 
 /// A file read into a directory is named by one plain name of the machine's; any other name is refused, named, and

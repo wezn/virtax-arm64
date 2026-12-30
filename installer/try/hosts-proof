@@ -3,7 +3,10 @@
 # one command that looks at its hosts first, brings the cluster up, proves it, takes it down and looks again, and
 # ends with PASS or with what failed:
 #
-#   single   one host is the whole cluster (a single node)
+#   single   one host is the whole cluster (a single node); after the machine's own checks, its network: machines
+#            answered the way they called, through a public port or directly from the same source port, both ways
+#            and for TCP and UDP, a late segment of a public call leaving a direct one answered, and a machine
+#            reaching its own public port (installer/try/reach, built here by the local go, nothing fetched)
 #   bucket   a single node whose pool is a bucket of an S3-compatible store (its host's own credentials, no key)
 #   bucket-short   the same on PROOF_BUCKET, short: what a machine's start, stop, wake and 1 GiB cost there alone
 #   bucket-bench   PROOF_BENCH_PROGRAM run on SINGLE against PROOF_BUCKET (express) and PROOF_BUCKET_STANDARD
@@ -74,6 +77,7 @@
 set -uo pipefail
 repository=$(cd "$(dirname "$0")/../.." && pwd)
 judge=$repository/worker/try/move-judge
+reach_source=$repository/installer/try/reach
 
 usage() {
     sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2
@@ -602,16 +606,28 @@ prove_basics() {
     in_m "$m" 'ping -c 2 -W 2 1.1.1.1' >/dev/null 2>&1 && ok "it reaches the outside" || failed "it does not reach the outside"
 }
 
-# A public port to the machine answers from here with the machine's page; ADDRESS is where callers reach it.
+# A public port to the machine answers from here with the machine's page; ADDRESS is where callers reach it. It is
+# asked again for up to PORT_PATIENCE seconds: from the fourteenth rules an ingress node serves an address only once
+# the cluster records that it holds it, at the node's first report after it joined (every 10 s), and `up` does not
+# wait for that. How long the port took to answer is a figure, port_answers_ms_NAME.
+PORT_PATIENCE=${PORT_PATIENCE:-30}
 prove_port() {
-    local m=$1 address=$2 name=$3 id number page
+    local m=$1 address=$2 name=$3 id number page began took
     id=$(vxq --json port allocate ports tcp --to "$m:eth0:8080" --name "$name" | jq -r '.id // empty')
     [ -n "$id" ] || { failed "no public port for $name"; return 1; }
     echo "port $id" >>"$run/made"
     number=$(vxq --json port get "$id" | jq -r .port)
     echo "$number" >"$run/port.$name"
-    page=$(curl -sS -m 10 "http://$address:$number/" 2>&1)
-    [ "$page" = "page of $name" ] && ok "public port $number answers from here: $page" || failed "public port $number of $name answers: $page"
+    began=$(date +%s%3N)
+    while :; do
+        page=$(curl -sS -m 10 "http://$address:$number/" 2>&1)
+        took=$(($(date +%s%3N) - began))
+        [ "$page" = "page of $name" ] || [ "$took" -ge $((PORT_PATIENCE * 1000)) ] && break
+        sleep 1
+    done
+    figure "port_answers_ms_$name" "$took"
+    [ "$page" = "page of $name" ] && ok "public port $number answers from here after $took ms: $page" ||
+        failed "public port $number of $name answers, after $took ms of asking: $page"
 }
 
 # Resize 1 -> 2 -> 4 -> 1 processors and 1 -> 2 -> 4 -> 1 GiB, each seen inside within 15 s; the seconds are figures.
@@ -1116,6 +1132,126 @@ machine_steps() {
     prove_plugged_wake "$m1" "$net" "$net2" "$m3"
 }
 
+# ---- the network of a single node: installer/try/reach, in two machines of one network ----
+# reach for ARCHITECTURE (x86-64 or arm64), built here from its source by the local go with nothing fetched, kept in
+# the run's bin; prints its path.
+build_reach() {
+    local goarch out
+    case "$1" in x86-64) goarch=amd64 ;; arm64) goarch=arm64 ;; *) return 1 ;; esac
+    out=$run/bin/reach-$goarch
+    [ -x "$out" ] && { echo "$out"; return 0; }
+    command -v go >/dev/null || { echo "no go here to build installer/try/reach" >"$run/reach-build.err"; return 1; }
+    (cd "$reach_source" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch GOTOOLCHAIN=local GOPROXY=off GOFLAGS='' GOWORK=off \
+        go build -trimpath -o "$out" .) 2>"$run/reach-build.err" || return 1
+    echo "$out"
+}
+# The median and the worst of the numbers on standard input, "MEDIAN WORST"; "? ?" for none.
+median_worst() {
+    sort -n | awk '{ v[NR] = $1 } END { if (NR == 0) { print "? ?"; exit } print v[int((NR + 1) / 2)], v[NR] }'
+}
+# The microseconds an "answered ... us=US" line says.
+us_of() { sed -n 's/.* us=\([0-9]*\).*/\1/p' <<<"$1"; }
+# One case of the way back, ten times, each from a source port of its own: B calls FIRST then SECOND by TRANSPORT
+# from one port; each answer must be "answered from=" the address it was called at, and the direct one must have
+# seen B's own address and port ($reach_b_address, prove_reach's). The direct answer's microseconds go to $run/reach.TRANSPORT.us when the direct
+# call is the second. LABEL names the case in its line.
+reach_case() {
+    local label=$1 transport=$2 b=$3 first=$4 second=$5 direct=$6 base=$7 i sp r1 r2 bad=""
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        sp=$((base + i))
+        r1=$(in_m "$b" "/reach $transport $sp $first" 2>&1)
+        [[ "$r1" == "answered from=$first "* ]] || { bad="call $i, the first to $first from port $sp: ${r1:-nothing}"; break; }
+        r2=$(in_m "$b" "/reach $transport $sp $second" 2>&1)
+        [[ "$r2" == "answered from=$second "* ]] || { bad="call $i, then to $second from port $sp: ${r2:-nothing}"; break; }
+        if [ "$second" = "$direct" ]; then
+            [[ "$r2" == *" seen=$reach_b_address:$sp "* ]] || { bad="call $i: A saw the direct call as other than B's own $reach_b_address:$sp: $r2"; break; }
+            us_of "$r2" >>"$run/reach.$transport.us"
+        elif [[ "$r1" != *" seen=$reach_b_address:$sp "* ]]; then
+            bad="call $i: A saw the direct call as other than B's own $reach_b_address:$sp: $r1"
+            break
+        fi
+    done
+    if [ -z "$bad" ]; then
+        ok "reach: $label: ten calls, each answered from where it was called, the direct ones seen as B's own"
+    else
+        failed "reach: $label: $bad"
+    fi
+}
+# The way back (the case of issue 2070) and a machine's own public port, on machines A and B of network NET; the
+# host is reached at ADDRESS, the address the ingress node serves, and its own port also at PUBLIC, the host's public
+# address as its callers know it, when that is another (a cloud's translated address: the run lets the hosts' own
+# public addresses in on the public ports). The cases of 2070 go by ADDRESS alone: through a translated address A
+# sees the call come from the host's address, not B's, so the same source port never meets itself at A.
+# A serves TCP and UDP on 7000.
+prove_reach() {
+    local arch=$1 net=$2 address=$3 public=${4:-$3} binary a b m aa pt pu id i sp r late bad="" mw reach_b_address
+    binary=$(build_reach "$arch") || { failed "reach: not built: $(tr '\n' ' ' <"$run/reach-build.err" | cut -c1-300)"; return; }
+    a=$(new_machine "$(new_disk reach-a "$arch")" reach-a --net "eth0=$net" --cpus 1 --memory 1G) || { failed "reach: no machine A"; return; }
+    b=$(new_machine "$(new_disk reach-b "$arch")" reach-b --net "eth0=$net" --cpus 1 --memory 1G) || { failed "reach: no machine B"; return; }
+    for m in "$a" "$b"; do
+        vxq machine fs write "$m" /reach --mode 755 --input "$binary" >/dev/null || { failed "reach: not written into $m"; return; }
+    done
+    in_m "$a" 'nohup /reach serve 7000 >/tmp/serve.log 2>&1 &'
+    until_in "$a" 10 '/reach tcp 0 127.0.0.1:7000' >/dev/null || { failed "reach: A does not serve 7000: $(in_m "$a" 'cat /tmp/serve.log')"; return; }
+    aa=$(address_of "$a" eth0) reach_b_address=$(address_of "$b" eth0)
+    id=$(vxq --json port allocate ports tcp --to "$a:eth0:7000" --name reach-tcp | jq -r '.id // empty')
+    [ -n "$id" ] && echo "port $id" >>"$run/made" && pt=$(vxq --json port get "$id" | jq -r .port)
+    id=$(vxq --json port allocate ports udp --to "$a:eth0:7000" --name reach-udp | jq -r '.id // empty')
+    [ -n "$id" ] && echo "port $id" >>"$run/made" && pu=$(vxq --json port get "$id" | jq -r .port)
+    [ -n "${pt:-}" ] && [ -n "${pu:-}" ] || { failed "reach: no public ports to A's 7000 (tcp ${pt:-none}, udp ${pu:-none})"; return; }
+    say "reach: A $aa, B $reach_b_address, A's public ports $address:$pt (tcp) and $address:$pu (udp)"
+    rm -f "$run/reach.tcp.us" "$run/reach.udp.us"
+    reach_case "TCP, public then direct" tcp "$b" "$address:$pt" "$aa:7000" "$aa:7000" 41000
+    reach_case "TCP, direct then public" tcp "$b" "$aa:7000" "$address:$pt" "$aa:7000" 42000
+    reach_case "UDP, public then direct" udp "$b" "$address:$pu" "$aa:7000" "$aa:7000" 43000
+    reach_case "UDP, direct then public" udp "$b" "$aa:7000" "$address:$pu" "$aa:7000" 44000
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        sp=$((45000 + i))
+        in_m "$a" "rm -f /tmp/late; nohup /reach watch 7000 late-$sp 10 >/tmp/late 2>&1 &"
+        sleep 1
+        r=$(in_m "$b" "/reach late $sp $address:$pt $aa:7000 late-$sp" 2>&1)
+        [[ "$r" == "answered us="* ]] || { bad="call $i from port $sp: ${r:-nothing}"; break; }
+        late=""
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            late=$(in_m "$a" 'cat /tmp/late 2>/dev/null')
+            [ -n "$late" ] && break
+            sleep 1
+        done
+        [[ "$late" == "seen from="* ]] || { bad="call $i from port $sp: the late segment never reached A (${late:-no word}), so the check is not made"; break; }
+    done
+    if [ -z "$bad" ]; then
+        ok "reach: TCP, a late segment of the public call reaching A after the direct call opened: the direct call answered, ten times"
+    else
+        failed "reach: TCP, a late segment: $bad"
+    fi
+    read -r -a mw <<<"$(median_worst <"$run/reach.tcp.us" 2>/dev/null)"
+    figure reach_direct_after_public_tcp_us_median "${mw[0]:-?}"
+    figure reach_direct_after_public_tcp_us_worst "${mw[1]:-?}"
+    read -r -a mw <<<"$(median_worst <"$run/reach.udp.us" 2>/dev/null)"
+    figure reach_direct_after_public_udp_us_median "${mw[0]:-?}"
+    figure reach_direct_after_public_udp_us_worst "${mw[1]:-?}"
+    r=$(in_m "$a" "/reach tcp 0 $address:$pt" 2>&1)
+    [[ "$r" == "answered from=$address:$pt "* ]] && ok "reach: A reaches its own public port by TCP, answered from $address:$pt" &&
+        figure own_port_round_trip_us "$(us_of "$r")" || failed "reach: A at its own public port by TCP: ${r:-nothing}"
+    r=$(in_m "$a" "/reach udp 0 $address:$pu" 2>&1)
+    [[ "$r" == "answered from=$address:$pu "* ]] && ok "reach: A reaches its own public port by UDP, answered from $address:$pu" ||
+        failed "reach: A at its own public port by UDP: ${r:-nothing}"
+    if [ "$public" != "$address" ]; then
+        r=$(in_m "$a" "/reach tcp 0 $public:$pt" 2>&1)
+        [[ "$r" == "answered from=$public:$pt "* ]] && ok "reach: A reaches its own public port at the host's public address by TCP, answered from $public:$pt" ||
+            failed "reach: A at its own public port at the host's public address by TCP: ${r:-nothing}"
+        r=$(in_m "$a" "/reach udp 0 $public:$pu" 2>&1)
+        [[ "$r" == "answered from=$public:$pu "* ]] && ok "reach: A reaches its own public port at the host's public address by UDP, answered from $public:$pu" ||
+            failed "reach: A at its own public port at the host's public address by UDP: ${r:-nothing}"
+    fi
+    r=$(in_m "$a" "/reach bulk $address:$pt 4194304" 2>&1)
+    [[ "$r" == "same seconds="* ]] && ok "reach: 4 MiB each way through A's own public port, the same sums" &&
+        figure own_port_4mib_seconds "${r#same seconds=}" || failed "reach: 4 MiB through A's own public port: ${r:-nothing}"
+    r=$(in_m "$b" "/reach bulk $address:$pt 4194304" 2>&1)
+    [[ "$r" == "same seconds="* ]] && ok "reach: 4 MiB each way from B through A's public port, the same sums" ||
+        failed "reach: 4 MiB from B through A's public port: ${r:-nothing}"
+}
+
 # The parts of mixed with an x86-64 worker beside the arm64 ones (stage_mixed's net, cpub and a1 are seen here).
 cross_architecture() {
     local xd x1a a1a s1 s2 d e b
@@ -1217,6 +1353,14 @@ stage_single() {
         printf '\n[[control]]\nname = "ctl-0"\n\n[[worker]]\nname = "worker-0"\n[worker.storage.pools.local]\nfile = "/var/lib/virtax/pool.img"\nsize = "64GiB"\n'
         printf '\n[[ingress]]\nname = "ingress-0"\naddresses = ["%s"]\n' "$priv"
     } >"$run/cluster.toml"
+    # reach is built before the install, so that a computer that cannot build it fails before the cluster is up.
+    if ! build_reach "$arch" >/dev/null; then
+        if $dry && ! command -v go >/dev/null; then
+            say "skipped: reach not built: no go here (the run itself fails on it)"
+        else
+            failed "reach: not built: $(tr '\n' ' ' <"$run/reach-build.err" | cut -c1-300)"
+        fi
+    fi
     up SINGLE || return
     $dry && return
     export VIRTAX_API=$pub
@@ -1225,6 +1369,12 @@ stage_single() {
     machine_steps "$arch" "$pub" "$net" "" SINGLE
     prove_blink "$(cat "$run/machine.m1")" worker-0
     prove_stop_start "$(cat "$run/machine.m1")"
+    say "skipped: live moves: one worker has nowhere to move a machine"
+    if [ -s "$run/failed" ]; then
+        say "skipped: the network's checks (reach): the machine's own checks failed first, so they would say nothing"
+        return
+    fi
+    prove_reach "$arch" "$net" "$priv" "$pub"
 }
 
 stage_mixed() {

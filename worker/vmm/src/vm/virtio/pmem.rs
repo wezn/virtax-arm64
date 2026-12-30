@@ -197,11 +197,23 @@ impl Serving {
     }
 }
 
+/// The bytes of a request and of its response: a little-endian u32 each.
+const WORD: u32 = 4;
+
+/// Answers a chain whose first buffer the driver gave to be read, at least a
+/// request long, and whose last it gave to be written, at least a response
+/// long; any other chain is answered with nothing, and no memory of the
+/// guest is read or written for it.
 fn answer(memory: &GuestMemoryMmap, descriptors: &[virtio_queue::desc::split::Descriptor]) -> u32 {
     let (Some(request), Some(response)) = (descriptors.first(), descriptors.last()) else {
         return 0;
     };
-    if descriptors.len() < 2 || !response.is_write_only() {
+    if descriptors.len() < 2
+        || request.is_write_only()
+        || request.len() < WORD
+        || !response.is_write_only()
+        || response.len() < WORD
+    {
         return 0;
     }
     let code = match memory.read_obj::<u32>(request.addr()).map(u32::from_le) {
@@ -209,7 +221,7 @@ fn answer(memory: &GuestMemoryMmap, descriptors: &[virtio_queue::desc::split::De
         Ok(_) | Err(_) => FAILED,
     };
     match memory.write_obj(code.to_le(), response.addr()) {
-        Ok(()) => 4,
+        Ok(()) => WORD,
         Err(_) => 0,
     }
 }
@@ -226,6 +238,84 @@ mod tests {
 
     use super::super::{Activated, Activation, Active, Backend, Interrupt, VERSION_1};
     use super::*;
+
+    use virtio_queue::desc::split::Descriptor;
+
+    const WRITES: u16 = virtio_bindings::virtio_ring::VRING_DESC_F_WRITE as u16;
+
+    /// A request that asks a flush at 0x100, its response's word at 0x200
+    /// filled with 0xff first: what the device left there, and how many
+    /// bytes it said it wrote.
+    fn answered(chain: &[Descriptor]) -> (u32, [u8; 8]) {
+        let memory =
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).expect("memory");
+        memory
+            .write_obj(FLUSH.to_le(), GuestAddress(0x100))
+            .unwrap();
+        memory.write_slice(&[0xff; 8], GuestAddress(0x200)).unwrap();
+        let written = answer(&memory, chain);
+        let mut left = [0u8; 8];
+        memory.read_slice(&mut left, GuestAddress(0x200)).unwrap();
+        (written, left)
+    }
+
+    #[test]
+    fn a_flush_asked_in_a_readable_request_is_answered_in_a_writable_response() {
+        let (written, left) = answered(&[
+            Descriptor::new(0x100, 4, 0, 0),
+            Descriptor::new(0x200, 4, WRITES, 0),
+        ]);
+        assert_eq!(written, 4);
+        assert_eq!(left[..4], DONE.to_le_bytes());
+        assert_eq!(left[4..], [0xff; 4], "nothing past the response is written");
+    }
+
+    #[test]
+    fn a_chain_whose_buffers_are_too_short_or_given_the_wrong_way_is_answered_with_nothing() {
+        for (why, chain) in [
+            (
+                "a response of no bytes",
+                [
+                    Descriptor::new(0x100, 4, 0, 0),
+                    Descriptor::new(0x200, 0, WRITES, 0),
+                ],
+            ),
+            (
+                "a response shorter than its word",
+                [
+                    Descriptor::new(0x100, 4, 0, 0),
+                    Descriptor::new(0x200, 3, WRITES, 0),
+                ],
+            ),
+            (
+                "a request shorter than its word",
+                [
+                    Descriptor::new(0x100, 2, 0, 0),
+                    Descriptor::new(0x200, 4, WRITES, 0),
+                ],
+            ),
+            (
+                "a request given to be written",
+                [
+                    Descriptor::new(0x100, 4, WRITES, 0),
+                    Descriptor::new(0x200, 4, WRITES, 0),
+                ],
+            ),
+            (
+                "a response given to be read",
+                [
+                    Descriptor::new(0x100, 4, 0, 0),
+                    Descriptor::new(0x200, 4, 0, 0),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                answered(&chain),
+                (0, [0xff; 8]),
+                "{why}: nothing is written"
+            );
+        }
+    }
 
     const SIZE: u16 = 256;
     const TABLE: u64 = 0x1000;

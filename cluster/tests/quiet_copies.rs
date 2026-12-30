@@ -112,6 +112,7 @@ async fn a_batch_applied_with_spare_copies_logs_each_line_once_and_leaves_the_le
             entries.push(entry(
                 1,
                 Kind::RaiseRules(proto::RaiseRules {
+                    controls: Vec::new(),
                     to: virtax_cluster::APPLIES.to,
                     judged: Vec::new(),
                 }),

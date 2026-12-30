@@ -25,6 +25,7 @@ getrandom.workspace = true
 prost.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
+url.workspace = true
 rustls.workspace = true
 serde.workspace = true
 sha2.workspace = true
@@ -35,9 +36,14 @@ tonic.workspace = true
 tracing.workspace = true
 virtax-cluster.workspace = true
 virtax-fabric-endpoint.workspace = true
+virtax-forward-path.workspace = true
 virtax-control-api.workspace = true
 virtax-license.workspace = true
 virtax-program.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
@@ -50,6 +56,7 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 base64.workspace = true
+tokio-stream.workspace = true
 ed25519-dalek.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

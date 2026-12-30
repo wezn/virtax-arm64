@@ -182,6 +182,7 @@ fn opened(settings: Settings, endpoints: &[Ipv4Addr]) -> (Network, std::fs::File
         endpoint: FAR.octets(),
         router: FAR_ROUTER,
         _pad: [0; 2],
+        vni: 0,
     };
     LpmTrie::<_, virtax_fabric_maps::Reached, virtax_fabric_maps::Ways>::try_from(
         network

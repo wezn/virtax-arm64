@@ -257,7 +257,7 @@ fn case(rate: u64, shape: Shape, layer: u64, keepers: usize) -> Measured {
                 let started = Instant::now();
                 let mut how = None;
                 store
-                    .read_counted(at, &mut into, &mut |_, came| how = Some(came))
+                    .read_counted(at, &mut into, 0, &mut |_, came| how = Some(came))
                     .expect("a read of a chunk here");
                 let took = started.elapsed();
                 assert_eq!(into[0], byte_at(at), "the chunk's bytes");

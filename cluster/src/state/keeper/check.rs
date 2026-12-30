@@ -266,12 +266,12 @@ impl EachKept for Checking<'_> {
             let (key, value) = kept.into_inner()?;
             stored.push((key.to_vec(), value));
         }
-        let held: Vec<(Vec<u8>, &K::Row)> = self
+        let held: Vec<_> = self
             .version
             .holding::<K>()
             .keyed_after(after_key.as_ref())
             .take(self.rows)
-            .map(|(key, row)| (key_bytes(&key), row))
+            .map(|(key, row)| (key_bytes(&key), (key, row)))
             .collect();
         let end = match (last(&stored, self.rows), last(&held, self.rows)) {
             (None, None) => None,
@@ -304,7 +304,13 @@ impl EachKept for Checking<'_> {
                         two.next();
                     }
                     std::cmp::Ordering::Equal => {
-                        if from_record::<K::Row>(&value[..]).ok().as_ref() != Some(*row) {
+                        // The row as a load reads it back: what its key holds
+                        // and its bytes do not (a region's ordinal) given back.
+                        let (typed, row) = row;
+                        let stored = from_record::<K::Row>(&value[..])
+                            .ok()
+                            .map(|stored| <K::Holding as KeptRows>::kept_under(typed, stored));
+                        if stored.as_ref() != Some(*row) {
                             differing.push(key.clone());
                         }
                         one.next();

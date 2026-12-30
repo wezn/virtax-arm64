@@ -558,3 +558,207 @@ async fn merges_count_with_removals_for_refused_forgets() {
         removed + merged
     );
 }
+
+/// A machine whose memory is merged while the pool saves the merged layer
+/// slowly is paused at once when it is asked to be: the pass that merged
+/// does not wait for the pool, and the merged layer is named in place of the
+/// ones it replaced once the pool has it whole.
+#[tokio::test]
+async fn a_pause_given_while_a_merged_layer_is_saved_is_taken_at_once() {
+    let bench = Bench::new().await;
+    let name = "m-merged-paused";
+    bench.create(name, "10.64.0.3").await;
+    want(&bench.local, phase_of(name, Phase::Running)).await;
+    let id = MachineId::from(name);
+    let depth = |bench: &Bench| {
+        bench.local.state().machines[&id]
+            .regions
+            .first()
+            .map_or(0, |region| region.layers.len())
+    };
+    // Hibernated and woken until the next wake leaves the chain deeper than
+    // it is kept: the pass after that wake merges.
+    // Hibernated and woken: each hibernation freezes a layer more under the
+    // region, and the wake after the one that makes them more than are kept
+    // merges them, its save held by the pool.
+    for cycle in 1..=super::super::LONGEST {
+        want(
+            &bench.local,
+            Want::Want {
+                machine: name.into(),
+                phase: Phase::Hibernated,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of(name, Phase::Hibernated)).await;
+        if cycle == super::super::LONGEST {
+            bench.here.lock().unwrap().saving_slowly = true;
+        }
+        want(
+            &bench.local,
+            Want::Want {
+                machine: name.into(),
+                phase: Phase::Running,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of(name, Phase::Running)).await;
+    }
+    // The merge's save is now held by the pool.
+    let saves = bench.here.lock().unwrap().saves;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.here.lock().unwrap().saves == saves {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the merged layer's save is asked of the pool");
+    // The pool answers the merged layer's save 300 ms after it was asked.
+    let releasing = {
+        let here = Arc::clone(&bench.here);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            here.lock().unwrap().saving_slowly = false;
+        })
+    };
+    let asked = Instant::now();
+    want(
+        &bench.local,
+        Want::Want {
+            machine: name.into(),
+            phase: Phase::Paused,
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.local.state().machines[&id].phase != Phase::Paused {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the machine is paused");
+    let took = asked.elapsed();
+    eprintln!(
+        "FIGURE paused {took:?} after it was asked, the pool answering the merge's save 300 ms after it was asked"
+    );
+    assert!(
+        took < Duration::from_millis(150),
+        "a pause waits for no save of a merged layer: {took:?}"
+    );
+    releasing.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while depth(&bench) > super::super::LONGEST {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("once the pool has it whole, the merged layer is named in their place");
+    bench.end().await;
+}
+
+/// A merged layer's save the pool refuses is not ordered again at once, nor
+/// at every pass after: the merge fails and is tried again after it has
+/// rested, as when the pass waited for the save.
+#[tokio::test]
+async fn a_merged_layer_s_save_the_pool_refuses_is_not_ordered_again_at_every_pass() {
+    let bench = Bench::new().await;
+    let name = "m-merged-refused";
+    bench.create(name, "10.64.0.3").await;
+    want(&bench.local, phase_of(name, Phase::Running)).await;
+    for cycle in 1..=super::super::LONGEST {
+        want(
+            &bench.local,
+            Want::Want {
+                machine: name.into(),
+                phase: Phase::Hibernated,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of(name, Phase::Hibernated)).await;
+        if cycle == super::super::LONGEST {
+            bench.here.lock().unwrap().saving_fails = true;
+        }
+        want(
+            &bench.local,
+            Want::Want {
+                machine: name.into(),
+                phase: Phase::Running,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of(name, Phase::Running)).await;
+    }
+    let saves = bench.here.lock().unwrap().saves;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let ordered = bench.here.lock().unwrap().saves - saves;
+    assert!(
+        ordered <= 1,
+        "the refused save is ordered {ordered} times in 3 s"
+    );
+    bench.end().await;
+}
+
+/// A machine whose memory was merged once holds the layer that merge made as
+/// the lowest of its own: the next merge leaves it as it is while it holds
+/// more than the layers above it together, and merges only those, so that a
+/// merge costs what was written since the last one.
+#[tokio::test]
+async fn a_merge_leaves_the_lowest_layer_as_it_is_while_it_holds_more_than_the_others() {
+    let bench = Bench::new().await;
+    let name = "m-merged-base";
+    bench.create(name, "10.64.0.3").await;
+    want(&bench.local, phase_of(name, Phase::Running)).await;
+    let first = made_short(&bench, name).await;
+    let base = first[0].clone();
+    bench
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .held_bytes
+        .insert(base.clone(), 512 * MIB);
+    let merged_before = bench.memory.0.lock().unwrap().merged;
+    let id = MachineId::from(name);
+    let depth = |bench: &Bench| {
+        bench.local.state().machines[&id]
+            .regions
+            .first()
+            .map_or(0, |region| region.layers.len())
+    };
+    for _ in 0..super::super::LONGEST {
+        want(
+            &bench.local,
+            Want::Want {
+                machine: name.into(),
+                phase: Phase::Hibernated,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of(name, Phase::Hibernated)).await;
+        want(
+            &bench.local,
+            Want::Want {
+                machine: name.into(),
+                phase: Phase::Running,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of(name, Phase::Running)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.memory.0.lock().unwrap().merged == merged_before
+            || depth(&bench) > super::super::LONGEST
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("its memory is merged again");
+    let layers = bench.local.state().machines[&id].regions[0].layers.clone();
+    assert_eq!(
+        layers.first(),
+        Some(&base),
+        "the lowest layer, holding more than the others, is left as it is: {layers:?}"
+    );
+    bench.end().await;
+}

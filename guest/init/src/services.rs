@@ -81,6 +81,28 @@ struct Kept {
     pid: watch::Receiver<Option<i32>>,
     configured: watch::Receiver<Option<Given>>,
     keeper: JoinHandle<bool>,
+    /// True once the keeper's task has ended, however it ended: its sender
+    /// is dropped with the task, a panic included.
+    ended: watch::Receiver<bool>,
+}
+
+/// A keeper let go and still ending: a stop waits for it, and a keeper of
+/// its name wanted again starts once it has ended ([`Kept::ended`]).
+struct Leaving {
+    name: String,
+    keeper: JoinHandle<bool>,
+    pid: watch::Receiver<Option<i32>>,
+    ended: watch::Receiver<bool>,
+}
+
+/// Says the keeper's task ended when it is dropped, at its end or its
+/// unwinding alike.
+struct Ends(watch::Sender<bool>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
 }
 
 struct Places {
@@ -119,8 +141,10 @@ pub struct Services {
     kept: Mutex<BTreeMap<String, Kept>>,
     /// The keepers of services let go and still ending: a stop waits for
     /// them too, so that no service runs on once the machine's services are
-    /// stopped (its disks are let go next).
-    leaving: Mutex<Vec<(String, JoinHandle<bool>)>>,
+    /// stopped (its disks are let go next). A service wanted again while one
+    /// of its name is still ending starts once that one has ended, so that
+    /// two never run at once on its one socket.
+    leaving: Mutex<Vec<Leaving>>,
 }
 
 fn config_text(service: &UsesService) -> String {
@@ -189,14 +213,18 @@ impl Services {
             .cloned()
             .collect();
         let mut leaving = self.leaving.lock().unwrap_or_else(PoisonError::into_inner);
-        leaving.retain(|(_, keeper)| !keeper.is_finished());
+        leaving.retain(|leaving| !leaving.keeper.is_finished());
         for name in gone {
             if let Some(service) = kept.remove(&name) {
                 let _ = service.orders.send(Order::Stop);
-                leaving.push((name, service.keeper));
+                leaving.push(Leaving {
+                    name,
+                    keeper: service.keeper,
+                    pid: service.pid,
+                    ended: service.ended,
+                });
             }
         }
-        drop(leaving);
         for service in wanted {
             let order = Order::Run(Given {
                 machine: machine.to_owned(),
@@ -222,16 +250,34 @@ impl Services {
                 configured: told_configured,
             };
             let running = running.get(&service.service).cloned();
+            // The keepers of its name still ending stay in `leaving`, where a
+            // stop waits for them whatever becomes of this one; this one
+            // starts once each has ended.
+            let ending: Vec<watch::Receiver<bool>> = leaving
+                .iter()
+                .filter(|leaving| leaving.name == service.service)
+                .map(|leaving| leaving.ended.clone())
+                .collect();
+            let (ends, ended) = watch::channel(false);
+            let keeper = tokio::spawn(async move {
+                let _ends = Ends(ends);
+                for mut before in ending {
+                    let _ = before.wait_for(|ended| *ended).await;
+                }
+                keeper.keep(running).await
+            });
             kept.insert(
                 service.service.clone(),
                 Kept {
                     orders,
                     pid,
                     configured,
-                    keeper: tokio::spawn(keeper.keep(running)),
+                    keeper,
+                    ended,
                 },
             );
         }
+        drop(leaving);
     }
 
     pub async fn stop(&self) -> Vec<String> {
@@ -245,7 +291,11 @@ impl Services {
                     let _ = service.orders.send(Order::Stop);
                     (name, service.keeper)
                 })
-                .chain(leaving)
+                .chain(
+                    leaving
+                        .into_iter()
+                        .map(|leaving| (leaving.name, leaving.keeper)),
+                )
                 .collect()
         };
         let mut left = Vec::new();
@@ -258,13 +308,21 @@ impl Services {
     }
 
     pub fn hand_off(&self, ended: impl Fn(i32) -> Option<i32>) -> Vec<handoff::Service> {
+        let leaving = self.leaving.lock().unwrap_or_else(PoisonError::into_inner);
         self.kept()
             .iter()
             .filter_map(|(name, service)| {
                 let Order::Run(Given { config, .. }) = service.orders.borrow().clone() else {
                     return None;
                 };
-                let pid = *service.pid.borrow();
+                // A service wanted again while one of its name still ends
+                // is handed as that one: the next library starts it only
+                // once it has ended, never beside it.
+                let still = leaving
+                    .iter()
+                    .filter(|leaving| leaving.name == *name && !leaving.keeper.is_finished())
+                    .find_map(|leaving| *leaving.pid.borrow());
+                let pid = service.pid.borrow().or(still);
                 Some(handoff::Service {
                     name: name.clone(),
                     config,
@@ -329,6 +387,7 @@ impl Services {
                 answer.map(|bytes| Chunk {
                     bytes: bytes.to_vec(),
                     ended: false,
+                    cut: false,
                 })
             }),
             failed,
@@ -916,6 +975,7 @@ mod tests {
             said: Some(Chunk {
                 bytes: WhichRequest {}.encode_to_vec(),
                 ended: false,
+                cut: false,
             }),
         };
         let mut answers = services
@@ -1102,6 +1162,7 @@ mod tests {
                 said: Some(Chunk {
                     bytes: WhichRequest {}.encode_to_vec(),
                     ended: false,
+                    cut: false,
                 }),
             })]))
             .await
@@ -1145,6 +1206,7 @@ mod tests {
                 said: Some(Chunk {
                     bytes: Vec::new(),
                     ended: false,
+                    cut: false,
                 }),
             })]))
             .await;
@@ -1247,6 +1309,174 @@ mod tests {
         assert!(
             !there,
             "the service let go still ran when the stop was answered"
+        );
+    }
+
+    /// A service let go and wanted again while it is still ending starts
+    /// again only once it has ended, and is reached on its socket after:
+    /// what ends never takes the socket of what runs. The service takes a
+    /// second to end on SIGTERM. In a process of its own, as above.
+    #[test]
+    fn a_service_wanted_again_while_it_ends_starts_once_it_has_ended_and_is_reached() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "services::tests::inside_a_service_wanted_again_while_it_ends",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("VIRTAX_INIT_TEST_AGAIN", "1")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("the test's own program runs");
+        let mut said = String::new();
+        std::io::Read::read_to_string(child.stdout.as_mut().unwrap(), &mut said).unwrap();
+        let _ = child.wait();
+        assert!(
+            said.contains("test result: ok. 1 passed") && !said.contains("FAILED"),
+            "{said}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "run in a process of its own by a_service_wanted_again_while_it_ends_starts_once_it_has_ended_and_is_reached"]
+    async fn inside_a_service_wanted_again_while_it_ends() {
+        if std::env::var_os("VIRTAX_INIT_TEST_AGAIN").is_none() {
+            return;
+        }
+        let place = tempfile::tempdir().unwrap();
+        let files = place.path().join("services");
+        let sockets = place.path().join("sockets");
+        let program = files.join("slow").join("bin/slow");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\n{:?} --exact services::tests::a_fake_guest_service --ignored --quiet \"$@\" >/dev/null 2>&1 &\nfake=$!\ntrap 'sleep 1; kill $fake; wait $fake; exit 0' TERM\nwait $fake\n",
+                std::env::current_exe().unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            files.join("slow.json"),
+            serde_json::json!({ "command": ["bin/slow"] }).to_string(),
+        )
+        .unwrap();
+        let services = Services::new(&files, &sockets, Children::start([]));
+        let started = |services: &Services| {
+            let mut pid = services.kept()["slow"].pid.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    loop {
+                        let started = *pid.borrow_and_update();
+                        if let Some(pid) = started {
+                            return pid;
+                        }
+                        pid.changed().await.unwrap();
+                    }
+                })
+                .await
+                .expect("the service starts")
+            }
+        };
+        services.keep(&[uses("slow", None)], "mac-1");
+        let first = started(&services).await;
+        until(&services, "slow", "mac-1 WHY_STARTED null").await;
+        services.keep(&[], "mac-1");
+        services.keep(&[uses("slow", None)], "mac-1");
+        let second = started(&services).await;
+        // SAFETY: kill with signal 0 only asks whether the process is there.
+        let there = unsafe { libc::kill(first, 0) } == 0;
+        assert!(!there, "the service ran again while it was still ending");
+        assert_ne!(first, second);
+        until(&services, "slow", "mac-1 WHY_STARTED null").await;
+        let left = services.stop().await;
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A service wanted again while it ends is handed, at a library's
+    /// replace, as the one still ending, so that the next library never
+    /// starts it beside that one; and a stop waits for the one ending
+    /// whatever becomes of the one waiting for it (here its task is cut
+    /// short, as by a panic). In a process of its own, as above.
+    #[test]
+    fn a_service_still_ending_is_handed_on_and_waited_for_whatever_becomes_of_the_one_after_it() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "services::tests::inside_a_service_still_ending_is_handed_on_and_waited_for",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("VIRTAX_INIT_TEST_STILL", "1")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("the test's own program runs");
+        let mut said = String::new();
+        std::io::Read::read_to_string(child.stdout.as_mut().unwrap(), &mut said).unwrap();
+        let _ = child.wait();
+        assert!(
+            said.contains("test result: ok. 1 passed") && !said.contains("FAILED"),
+            "{said}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "run in a process of its own by a_service_still_ending_is_handed_on_and_waited_for_whatever_becomes_of_the_one_after_it"]
+    async fn inside_a_service_still_ending_is_handed_on_and_waited_for() {
+        if std::env::var_os("VIRTAX_INIT_TEST_STILL").is_none() {
+            return;
+        }
+        let place = tempfile::tempdir().unwrap();
+        let files = place.path().join("services");
+        let sockets = place.path().join("sockets");
+        let program = files.join("slow").join("bin/slow");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\n{:?} --exact services::tests::a_fake_guest_service --ignored --quiet \"$@\" >/dev/null 2>&1 &\nfake=$!\ntrap 'sleep 1; kill $fake; wait $fake; exit 0' TERM\nwait $fake\n",
+                std::env::current_exe().unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            files.join("slow.json"),
+            serde_json::json!({ "command": ["bin/slow"] }).to_string(),
+        )
+        .unwrap();
+        let services = Services::new(&files, &sockets, Children::start([]));
+        services.keep(&[uses("slow", None)], "mac-1");
+        let mut pid = services.kept()["slow"].pid.clone();
+        let first = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let started = *pid.borrow_and_update();
+                if let Some(pid) = started {
+                    return pid;
+                }
+                pid.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the service starts");
+        until(&services, "slow", "mac-1 WHY_STARTED null").await;
+        services.keep(&[], "mac-1");
+        services.keep(&[uses("slow", None)], "mac-1");
+        let handed = services.hand_off(|_| None);
+        let slow = handed
+            .iter()
+            .find(|service| service.name == "slow")
+            .expect("the service wanted again is handed");
+        assert_eq!(slow.pid, Some(first), "handed as the one still ending");
+        services.kept()["slow"].keeper.abort();
+        let _ = services.stop().await;
+        // SAFETY: kill with signal 0 only asks whether the process is there.
+        let there = unsafe { libc::kill(first, 0) } == 0;
+        assert!(
+            !there,
+            "the stop was answered while the one ending still ran"
         );
     }
 }

@@ -33,6 +33,7 @@ impl Engine {
         layers: &[LayerName],
         within: Duration,
     ) -> Result<(), EngineError> {
+        let letting = self.letting_go_of(volume);
         let until = Instant::now() + within;
         let named = self.named(layers);
         for layer in &named {
@@ -99,6 +100,7 @@ impl Engine {
         }
         drop(opening);
         tracing::info!(%volume, layers = named.len(), "a volume whose record is gone is let go: nothing of it is on its way to the pool");
+        letting.end();
         self.shared.tell(Told::LetGo(volume.clone()));
         Ok(())
     }

@@ -1,7 +1,7 @@
 use crate::spec::ClusterSpec;
 use crate::up::{
-    ANSWERS, Known, LARGEST_SEGMENT, RAISE_AFTER, ReleaseManifest, Strict, USAGE_REPORTS,
-    sets_answers, strict_keys, strict_refusals, unknown_to,
+    ANSWERS, Known, LARGEST_SEGMENT, RAISE_AFTER, REGISTRY_TOKEN_HOSTS, ReleaseManifest, Strict,
+    USAGE_REPORTS, sets_answers, strict_keys, strict_refusals, unknown_to,
 };
 
 const EXAMPLE: &str = include_str!("../cluster.example.toml");
@@ -188,7 +188,7 @@ fn only_a_cluster_file_with_a_range_that_says_answers_sets_them() {
 fn the_release_build_says_its_nodes_know_answers() {
     let build = include_str!("../../release/manifest");
     assert!(build.contains(
-        r#""knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after", "common.usage_reports", "own.evpn", "common.reserved", "own.api_listen"]"#
+        r#""knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after", "common.usage_reports", "own.evpn", "common.reserved", "own.api_listen", "common.registry_token_hosts"]"#
     ));
 }
 
@@ -276,4 +276,72 @@ fn a_release_that_does_not_say_it_knows_usage_reports_is_refused_while_the_clust
         unknown_to(&keys[0], "0.1.9"),
         "cluster sets usage_reports, and release 0.1.9 does not say it knows the key: a node reads its configuration strictly and does not start with a key it does not know; install a release that knows it, or leave usage_reports out"
     );
+}
+
+/// registry_token_hosts = "any" is a key a node of an older release refuses: a release that does not
+/// say it knows it is refused as the target, and so is a run while a node runs one. "own-domain", as
+/// every node takes it when the key is left out, is written to no node and asks nothing of a release.
+#[test]
+fn registry_token_hosts_any_needs_every_node_on_a_release_that_knows_the_key() {
+    let any = EXAMPLE.replacen(
+        "# registry_token_hosts = \"own-domain\"",
+        "registry_token_hosts = \"any\"\n#",
+        1,
+    );
+    assert_ne!(any, EXAMPLE, "the example names the key");
+    let spec = ClusterSpec::parse(&any).expect("the cluster file may say any");
+    let keys = strict_keys(&spec);
+    assert_eq!(
+        keys.iter().map(|key| key.knows).collect::<Vec<_>>(),
+        [REGISTRY_TOKEN_HOSTS]
+    );
+    assert_eq!(
+        unknown_to(&keys[0], "0.1.24"),
+        "cluster sets registry_token_hosts = \"any\", and release 0.1.24 does not say it knows the key: a node reads its configuration strictly and does not start with a key it does not know; install a release that knows it, or leave registry_token_hosts out"
+    );
+    let known = Known::from([(
+        "0.1.24".to_owned(),
+        Ok(manifest("0.1.24", &known_by_0_1_14())),
+    )]);
+    assert_eq!(
+        strict_refusals(
+            &keys,
+            &[(
+                "worker-0".to_owned(),
+                "ubuntu@192.0.2.20".to_owned(),
+                Some("0.1.24".to_owned())
+            )],
+            "0.1.25",
+            &known
+        ),
+        [
+            "preflight failed on node 'worker-0' (ubuntu@192.0.2.20): this node runs release 0.1.24, and cluster sets registry_token_hosts = \"any\", which a node of an older release refuses: it reads its configuration strictly and does not start with a key it does not know. Install release 0.1.25 on every node without registry_token_hosts first, then set registry_token_hosts"
+        ]
+    );
+    let known = Known::from([(
+        "0.1.25".to_owned(),
+        Ok(manifest("0.1.25", &[REGISTRY_TOKEN_HOSTS])),
+    )]);
+    assert!(
+        strict_refusals(
+            &keys,
+            &[(
+                "worker-0".to_owned(),
+                "ubuntu@192.0.2.20".to_owned(),
+                Some("0.1.25".to_owned())
+            )],
+            "0.1.26",
+            &known
+        )
+        .is_empty(),
+        "a node on a release that knows the key"
+    );
+
+    let own = EXAMPLE.replacen(
+        "# registry_token_hosts = \"own-domain\"",
+        "registry_token_hosts = \"own-domain\"\n#",
+        1,
+    );
+    let spec = ClusterSpec::parse(&own).expect("the cluster file may say own-domain");
+    assert!(strict_keys(&spec).is_empty(), "own-domain asks nothing");
 }

@@ -127,7 +127,7 @@ export function NewDisk({ from, made, close: leave = close }: { from?: { copy: D
                 ]}
                 chosen={architecture}
                 choose={setArchitecture}
-                hint="Which of the image's variants the disk holds. A machine that boots from it runs only on workers of it."
+                hint="Which of the image's variants the disk holds."
               />
             </div>
           </Section>

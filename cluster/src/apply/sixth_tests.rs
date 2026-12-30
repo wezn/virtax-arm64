@@ -16,6 +16,7 @@ fn sized(node: &str, cpus: u32, memory_total: u64) -> proto::Change {
         build: String::from("b"),
         applies: None,
         size: Some(proto::Sized { cpus, memory_total }),
+        of_itself: false,
     }))
 }
 
@@ -148,6 +149,7 @@ fn a_build_told_again_without_a_size_keeps_the_size_said() {
             build: String::from("c"),
             applies: None,
             size: None,
+            of_itself: false,
         })),
     ) else {
         panic!("taken");

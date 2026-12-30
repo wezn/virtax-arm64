@@ -99,28 +99,31 @@ export fn virtax_storage_pages(layer: *Layer, first: u64, count: u64, bounces: [
 /// into: the page the layer has there already (`fresh[i]` false), or a new
 /// page of zeros not yet in the layer (`fresh[i]` true), with room made for
 /// all the new ones at once. Nothing is laid into the layer yet.
+/// Fresh pages for the next run of a write, each to be filled with the
+/// caller's bytes and then laid in place of whatever the layer has there
+/// (`virtax_storage_lay`): a page of a layer being handed in is never
+/// written in place, since the away thread may put it away meanwhile, as it
+/// puts away any page. Room is made first for the pages the layer does not
+/// hold now, as a fault makes it, waiting as long as the away thread can
+/// make it: -ENOSPC only when keep is reached and the put-away file is full
+/// as well. -EFBIG for a write past the end of the layer.
 export fn virtax_storage_ready(layer: *Layer, first: u64, count: u64, pages: [*]*kernel.Page, fresh: [*]bool, ready: *u64) callconv(.c) c_int {
-    if (first >= layer.pages) return -E.NOSPC;
+    if (first >= layer.pages) return -E.FBIG;
     const many = @min(count, layer.pages - first);
     var need: u64 = 0;
     for (0..many) |at| {
-        if (kernel.store.get(layer.store, first + at)) |found| {
-            pages[at] = found;
-            fresh[at] = false;
-        } else {
-            fresh[at] = true;
-            need += 1;
-        }
+        if (kernel.store.get(layer.store, first + at) == null) need += 1;
     }
-    if (need != 0 and Away.limited() and !Away.roomWithin(need, Away.room_bound_ms)) return -E.NOSPC;
+    if (need != 0 and Away.limited()) {
+        const room = Away.handInRoom(need);
+        if (room != 0) return room;
+    }
     for (0..many) |at| {
-        if (!fresh[at]) continue;
         pages[at] = kernel.page.new() orelse {
-            for (0..at) |made| {
-                if (fresh[made]) kernel.page.put(pages[made]);
-            }
+            for (0..at) |made| kernel.page.put(pages[made]);
             return -E.NOMEM;
         };
+        fresh[at] = true;
     }
     ready.* = many;
     return 0;

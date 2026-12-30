@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::Arc;
 
 use russh::keys::PublicKey;
@@ -27,7 +28,18 @@ pub struct Connection {
     /// Whether init in the machine makes forwards as a user, once asked.
     knows_users: Option<bool>,
     ends: CancellationToken,
+    /// Cancelled once the client has signed in: a connection that has not
+    /// by [`SIGN_IN_WITHIN`] after it arrived is ended.
+    signed_in: CancellationToken,
 }
+
+/// How long a connection has to sign in, from when it arrived: one that
+/// says nothing, stalls in its key exchange or tries keys past it is ended.
+const SIGN_IN_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long a connection ended for not signing in is given to be told why
+/// before its socket is shut.
+const TOLD_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What a session whose user is not root is told of a socket forward into a
 /// machine whose init would make it as root.
@@ -67,6 +79,7 @@ pub enum Ended {
     MachineGone(MachineId),
     Machine(MachineId, Resting),
     NodeStopping,
+    NotSignedIn,
 }
 
 impl fmt::Display for Ended {
@@ -88,6 +101,7 @@ impl fmt::Display for Ended {
                 write!(f, "the machine {machine} is hibernated")
             }
             Self::NodeStopping => f.write_str("the ingress node is stopping"),
+            Self::NotSignedIn => f.write_str("not signed in within two minutes"),
         }
     }
 }
@@ -109,6 +123,7 @@ impl Connection {
             socket_forwards: HashMap::new(),
             knows_users: None,
             ends: CancellationToken::new(),
+            signed_in: CancellationToken::new(),
         }
     }
 
@@ -224,10 +239,30 @@ pub async fn connection(
     handler: Connection,
     stop: CancellationToken,
 ) {
+    let until = tokio::time::Instant::now() + SIGN_IN_WITHIN;
     let _active = crate::metered::Active::enter(crate::metered::Kind::Gateway);
     let ends = handler.ends.clone();
     let gateway = handler.gateway.clone();
-    let running = match russh::server::run_stream(config, socket, handler).await {
+    let peer = handler.peer;
+    let signed_in = handler.signed_in.clone();
+    // The socket itself, to shut once the time to sign in is up: russh's
+    // own disconnect is not heard by a session still in its key exchange.
+    let held = match shut_later(&socket) {
+        Ok(held) => held,
+        Err(error) => {
+            tracing::warn!(%gateway, %error, "a connection cannot be held to its time to sign in");
+            return;
+        }
+    };
+    let began = tokio::select! {
+        began = russh::server::run_stream(config, socket, handler) => began,
+        () = tokio::time::sleep_until(until) => {
+            crate::metered::connected(crate::metered::Kind::Gateway, false);
+            tracing::info!(%gateway, %peer, reason = %Ended::NotSignedIn, "ending the connection");
+            return;
+        }
+    };
+    let running = match began {
         Ok(running) => running,
         Err(error) => {
             crate::metered::connected(crate::metered::Kind::Gateway, false);
@@ -247,6 +282,25 @@ pub async fn connection(
             .await;
         std::future::pending::<()>().await;
     };
+    let unsigned = async {
+        tokio::select! {
+            () = signed_in.cancelled() => std::future::pending::<()>().await,
+            () = tokio::time::sleep_until(until) => {}
+        }
+        tracing::info!(%gateway, %peer, reason = %Ended::NotSignedIn, "ending the connection");
+        let _ = tokio::time::timeout(
+            TOLD_WITHIN,
+            handle.disconnect(
+                Disconnect::ByApplication,
+                Ended::NotSignedIn.to_string(),
+                String::new(),
+            ),
+        )
+        .await;
+        tokio::time::sleep(TOLD_WITHIN).await;
+        shut(&held);
+        std::future::pending::<()>().await;
+    };
     let mut ok = true;
     tokio::select! {
         ended = running => if let Err(error) = ended {
@@ -254,9 +308,22 @@ pub async fn connection(
             tracing::debug!(%gateway, %error, "the connection ended");
         },
         () = stopping => {}
+        () = unsigned => {}
     }
     crate::metered::connected(crate::metered::Kind::Gateway, ok);
     ends.cancel();
+}
+
+/// A second descriptor of `socket`'s own connection, to shut it by
+/// ([`shut`]) while russh holds the first.
+fn shut_later(socket: &TcpStream) -> std::io::Result<OwnedFd> {
+    socket.as_fd().try_clone_to_owned()
+}
+
+/// Shuts the connection `held` is a descriptor of, both ways: whatever holds
+/// it reads its end and can send nothing more.
+fn shut(held: &OwnedFd) {
+    let _ = nix::sys::socket::shutdown(held.as_raw_fd(), nix::sys::socket::Shutdown::Both);
 }
 
 async fn watch(
@@ -319,6 +386,7 @@ impl russh::server::Handler for Connection {
             return Ok(Auth::reject());
         };
         tracing::info!(gateway = %self.gateway, user, %key, "signed in");
+        self.signed_in.cancel();
         self.signed = Some(Signed {
             peer: self.peer,
             user: user.to_owned(),
@@ -357,7 +425,12 @@ impl russh::server::Handler for Connection {
     ) -> Result<(), Self::Error> {
         let signed = self.signed()?.clone();
         reply.accept().await;
-        tokio::spawn(session::run(channel, signed, session.handle()));
+        tokio::spawn(session::run(
+            channel,
+            signed,
+            session.handle(),
+            self.ends.child_token(),
+        ));
         Ok(())
     }
 
@@ -377,7 +450,14 @@ impl russh::server::Handler for Connection {
             reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
             return Ok(());
         };
-        tokio::spawn(forward::tunnel(init, to, user, channel, reply));
+        tokio::spawn(forward::tunnel(
+            init,
+            to,
+            user,
+            channel,
+            reply,
+            self.ends.clone(),
+        ));
         Ok(())
     }
 
@@ -402,6 +482,7 @@ impl russh::server::Handler for Connection {
             signed.user.clone(),
             channel,
             reply,
+            self.ends.clone(),
         ));
         Ok(())
     }
@@ -495,6 +576,7 @@ impl russh::server::Handler for Connection {
             },
             session.handle(),
             forwarding.clone(),
+            self.ends.clone(),
         ));
         if let Some(before) = self
             .forwards
@@ -533,6 +615,7 @@ impl russh::server::Handler for Connection {
             forward::Back::Socket(socket_path.to_owned()),
             session.handle(),
             forwarding.clone(),
+            self.ends.clone(),
         ));
         if let Some(before) = self
             .socket_forwards

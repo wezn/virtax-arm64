@@ -98,7 +98,7 @@ fn check_config_refuses_an_api_listen_the_node_cannot_bind_beside_its_own() {
     std::fs::write(
         &file,
         format!(
-            "[common]\ncontrols = [{{ name = \"ctl-0\", at = \"10.0.0.1\" }}]\n\n[own]\nname = \"ctl-0\"\nat = \"10.0.0.1\"\nlisten = \"10.0.0.1\"\napi_listen = \"0.0.0.0:7400\"\nkeep = \"{}\"\n",
+            "[common]\ncontrols = [{{ name = \"ctl-0\", at = \"10.0.0.1\" }}]\nnode_key = \"node\"\n\n[own]\nname = \"ctl-0\"\nat = \"10.0.0.1\"\nlisten = \"10.0.0.1\"\napi_listen = \"0.0.0.0:7400\"\nkeep = \"{}\"\n",
             directory.path().join("keep").display()
         ),
     )

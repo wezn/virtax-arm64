@@ -556,13 +556,14 @@ fn a_write_that_fills_a_piece_is_answered_when_its_put_is_and_one_that_does_not_
     // The piece held here first: a write into a piece not held reads it
     // from the bucket before it merges into it.
     pool.write(0, &pattern(1, 4096)).unwrap();
-    objects.set_latency(Duration::from_millis(200));
+    // From here the store does what it is asked and holds every answer: a
+    // write answered meanwhile waited for none of them.
+    objects.hold_answers();
     let (sent, came) = std::sync::mpsc::channel();
-    let started = Instant::now();
-    let answer = |sent: std::sync::mpsc::Sender<(&'static str, Duration)>, name| {
+    let answer = |sent: std::sync::mpsc::Sender<&'static str>, name| {
         Box::new(move |written: Result<(), BucketError>| {
             written.unwrap();
-            let _ = sent.send((name, started.elapsed()));
+            let _ = sent.send(name);
         }) as crate::pool::WriteThen
     };
     pool.write_then(
@@ -570,22 +571,37 @@ fn a_write_that_fills_a_piece_is_answered_when_its_put_is_and_one_that_does_not_
         &pattern(1, (2 * MIB) as usize),
         answer(sent.clone(), "half"),
     );
-    let (name, took) = came.recv().unwrap();
-    assert_eq!(name, "half");
-    assert!(
-        took < Duration::from_millis(100),
-        "a piece not full: at once, {took:?}"
+    assert_eq!(
+        came.recv_timeout(Duration::from_secs(30)),
+        Ok("half"),
+        "a piece not full: answered with every answer of the store held"
     );
+    let asked = objects.requests();
     pool.write_then(
         2 * MIB,
         &pattern(2, (2 * MIB) as usize),
         answer(sent, "filled"),
     );
-    let (name, took) = came.recv().unwrap();
-    assert_eq!(name, "filled");
-    assert!(
-        took >= Duration::from_millis(200),
-        "the piece's put answered first: {took:?}"
+    // Once the piece's put is asked, and while its answer is held, the
+    // write that filled it is not answered.
+    let since = Instant::now();
+    while objects.requests() == asked {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the full piece is put"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        came.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty),
+        "the piece's put is answered first"
+    );
+    objects.release_answers();
+    assert_eq!(
+        came.recv_timeout(Duration::from_secs(30)),
+        Ok("filled"),
+        "answered once its put is"
     );
     assert_eq!(
         objects
@@ -2416,4 +2432,207 @@ fn an_s3_pools_keys_keep_its_prefix_as_written() {
         Settings::new("cluster/b", 4 * SEGMENT, SEGMENT),
     );
     assert_eq!(pool.key(0), "cluster/b/00000000/00");
+}
+
+/// A piece's marks (the tag of the writing it was let go on, and whether it
+/// is fresh) are let go only once what replaces them is held: a look that
+/// fails leaves them as they were, so that a later write fills under the
+/// same tag, and a missing object then is waited for, never taken as
+/// empty.
+#[test]
+fn a_look_that_fails_leaves_a_piece_s_marks_as_they_were() {
+    for (store, objects) in [
+        ("appending", MemoryObjects::appending()),
+        ("plain", MemoryObjects::default()),
+        ("appending, held", MemoryObjects::appending_held()),
+    ] {
+        let objects = Arc::new(objects);
+        let pool = BucketPool::new(
+            Arc::new(Arc::clone(&objects)),
+            Settings {
+                request: Duration::from_millis(300),
+                patience: Duration::from_secs(2),
+                tails_kept: 0,
+                ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+            },
+        );
+        pool.held_by(holding());
+        pool.write(0, &pattern(1, 8192)).expect("written");
+        pool.flush().expect("put and let go");
+        objects.fail_heads(1000);
+        assert!(
+            pool.write(4096, &pattern(2, 4096)).is_err(),
+            "{store}: the look fails"
+        );
+        objects.fail_heads(0);
+        objects.missing_next(1);
+        pool.write(4096, &pattern(3, 4096))
+            .expect("filled under the tag kept, then written");
+        pool.flush().expect("put on the tag kept");
+        let mut expected = pattern(1, 8192);
+        expected[4096..].copy_from_slice(&pattern(3, 4096));
+        assert_eq!(
+            differs(&objects.piece(TAIL).expect("the tail"), &expected),
+            None,
+            "{store}"
+        );
+    }
+}
+
+/// Pieces their writer says are written are known after a start, as their
+/// tags are within a life: a first write into one, the object found missing
+/// once, fills from the bucket once it is there, never from empty, on every
+/// store.
+#[test]
+fn a_piece_said_written_is_waited_for_after_a_start_never_taken_as_empty() {
+    for (store, objects) in [
+        ("appending", MemoryObjects::appending()),
+        ("plain", MemoryObjects::default()),
+        ("appending, held", MemoryObjects::appending_held()),
+    ] {
+        let objects = Arc::new(objects);
+        let started = |objects: &Arc<MemoryObjects>| {
+            let pool = BucketPool::new(
+                Arc::new(Arc::clone(objects)),
+                Settings {
+                    request: Duration::from_millis(300),
+                    patience: Duration::from_secs(2),
+                    tails_kept: 0,
+                    ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+                },
+            );
+            pool.held_by(holding());
+            pool
+        };
+        let before = started(&objects);
+        before.write(0, &pattern(1, 8192)).expect("written");
+        before.flush().expect("put");
+        drop(before);
+        let after = started(&objects);
+        after.written(0, 8192);
+        objects.missing_next(1);
+        after
+            .write(8192, &pattern(2, 4096))
+            .expect("filled from the bucket, then written");
+        after.flush().expect("put on the tag read");
+        let mut expected = pattern(1, 8192);
+        expected.extend_from_slice(&pattern(2, 4096));
+        assert_eq!(
+            differs(&objects.piece(TAIL).expect("the tail"), &expected),
+            None,
+            "{store}"
+        );
+    }
+}
+
+/// A piece written, put and let go while another write into it looked at
+/// the bucket: what that look read is of the older writing, and is not
+/// held; the write looks again, so both writes are in the bucket.
+#[test]
+fn a_look_whose_tag_moved_meanwhile_is_not_held() {
+    for (store, objects) in [
+        ("appending", MemoryObjects::appending()),
+        ("plain", MemoryObjects::default()),
+        ("appending, held", MemoryObjects::appending_held()),
+    ] {
+        let objects = Arc::new(objects);
+        let pool = BucketPool::new(
+            Arc::new(Arc::clone(&objects)),
+            Settings {
+                request: Duration::from_millis(300),
+                patience: Duration::from_secs(2),
+                tails_kept: 0,
+                ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+            },
+        );
+        pool.held_by(holding());
+        pool.write(0, &pattern(1, 8192)).expect("written");
+        pool.flush().expect("put and let go");
+        let meanwhile = pool.clone();
+        pool.while_looked(move || {
+            meanwhile
+                .write(8192, &pattern(3, 4096))
+                .expect("written meanwhile");
+            meanwhile.flush().expect("put and let go meanwhile");
+        });
+        pool.write(4096, &pattern(2, 4096)).expect("written");
+        pool.flush().expect("put");
+        let mut expected = pattern(1, 8192);
+        expected[4096..].copy_from_slice(&pattern(2, 4096));
+        expected.extend_from_slice(&pattern(3, 4096));
+        assert_eq!(
+            differs(&objects.piece(TAIL).expect("the tail"), &expected),
+            None,
+            "{store}"
+        );
+    }
+}
+
+/// A piece its writer said is written, read after a start while the bucket
+/// answers it missing once, reads what the bucket has once it is there,
+/// never zeros, on every store.
+#[test]
+fn a_piece_said_written_reads_its_bytes_never_zeros_while_missing() {
+    for (store, objects) in [
+        ("appending", MemoryObjects::appending()),
+        ("plain", MemoryObjects::default()),
+        ("appending, held", MemoryObjects::appending_held()),
+    ] {
+        let objects = Arc::new(objects);
+        let started = |objects: &Arc<MemoryObjects>| {
+            BucketPool::new(
+                Arc::new(Arc::clone(objects)),
+                Settings {
+                    request: Duration::from_millis(300),
+                    patience: Duration::from_secs(2),
+                    tails_kept: 0,
+                    ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+                },
+            )
+        };
+        let before = started(&objects);
+        before.write(0, &pattern(1, 8192)).expect("written");
+        before.flush().expect("put");
+        drop(before);
+        let after = started(&objects);
+        after.written(0, 8192);
+        objects.missing_next(1);
+        let mut read = vec![0; 8192];
+        after.read(0, &mut read).expect("read once it is there");
+        assert_eq!(differs(&read, &pattern(1, 8192)), None, "{store}");
+    }
+}
+
+/// Writes a failed save left buffered in a place, let go of there, are never
+/// put by a later flush: the bucket keeps what it had, on every store.
+#[test]
+fn writes_let_go_unwritten_are_never_put() {
+    for (store, objects) in [
+        ("appending", MemoryObjects::appending()),
+        ("plain", MemoryObjects::default()),
+        ("appending, held", MemoryObjects::appending_held()),
+    ] {
+        let objects = Arc::new(objects);
+        let pool = BucketPool::new(
+            Arc::new(Arc::clone(&objects)),
+            Settings {
+                tails_kept: 0,
+                ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+            },
+        );
+        pool.held_by(holding());
+        pool.write(0, &pattern(1, 8192)).expect("written");
+        pool.flush().expect("put");
+        pool.write(4096, &pattern(2, 4096)).expect("buffered");
+        pool.let_go_unwritten(0, SEGMENT);
+        pool.flush().expect("nothing to put");
+        assert_eq!(
+            differs(&objects.piece(TAIL).expect("the tail"), &pattern(1, 8192)),
+            None,
+            "{store}: the bucket keeps what it had"
+        );
+        pool.write(8192, &pattern(3, 4096))
+            .and_then(|()| pool.flush())
+            .expect("written on after, on the tag kept");
+    }
 }

@@ -352,3 +352,57 @@ fn chains_three_and_four_deep_read_through_every_layer() {
     forgotten(&control, [&e, &c, &b, &a]);
     base.forgotten(&control);
 }
+
+/// A layer imported from a file tells its runs of data only as its file says them: a look for its data that fails
+/// fails the call, whether it is the first look or one after a run was found, and is never taken for the file's end,
+/// which would leave the pages past it out of what is read of the layer.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_file_layers_runs_fail_when_a_look_for_its_data_fails() {
+    use std::os::unix::fs::FileExt;
+    crate::away::test_hooks();
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let path = try_directory().join(format!("virtax-looked-{run}"));
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(64 * PAGE).unwrap();
+    for index in (0..4).chain(10..12) {
+        file.write_all_at(&base_page(index), index * PAGE).unwrap();
+    }
+    file.sync_all().unwrap();
+    drop(file);
+    let imported = layer(&format!("looked-{run}"));
+    control
+        .import(&imported, &HostFile::from(path.clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pages(&control.holds(&imported).unwrap().unwrap()),
+        vec![(0, 4), (10, 2)],
+        "the file's two runs"
+    );
+    let hook = crate::away::hook("fail_look_at");
+    for (at, when) in [(1, "its first look"), (2, "the look after its first run")] {
+        std::fs::write(&hook, format!("{at}\n")).unwrap();
+        let told = control.holds(&imported);
+        std::fs::write(&hook, "0\n").unwrap();
+        println!("virtax-try: the runs of a file layer whose look fails at {when}: {told:?}");
+        match told {
+            Err(error) => assert!(
+                error.to_string().contains("Input/output error"),
+                "the look's own error: {error}"
+            ),
+            Ok(runs) => panic!(
+                "a look that fails at {when} is never taken for the file's end: told {:?}",
+                runs.map(|runs| pages(&runs))
+            ),
+        }
+    }
+    assert_eq!(
+        pages(&control.holds(&imported).unwrap().unwrap()),
+        vec![(0, 4), (10, 2)],
+        "told whole once the looks go through"
+    );
+    forgotten(&control, [&imported]);
+    std::fs::remove_file(&path).unwrap();
+}

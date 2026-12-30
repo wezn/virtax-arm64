@@ -39,13 +39,38 @@ figure: cold_boot_ms 391
 figure: stop_start_ms 2104
 figure: wake_ms_a_running_machine 1180
 figure: plug_after_create_ms 860
+figure: own_port_round_trip_us 2
+figure: reach_direct_after_public_tcp_us_median ?
 figure: guest_kernel_x86-64 6.12.3
 09:00:03 FAILED: a machine does not reach its own public port 30002 (no answer in 5 s)
 FAIL (1)
 LINES
 TOOL
 chmod +x "$here/stand-in"
-run() { HOSTS_PROOF=$here/stand-in "$stage" --out "$here/$2" --budget "$3" --run "$2" --aws "$1" >"$here/$2.log" 2>&1; }
+# The host's ssh and scp, stood in for: the vmm's MSR tests "run" there as MSR_SAYS says.
+mkdir "$here/bin"
+cat >"$here/bin/ssh" <<'SSH'
+#!/bin/sh
+for last; do :; done
+echo "$last" >>"$(dirname "$0")/../commands"
+case "$last" in
+*"model name"*) echo " Intel(R) Xeon(R) Platinum 8124M CPU @ 3.00GHz" ;;
+*--ignored*)
+    t=vm::arch::x86_64::state::tests
+    if [ -n "${MSR_FAILS:-}" ]; then
+        echo "test $t::on_kvm_an_msr_this_host_lacks_is_left_out_at_its_reset_value_and_refuses_at_any_other ... ok"
+        echo "not as the table says: 0x345 holds 0x33c5"
+        echo "test $t::on_kvm_every_msr_of_a_new_processor_holds_its_reset_value_or_its_host_s ... FAILED"
+        exit 101
+    fi
+    echo "test $t::on_kvm_an_msr_this_host_lacks_is_left_out_at_its_reset_value_and_refuses_at_any_other ... ok"
+    echo "test $t::on_kvm_every_msr_of_a_new_processor_holds_its_reset_value_or_its_host_s ... ok" ;;
+esac
+SSH
+printf '#!/bin/sh\nfor last; do :; done\necho "$last" >>"$(dirname "$0")/../copied"\n' >"$here/bin/scp"
+chmod +x "$here/bin/ssh" "$here/bin/scp"
+touch "$here/vmm-tests"
+run() { PATH=$here/bin:$PATH NIGHTLY_VMM_TESTS=$here/vmm-tests HOSTS_PROOF=$here/stand-in "$stage" --out "$here/$2" --budget "$3" --run "$2" --aws "$1" >"$here/$2.log" 2>&1; }
 
 run "$here/host.json" one 600
 result=$here/one/result.json
@@ -55,9 +80,15 @@ check "the release is its address and version" "grep -q '^PROOF_RELEASE=https://
 check "the pool is the host's own: no pool host, device or bucket is given" "! grep -qE '^PROOF_(POOL_|BUCKET)' '$here/given.env'"
 check "an ok line is a passed check, whatever it proves" "jq -e '.checks[] | select(.name == \"two machines call each other through public port # over UDP\" and .ok)' '$result' >/dev/null"
 check "a FAILED line is a failed check, its numbers taken out of its name" "jq -e '.checks[] | select(.name == \"a machine does not reach its own public port # (no answer in # s)\" and (.ok | not))' '$result' >/dev/null"
-check "the figures are kept under the stage's names; one not printed is left out" "[ \"\$(jq -c '.figures | map_values(.value)' '$result')\" = '{\"up_seconds\":75,\"cold_boot_ms\":391,\"stop_start_ms\":2104,\"wake_ms\":1180,\"plug_after_create_ms\":860}' ]"
+check "the figures are kept under the stage's names; one not printed, or printed as ?, is left out" "[ \"\$(jq -c '.figures | map_values(.value)' '$result')\" = '{\"up_seconds\":75,\"cold_boot_ms\":391,\"stop_start_ms\":2104,\"wake_ms\":1180,\"plug_after_create_ms\":860,\"own_port_round_trip_us\":2}' ]"
 check "FAIL from hosts-proof fails the stage" "[ \"\$(jq -r .status '$result')\" = fail ] && jq -e '.checks[] | select(.name == \"hosts-proof says PASS\" and (.ok | not))' '$result' >/dev/null"
 check "the notes say the host's type and where the pool is" "jq -e '.notes | test(\"c5n.metal, the pool a file on its disk\")' '$result' >/dev/null"
+check "the vmm's tests are copied to the host" "grep -qx 'ubuntu@198.51.100.30:/tmp/virtax-vmm-tests' '$here/copied'"
+check "the two MSR tests are run by name under sudo, on the host's KVM" "grep -q 'sudo -n /tmp/virtax-vmm-tests --ignored --exact .*on_kvm_every_msr_of_a_new_processor_holds_its_reset_value_or_its_host_s .*on_kvm_an_msr_this_host_lacks' '$here/commands'"
+check "each passed test is a passed check" "[ \$(jq '[.checks[] | select((.name | startswith(\"on this host'\"'\"'s KVM: \")) and .ok)] | length' '$result') = 2 ]"
+check "the notes name the host's processor" "jq -e '.notes | test(\"MSR tests on Intel\\\\(R\\\\) Xeon\")' '$result' >/dev/null"
+MSR_FAILS=1 run "$here/host.json" msr 600
+check "a table the host's KVM disagrees with fails its check, naming the MSR" "jq -e '.checks[] | select(.name == \"on this host'\"'\"'s KVM: on_kvm_every_msr_of_a_new_processor_holds_its_reset_value_or_its_host_s\" and (.ok | not) and (.detail | test(\"0x345 holds\")))' '$here/msr/result.json' >/dev/null"
 
 run "$here/arm.json" two 600
 check "a host that is not x86-64 is refused" "jq -e '.checks[] | select(.name == \"the stage ran\" and (.ok | not) and (.detail | test(\"one x86-64 host\")))' '$here/two/result.json' >/dev/null"

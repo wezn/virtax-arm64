@@ -47,7 +47,12 @@ pub fn send(ctx: &TcContext, frame: Frame, config: &Config, vni: u32, destinatio
     ethernet.destination = way.router;
     ethernet.source = fabric.router;
     let endpoint = way.endpoint;
-    match wrap(ctx, fabric, vni, endpoint) {
+    // Under the number the route came under: a joined routed network's own.
+    let wrapped_under = match way.vni {
+        0 => vni,
+        under => under,
+    };
+    match wrap(ctx, fabric, wrapped_under, endpoint) {
         Ok(()) => {
             // SAFETY: bpf_redirect only records where the packet goes once the program returns.
             let action = unsafe { bpf_redirect(fabric.device, 0) } as i32;
@@ -57,7 +62,7 @@ pub fn send(ctx: &TcContext, frame: Frame, config: &Config, vni: u32, destinatio
                     action: action as u32,
                     ifindex: fabric.device,
                     remote: endpoint,
-                    wrapped: vni,
+                    wrapped: wrapped_under,
                     ..Trace::default()
                 },
             );

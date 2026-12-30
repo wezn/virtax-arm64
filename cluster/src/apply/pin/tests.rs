@@ -470,6 +470,70 @@ fn a_point_keeps_its_disks_frozen_layers_its_memory_and_its_state() {
     assert!(answered.pinned.is_some());
 }
 
+/// A point captured from a hibernated machine carries the hidden point its
+/// hibernation took: from the fourteenth rules a pin of it keeps that
+/// point's memory and state, with its own disks; below them it names its
+/// own state, which never is, and no memory.
+#[test]
+fn from_the_fourteenth_rules_a_carried_point_keeps_the_memory_and_state_it_carries() {
+    for (rules, memory, state_of) in [(13, false, "p1"), (14, true, "h1")] {
+        let mut state = at(rules);
+        disk(&mut state, "pd");
+        let _ = state.update::<Volumes, _>(&String::from("pd"), |volume| {
+            volume.chain.retain(|layer| layer.is() == Is::Frozen);
+        });
+        let Ok(_) = state.put::<Points>(model::Point {
+            id: String::from("p1"),
+            ready: true,
+            disks: vec![model::PointDisk {
+                name: String::from("boot"),
+                disk: String::from("pd"),
+            }],
+            ..Default::default()
+        });
+        let Ok(_) = state.put::<crate::state::Carried>(crate::state::CarriedPoint::new(
+            String::from("p1"),
+            String::from("h1"),
+        ));
+        let Ok(_) = state.put::<Taken>(proto::PointTaken {
+            point: String::from("h1"),
+            taken: Some(proto::Taken {
+                memory: vec![proto::MemoryRegion {
+                    at: 0,
+                    size: 1 << 30,
+                    layers: vec![String::from("m1")],
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let mut wanted = BTreeSet::from([
+            LayerKey::Disk(String::from("pd-base")),
+            LayerKey::State(String::from(state_of)),
+        ]);
+        if memory {
+            wanted.insert(LayerKey::Memory(String::from("m1")));
+        }
+        assert_eq!(
+            layers_of(&state, Thing::Point("p1")),
+            wanted,
+            "at rules {rules}"
+        );
+        // A machine made from p1 is placed from then on as coming from h1,
+        // the point it carries: from the fourteenth rules it reads h1's
+        // state and memory there too.
+        let mut from_hidden = BTreeSet::from([LayerKey::Memory(String::from("m1"))]);
+        if memory {
+            from_hidden.insert(LayerKey::State(String::from("h1")));
+        }
+        assert_eq!(
+            layers_of(&state, Thing::Point("h1")),
+            from_hidden,
+            "at rules {rules}: as the hidden point"
+        );
+    }
+}
+
 fn said(state: &mut State, node: &str, whole: &[&str], lacking: &[(&str, u64)]) -> Outcome {
     apply_to(
         state,
@@ -687,7 +751,7 @@ fn need(memory: u64) -> super::super::place::Need {
 fn picked(state: &State, memory: u64, disks: &[String]) -> Option<String> {
     super::super::place::pick(
         state,
-        need(memory),
+        &need(memory),
         None,
         super::super::place::MadeFrom { point: None, disks },
     )

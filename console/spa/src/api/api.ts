@@ -211,6 +211,7 @@ export type Api = {
       | NotReady
       | DiskInUse
       | DiskFrozen
+      | DiskInDoubt
       | AddressTaken
       | NotOfTheNetwork
       | Mismatch
@@ -234,12 +235,12 @@ export type Api = {
     resume(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoLeader>;
     hibernate(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoLeader>;
     wake(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoRoom | NoLeader>;
-    capture(request: { machine: MachineId } & Described): Answer<Point | NoSuchMachine | WrongPhase | DiskNotLetGo | DiskNotWhole | NoLeader>;
+    capture(request: { machine: MachineId } & Described): Answer<Point | NoSuchMachine | WrongPhase | DiskNotLetGo | DiskNotWhole | DiskInDoubt | NoLeader>;
     move(request: { machine: MachineId; to?: NodeName }): Answer<Placed | NoSuchMachine | NoSuchNode | NotWorker | WrongPhase | NoRoom | NoLeader>;
     resize(request: { machine: MachineId; cpus?: number; memory?: Bytes }): Answer<Placed | NoSuchMachine | WrongPhase | OverMost | NoLeader>;
     plug(
       request: { machine: MachineId; device: Device },
-    ): Answer<Placed | NoSuchMachine | WrongPhase | NameInUse | OverLimit | RuleNotRead | NoSuchDisk | NotReady | NeverReady | DiskInUse | DiskNotLetGo | DiskFrozen | NoSuchNetwork | AddressTaken | NotOfTheNetwork | NoAddressFree | NoEndpointThere | NetConnected | NoLeader>;
+    ): Answer<Placed | NoSuchMachine | WrongPhase | NameInUse | OverLimit | RuleNotRead | NoSuchDisk | NotReady | NeverReady | DiskInUse | DiskNotLetGo | DiskFrozen | DiskInDoubt | NoSuchNetwork | AddressTaken | NotOfTheNetwork | NoAddressFree | NoEndpointThere | NetConnected | NoLeader>;
     unplug(request: { machine: MachineId; name: BlockName | NetName }): Answer<Placed | NoSuchMachine | WrongPhase | NoSuchDevice | BootBlockStays | NetConnected | NoLeader>;
     egress(request: { machine: MachineId; net: NetName; egress: Egress }): Answer<Placed | NoSuchMachine | NoSuchDevice | NoLeader>;
     names(request: { machine: MachineId; net: NetName; names: InternalName[] }): Answer<Placed | NoSuchMachine | NoSuchDevice | OverLimit | NoLeader>;

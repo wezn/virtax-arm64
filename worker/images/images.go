@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	neturl "net/url"
@@ -51,6 +52,8 @@ const (
 var errRefused = errors.New("the sink refused a write")
 
 type sink struct {
+	// doing is what the sink is written for, as a reason says it.
+	doing   string
 	write   C.virtax_images_write
 	context unsafe.Pointer
 	at      int64
@@ -79,25 +82,25 @@ func (s *sink) Seek(offset int64, whence int) (int64, error) {
 	case io.SeekEnd:
 		offset += s.end
 	default:
-		return s.at, fmt.Errorf("seek whence %d", whence)
+		return s.at, oursf("seek whence %d", whence)
 	}
 	if offset < 0 {
-		return s.at, fmt.Errorf("seek to %d", offset)
+		return s.at, oursf("seek to %d", offset)
 	}
 	s.at = offset
 	return s.at, nil
 }
 
 func (s *sink) Read([]byte) (int, error) {
-	return 0, errors.New("the sink cannot be read")
+	return 0, oursf("the sink cannot be read")
 }
 
 func (s *sink) failed(err error, reason **C.char) C.int {
 	if s.refused {
-		*reason = C.CString(errRefused.Error())
+		*reason = told(errRefused.Error())
 		return refused
 	}
-	*reason = C.CString(err.Error())
+	*reason = toldOf(s.doing, err)
 	return answered(err)
 }
 
@@ -153,13 +156,15 @@ func passingStatus(code int) bool {
 	return code == http.StatusTooManyRequests || code == http.StatusRequestTimeout || code >= 500
 }
 
-// statusError is a server's answer to a URL other than 200.
+// statusError is a server's answer to a URL other than 200, said by its
+// number and Go's words for it, never the server's reason phrase.
 type statusError struct {
-	code   int
-	status string
+	code int
 }
 
-func (e *statusError) Error() string { return "the server answered " + e.status }
+func (e *statusError) Error() string {
+	return fmt.Sprintf("the server answered %d %s", e.code, http.StatusText(e.code))
+}
 
 type stalling struct {
 	ctx    context.Context
@@ -253,7 +258,7 @@ func authenticator(username, password string) authn.Authenticator {
 func fetch(ctx context.Context, reference name.Reference, username, password string, r *reach, architecture string, checked bool) (v1.Image, error) {
 	options := []remote.Option{
 		remote.WithContext(ctx),
-		remote.WithTransport(r.transport()),
+		remote.WithTransport(keptFor(r.transport(), reference, username != "" || password != "", r.anyTokenHost)),
 		remote.WithAuth(authenticator(username, password)),
 	}
 	img, err := remote.Image(reference, append(options, remote.WithPlatform(v1.Platform{OS: "linux", Architecture: architecture}))...)
@@ -261,7 +266,11 @@ func fetch(ctx context.Context, reference name.Reference, username, password str
 		// Said to lack the variant only when its index is read and lacks it:
 		// any other failure is the registry's, in its own words.
 		if offered := variants(reference, options); len(offered) > 0 && !offers(offered, architecture) {
-			return nil, fmt.Errorf("%s has no variant for linux/%s; it has %s", reference, architecture, strings.Join(offered, ", "))
+			for at, variant := range offered {
+				system, arch, _ := strings.Cut(variant, "/")
+				offered[at] = platformSaid(system) + "/" + platformSaid(arch)
+			}
+			return nil, oursf("%s has no variant for linux/%s; it has %s", reference, architecture, strings.Join(offered, ", "))
 		}
 		return nil, err
 	}
@@ -273,7 +282,7 @@ func fetch(ctx context.Context, reference name.Reference, username, password str
 		return nil, err
 	}
 	if file.Architecture != "" && file.Architecture != architecture {
-		return nil, fmt.Errorf("%s is for %s/%s, and the disk was asked for linux/%s", reference, file.OS, file.Architecture, architecture)
+		return nil, oursf("%s is for %s/%s, and the disk was asked for linux/%s", reference, platformSaid(file.OS), platformSaid(file.Architecture), architecture)
 	}
 	return img, nil
 }
@@ -341,17 +350,17 @@ func said(img v1.Image) ([]byte, error) {
 //export virtax_images_resolve
 func virtax_images_resolve(image, username, password, reachText, architecture *C.char, stallMillis C.uint64_t, digest, reason **C.char) (code C.int) {
 	defer caught(func(why string) {
-		*reason = C.CString(why)
+		*reason = told(why)
 		code = unusable
 	})
 	reference, err := name.ParseReference(C.GoString(image))
 	if err != nil {
-		*reason = C.CString(err.Error())
+		*reason = toldOf("resolving the image", err)
 		return unusable
 	}
 	r, err := reachOf(C.GoString(reachText))
 	if err != nil {
-		*reason = C.CString(err.Error())
+		*reason = toldOf("resolving the image", err)
 		return unusable
 	}
 	stalling := watchdog("the registry", stallMillis)
@@ -359,13 +368,13 @@ func virtax_images_resolve(image, username, password, reachText, architecture *C
 	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r, C.GoString(architecture), false)
 	if err != nil {
 		err = stalling.why(err)
-		*reason = C.CString(err.Error())
+		*reason = toldOf("resolving the image", err)
 		return answered(err)
 	}
 	resolved, err := img.Digest()
 	if err != nil {
 		err = stalling.why(err)
-		*reason = C.CString(err.Error())
+		*reason = toldOf("resolving the image", err)
 		return answered(err)
 	}
 	*digest = C.CString(resolved.String())
@@ -373,12 +382,13 @@ func virtax_images_resolve(image, username, password, reachText, architecture *C
 }
 
 //export virtax_images_from_image
-func virtax_images_from_image(image, digest, username, password, reachText, architecture *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) (code C.int) {
+func virtax_images_from_image(image, digest, username, password, reachText, architecture, scratch *C.char, stallMillis, mostUnpacked C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) (code C.int) {
+	most := uint64(mostUnpacked)
 	defer caught(func(why string) {
-		*reason = C.CString(why)
+		*reason = told(why)
 		code = unusable
 	})
-	into := &sink{write: write, context: context}
+	into := &sink{doing: "making a disk of the image", write: write, context: context}
 	reference, err := pinned(C.GoString(image), C.GoString(digest))
 	if err != nil {
 		return into.failed(err, reason)
@@ -397,7 +407,7 @@ func virtax_images_from_image(image, digest, username, password, reachText, arch
 	if err != nil {
 		return into.failed(stalling.why(err), reason)
 	}
-	files, found, err := extracted(img)
+	files, found, err := extracted(img, int64(min(most, math.MaxInt64)), C.GoString(scratch))
 	if err != nil {
 		return into.failed(stalling.why(err), reason)
 	}
@@ -406,6 +416,9 @@ func virtax_images_from_image(image, digest, username, password, reachText, arch
 	if err := fileSystem(from, into); err != nil {
 		if from.err != nil && !into.refused {
 			err = from.err
+		}
+		if past := found.beyond(); past != nil && !into.refused {
+			err = past
 		}
 		return into.failed(stalling.why(err), reason)
 	}
@@ -418,12 +431,12 @@ func virtax_images_from_image(image, digest, username, password, reachText, arch
 }
 
 //export virtax_images_files
-func virtax_images_files(image, digest, username, password, reachText, architecture *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) (code C.int) {
+func virtax_images_files(image, digest, username, password, reachText, architecture, scratch *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) (code C.int) {
 	defer caught(func(why string) {
-		*reason = C.CString(why)
+		*reason = told(why)
 		code = unusable
 	})
-	into := &sink{write: write, context: context}
+	into := &sink{doing: "unpacking the image's files", write: write, context: context}
 	reference, err := pinned(C.GoString(image), C.GoString(digest))
 	if err != nil {
 		return into.failed(err, reason)
@@ -442,7 +455,7 @@ func virtax_images_files(image, digest, username, password, reachText, architect
 	if err != nil {
 		return into.failed(stalling.why(err), reason)
 	}
-	files, found, err := extracted(img)
+	files, found, err := extracted(img, 0, C.GoString(scratch))
 	if err != nil {
 		return into.failed(stalling.why(err), reason)
 	}
@@ -465,10 +478,10 @@ func virtax_images_files(image, digest, username, password, reachText, architect
 //export virtax_images_empty
 func virtax_images_empty(write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, reason **C.char) (code C.int) {
 	defer caught(func(why string) {
-		*reason = C.CString(why)
+		*reason = told(why)
 		code = unusable
 	})
-	into := &sink{write: write, context: context}
+	into := &sink{doing: "making an empty disk", write: write, context: context}
 	var nothing bytes.Buffer
 	if err := tar.NewWriter(&nothing).Close(); err != nil {
 		return into.failed(err, reason)
@@ -483,10 +496,10 @@ func virtax_images_empty(write C.virtax_images_write, context unsafe.Pointer, si
 //export virtax_images_from_url
 func virtax_images_from_url(url, reachText *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, reason **C.char) (code C.int) {
 	defer caught(func(why string) {
-		*reason = C.CString(why)
+		*reason = told(why)
 		code = unusable
 	})
-	into := &sink{write: write, context: context}
+	into := &sink{doing: "fetching the URL", write: write, context: context}
 	r, err := urlReach(C.GoString(reachText))
 	if err != nil {
 		return into.failed(err, reason)
@@ -503,7 +516,7 @@ func virtax_images_from_url(url, reachText *C.char, stallMillis C.uint64_t, writ
 	}
 	defer answer.Body.Close()
 	if answer.StatusCode != http.StatusOK {
-		return into.failed(&statusError{code: answer.StatusCode, status: answer.Status}, reason)
+		return into.failed(&statusError{code: answer.StatusCode}, reason)
 	}
 	body := &watched{from: answer.Body, stalling: stalling}
 	if _, err := io.CopyBuffer(into, body, make([]byte, 1<<20)); err != nil {
@@ -533,15 +546,33 @@ func unnamed(err error) error {
 	var named *neturl.Error
 	if errors.As(err, &named) {
 		named.URL = shown(named.URL)
+		if named.Op == "parse" {
+			// Its own error repeats a piece of the URL.
+			named.Err = errors.New("it does not parse as a URL")
+		}
 	}
 	return err
 }
 
 // shown is raw without its user, query and fragment: its scheme, host and
 // path alone.
+//
+// All up to the last '@' is left out before it is read, as a password may
+// hold a '/', '?' or '#'; when that changes the host the whole URL reads
+// to (an '@' in its path or query), or what is left does not read as a URL
+// with a host, it is "the URL".
 func shown(raw string) string {
-	parsed, err := neturl.Parse(raw)
-	if err != nil {
+	unnamed := raw
+	if scheme, rest, ok := strings.Cut(raw, "://"); ok {
+		if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+			unnamed = scheme + "://" + rest[at+1:]
+		}
+	}
+	parsed, err := neturl.Parse(unnamed)
+	if err != nil || parsed.Host == "" {
+		return "the URL"
+	}
+	if whole, err := neturl.Parse(raw); err == nil && whole.Host != parsed.Host {
 		return "the URL"
 	}
 	return (&neturl.URL{Scheme: parsed.Scheme, Host: parsed.Host, Path: parsed.Path}).String()

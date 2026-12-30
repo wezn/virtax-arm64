@@ -336,7 +336,7 @@ impl Bed {
     }
 
     fn tap(&self) -> String {
-        crate::vmm::tap_name(self.prefix, "m", "eth0")
+        crate::taps::first(self.prefix, "m", "eth0")
     }
 
     fn move_to(&self, to: &str) {

@@ -106,6 +106,15 @@ pub struct Incoming {
     size: Bytes,
 }
 
+/// The device's file the layer is written through: for writes of the
+/// caller's own (a `pwrite` of exactly what it chooses), as [`Incoming::write`]
+/// makes them.
+impl std::os::fd::AsFd for Incoming {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
 impl Incoming {
     pub fn layer(&self) -> &MemoryLayerName {
         &self.layer
@@ -115,6 +124,11 @@ impl Incoming {
         self.size.0
     }
 
+    /// Lays `data` into the layer from byte `from`, waiting for room under
+    /// keep as long as the module can make it. Refused for want of room only
+    /// when keep is reached and the put-away file is full as well: ENOSPC
+    /// ([`io::ErrorKind::StorageFull`]), which waiting alone does not change.
+    /// EFBIG for bytes past the layer's end.
     pub fn write(&self, from: u64, data: &[u8]) -> io::Result<()> {
         self.file.write_all_at(data, from)
     }

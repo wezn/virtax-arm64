@@ -13,6 +13,8 @@ pub(crate) struct DiskLook {
     free: u64,
     total: u64,
     pools: Vec<PoolLook>,
+    /// The worker's put_away file, as the same look says it.
+    away: Option<PoolLook>,
 }
 
 /// A file pool of the worker's, as its host said it.
@@ -31,11 +33,13 @@ struct PoolLook {
 /// blocks, as the storage server reads them), and for each file pool of
 /// `pools` (its file and its size) whether it is on that file system and how
 /// much more it may take of it. A look that cannot be made says nothing.
-pub(crate) fn disk_check(layers: &str, pools: &[(&str, u64)]) -> String {
+pub(crate) fn disk_check(layers: &str, pools: &[(&str, u64)], away: Option<(&str, u64)>) -> String {
     let mut script = format!(
         r#"layers={layers}
 nearest() {{ sudo -n sh -c 'dir=$1; while [ ! -d "$dir" ]; do dir=$(dirname "$dir"); done; printf "%s\n" "$dir"' sh "$1"; }}
 pool_look() {{
+    kind=$1
+    shift
     dir=$(nearest "$(dirname "$1")") || return 0
     same=0
     [ "$(sudo -n stat -c %d "$dir" 2>/dev/null)" != "$device" ] || same=1
@@ -45,7 +49,7 @@ pool_look() {{
     fi
     grows=0
     [ "$2" -le "${{held:-0}}" ] || grows=$(( $2 - ${{held:-0}} ))
-    echo "pool $same $grows $1"
+    echo "$kind $same $grows $1"
 }}
 if dir=$(nearest "$layers") && seen=$(sudo -n stat -f -c '%a %S %b' "$dir" 2>/dev/null) && device=$(sudo -n stat -c %d "$dir" 2>/dev/null); then
     set -- $seen
@@ -54,7 +58,16 @@ if dir=$(nearest "$layers") && seen=$(sudo -n stat -f -c '%a %S %b' "$dir" 2>/de
         layers = shell_quote(layers)
     );
     for (file, size) in pools {
-        script.push_str(&format!("    pool_look {} {size}\n", shell_quote(file)));
+        script.push_str(&format!(
+            "    pool_look pool {} {size}\n",
+            shell_quote(file)
+        ));
+    }
+    if let Some((file, size)) = away {
+        script.push_str(&format!(
+            "    pool_look away {} {size}\n",
+            shell_quote(file)
+        ));
     }
     script.push_str("fi\n");
     script
@@ -86,10 +99,9 @@ pub(crate) fn disk_look(said: &str) -> Option<DiskLook> {
         let mut words = line.strip_prefix("disk ")?.split_whitespace();
         Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?))
     })?;
-    let pools = said
-        .lines()
-        .filter_map(|line| {
-            let (same, rest) = line.strip_prefix("pool ")?.split_once(' ')?;
+    let files = |kind: &'static str| {
+        said.lines().filter_map(move |line| {
+            let (same, rest) = line.strip_prefix(kind)?.split_once(' ')?;
             let (grows, file) = rest.split_once(' ')?;
             Some(PoolLook {
                 file: file.to_owned(),
@@ -97,8 +109,15 @@ pub(crate) fn disk_look(said: &str) -> Option<DiskLook> {
                 grows: grows.parse().ok()?,
             })
         })
-        .collect();
-    Some(DiskLook { free, total, pools })
+    };
+    let pools = files("pool ").collect();
+    let away = files("away ").next_back();
+    Some(DiskLook {
+        free,
+        total,
+        pools,
+        away,
+    })
 }
 
 /// What a worker's host is told of its room: a refusal when this run installs
@@ -133,19 +152,116 @@ pub(crate) fn disk_judged(
             ),
         };
     }
-    let said = look
+    // The pool files on the layers' file system are judged together, by what
+    // they may all still grow by; where they take the kept room already, the
+    // same line says what the put_away file there takes beside them, and it
+    // is not said again in the put_away file's own.
+    let growing: Vec<&PoolLook> = look
         .pools
         .iter()
-        .filter(|pool| pool.same && look.free.saturating_sub(pool.grows) < kept)
-        .map(|pool| {
-            format!(
-                "worker '{worker}''s pool file {}, on the same file system as its layers, may still grow by {}, which would leave {} of the {} the worker keeps free: once it has grown, its machines' writes wait for room",
-                pool.file,
-                shown(pool.grows),
-                shown_under(look.free.saturating_sub(pool.grows), kept),
-                shown(kept)
-            )
-        })
+        .filter(|pool| pool.same && pool.grows > 0)
         .collect();
-    (None, said)
+    let grows = growing
+        .iter()
+        .map(|pool| pool.grows)
+        .fold(0, u64::saturating_add);
+    if look.free.saturating_sub(grows) >= kept {
+        return (None, away_said(worker, look, kept).into_iter().collect());
+    }
+    let pools = match growing.as_slice() {
+        [pool] => format!(
+            "worker '{worker}''s pool file {}, on the same file system as its layers, may still grow by {}",
+            pool.file,
+            shown(grows)
+        ),
+        pools => format!(
+            "worker '{worker}''s pool files {}, on the same file system as its layers, may still grow by {} together",
+            named(pools),
+            shown(grows)
+        ),
+    };
+    let beside = look
+        .away
+        .as_ref()
+        .filter(|away| away.same && away.grows > 0);
+    let left = look
+        .free
+        .saturating_sub(grows)
+        .saturating_sub(beside.map_or(0, |away| away.grows));
+    let away = beside.map_or(String::new(), |away| {
+        format!(
+            ", and the put_away file {} may take {} more",
+            away.file,
+            shown(away.grows)
+        )
+    });
+    let grown = match (growing.as_slice(), beside) {
+        ([_], None) => "it has",
+        _ => "they have",
+    };
+    (
+        None,
+        vec![format!(
+            "{pools}{away}, which would leave {} of the {} the worker keeps free: once {grown} grown, its machines' writes wait for room",
+            shown_under(left, kept),
+            shown(kept)
+        )],
+    )
+}
+
+/// The files of `pools`, as a sentence names them: "a, b and c".
+fn named(pools: &[&PoolLook]) -> String {
+    match pools.split_last() {
+        Some((last, [])) => last.file.clone(),
+        Some((last, rest)) => format!(
+            "{} and {}",
+            rest.iter()
+                .map(|pool| pool.file.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            last.file
+        ),
+        None => String::new(),
+    }
+}
+
+/// How much more than a worker keeps free its put_away file should leave
+/// beside it, for what its machines write: a fixed figure.
+pub(crate) const AWAY_MARGIN: u64 = 10 << 30;
+
+/// What is said of the worker's put_away file on its layers' file system:
+/// that it would leave less than the reserve and [`AWAY_MARGIN`] once made,
+/// beside what its file pools there may still take, or less than the reserve
+/// itself. A warning, never a refusal: the worker starts all the same.
+fn away_said(worker: &str, look: &DiskLook, kept: u64) -> Option<String> {
+    let away = look
+        .away
+        .as_ref()
+        .filter(|away| away.same && away.grows > 0)?;
+    let pools = look
+        .pools
+        .iter()
+        .filter(|pool| pool.same)
+        .map(|pool| pool.grows)
+        .fold(0, u64::saturating_add);
+    let left = look.free.saturating_sub(pools).saturating_sub(away.grows);
+    if left < kept {
+        return Some(format!(
+            "worker '{worker}''s put_away file {}, on the same file system as its layers, may still take {}, which would leave {} of the {} the worker keeps free: once it is made, its machines' writes wait for room",
+            away.file,
+            shown(away.grows),
+            shown_under(left, kept),
+            shown(kept)
+        ));
+    }
+    (left < kept.saturating_add(AWAY_MARGIN)).then(|| {
+        format!(
+            "worker '{worker}''s put_away file {}, on the same file system as its layers, may still take {}, which would leave {} free: the worker keeps {} of it free, and its machines' writes wait for room once less is free than that. Leave more room than that for what they write, {} at the least, or give put_away a smaller size or another file system",
+            away.file,
+            shown(away.grows),
+            shown(left),
+            shown(kept),
+            shown(AWAY_MARGIN)
+        )
+    })
 }

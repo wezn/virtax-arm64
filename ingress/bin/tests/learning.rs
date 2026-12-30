@@ -116,7 +116,7 @@ async fn an_ingress_node_on_an_empty_copy_serves_the_state_a_snapshot_gave_it_wi
         drop(first);
         tokio::time::sleep(Duration::from_millis(500)).await;
         std::fs::remove_dir_all(keep.path().join("ingress")).expect("the copy is wiped");
-        let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
+        let proof = virtax_cluster::proof::NodeProof::new(Some(&common.node_key)).expect("a key a call can carry");
         let channel = virtax_program::tcp_channel(&control_at.to_string(), ports::NODES)
             .expect("a channel to the control node");
         virtax_cluster::proto::nodes_client::NodesClient::with_interceptor(channel, proof.carry())
@@ -130,6 +130,7 @@ async fn an_ingress_node_on_an_empty_copy_serves_the_state_a_snapshot_gave_it_wi
             Arc::clone(again.cluster.repository()),
             None,
             Vec::new(),
+            None,
             stop.clone(),
         );
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -245,6 +246,7 @@ async fn an_ingress_node_learns_the_challenges_and_own_names_in_the_state_s_orde
             Arc::clone(node.cluster.repository()),
             None,
             Vec::new(),
+            None,
             stop.clone(),
         );
         tokio::time::timeout(PATIENCE, async {
@@ -339,6 +341,16 @@ async fn an_ingress_node_serves_the_ranges_ports_and_gateways_of_the_state_it_ho
                 .expect("a change is agreed in time")
             }
         };
+        // From the fourteenth rules only a member holds addresses: the
+        // ingress node joins before its hold.
+        agree(change::Change::Join(virtax_cluster::proto::JoinNode {
+            name: "virtax-ingress-0".to_owned(),
+            at: ingress_at.to_string(),
+            kind: virtax_cluster::proto::NodeKind::Ingress.into(),
+            applies: Some(virtax_cluster::APPLIES),
+            has: None,
+        }))
+        .await;
         agree(change::Change::HoldAddresses(HoldAddresses {
             node: "virtax-ingress-0".to_owned(),
             held: vec![RangeHeld {
@@ -389,6 +401,7 @@ async fn an_ingress_node_serves_the_ranges_ports_and_gateways_of_the_state_it_ho
             Arc::clone(ingress.cluster.repository()),
             Some(kek),
             configured,
+            None,
             stop.clone(),
         );
         tokio::time::timeout(PATIENCE, async {

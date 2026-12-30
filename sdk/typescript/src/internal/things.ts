@@ -1,5 +1,5 @@
 import type { Cancel, Bytes, Described, DiskId, Matching, NodeName, Ref, SecretName } from "../common.js";
-import type { Disk, Disks } from "../disk.js";
+import type { Disk, Disks, ImageSays } from "../disk.js";
 import type { Architecture, Waiting } from "../machine.js";
 import type { EfiImage, EfiResume, Images, OciImage, OciResume } from "../image.js";
 import type { Extern, ExternChange, ExternSeen, Network, Networks } from "../network.js";
@@ -23,6 +23,7 @@ export function networkOut(wire: W): Network {
     id: outward("network", wire["id"]),
     ...(present(wire, "range") && wire["range"] ? { range: wire["range"] } : {}),
     ...(connected ? { extern: connected } : {}),
+    made: time(wire["made"]),
   };
 }
 
@@ -115,10 +116,27 @@ export function diskOut(wire: W): Disk {
     size: wire["size"] as Bytes,
     ready: Boolean(wire["ready"]),
     frozen: Boolean(wire["frozen"]),
+    ...(present(wire, "says") && wire["says"] ? { says: saysOut(wire["says"]) } : {}),
+    ...(present(wire, "failed") && wire["failed"] !== "" ? { failed: wire["failed"] } : {}),
+    made: time(wire["made"]),
     ...(present(wire, "waiting") && wire["waiting"] !== "" ? { waiting: wire["waiting"] } : {}),
     ...(present(wire, "doubtful") && wire["doubtful"] !== "" ? { doubtful: wire["doubtful"] } : {}),
+    ...(present(wire, "lost") && wire["lost"] !== "" ? { lost: wire["lost"] } : {}),
     ...(present(wire, "architecture") && architectureOut(wire["architecture"]) ? { architecture: architectureOut(wire["architecture"]) as Architecture } : {}),
     ...pinnedOut(wire),
+  };
+}
+
+/** What an OCI image says, as a disk made from it keeps it. */
+function saysOut(says: W): ImageSays {
+  return {
+    image: says["image"] ?? "",
+    command: says["command"] ?? [],
+    args: says["args"] ?? [],
+    env: { ...(says["env"] ?? {}) },
+    ...(present(says, "workdir") ? { workdir: says["workdir"] } : {}),
+    ...(present(says, "user") ? { user: says["user"] } : {}),
+    ...(present(says, "stop_signal") && says["stop_signal"] ? { stopSignal: says["stop_signal"] } : {}),
   };
 }
 
@@ -128,22 +146,31 @@ function unmade(wire: W): void {
   }
 }
 
+/** A wait given up before it begins asks nothing: what it would make is never made, so nothing is left behind. */
+export function givenUpAlready(waiting?: Waiting): void {
+  if (waiting?.signal?.aborted) throw waiting.signal.reason;
+}
+
 export class Disks$ implements Disks {
   constructor(private readonly wire: Wire) {}
 
   async create(options: { size: Bytes } & Described, waiting?: Waiting): Promise<Disk> {
+    givenUpAlready(waiting);
     return this.#waited(await this.wire.unary("Disk", "Create", { size: options.size, ...describing(options) }), waiting);
   }
 
   async copy(disk: Ref<Disk>, options: Described = {}, waiting?: Waiting): Promise<Disk> {
+    givenUpAlready(waiting);
     return this.#waited(await this.wire.unary("Disk", "Copy", { disk: inward("disk", ref(disk)), ...describing(options) }), waiting);
   }
 
   async fromImage(image: string, options: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef }; architecture?: Architecture } & Described = {}, waiting?: Waiting): Promise<Disk> {
+    givenUpAlready(waiting);
     return this.#waited(await this.wire.unary("Disk", "FromImage", fromImageRequest(image, options)), waiting);
   }
 
   async fromUrl(url: string, options: Described = {}, waiting?: Waiting): Promise<Disk> {
+    givenUpAlready(waiting);
     return this.#waited(await this.wire.unary("Disk", "FromUrl", { url, ...describing(options) }), waiting);
   }
 

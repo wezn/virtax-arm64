@@ -248,6 +248,7 @@ async fn raft_metrics_follow_the_log_and_only_the_leader_says_how_far_behind_oth
         None,
     )
     .await;
+    agreed_on(&leader.cluster, worker_joined_at(address(21))).await;
     learns(&leader.cluster, &worker(address(21))).await;
     propose(&leader.cluster, network("net-1"), None).await;
     let lags = tokio::time::timeout(PATIENCE, async {
@@ -331,4 +332,35 @@ async fn raft_metrics_follow_the_log_and_only_the_leader_says_how_far_behind_oth
 
     learner.stop.cancel();
     leader.stop.cancel();
+}
+
+/// worker-0's join at `at`, as control's join puts it in the record before
+/// it makes it a learner of the raft: the leader keeps its raft's learners
+/// to the record's members, so a learner no member names is taken out.
+fn worker_joined_at(at: std::net::Ipv4Addr) -> virtax_cluster::proto::Change {
+    virtax_cluster::proto::Change {
+        change: Some(virtax_cluster::proto::change::Change::Join(
+            virtax_cluster::proto::JoinNode {
+                name: String::from("worker-0"),
+                at: at.to_string(),
+                kind: virtax_cluster::proto::NodeKind::Worker as i32,
+                applies: Some(virtax_cluster::APPLIES),
+                has: Some(virtax_machine::proto::Has {
+                    architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                    interrupt_controllers: Vec::new(),
+                }),
+            },
+        )),
+    }
+}
+
+/// Proposes `change` on `cluster` until it is agreed.
+async fn agreed_on(cluster: &virtax_cluster::Cluster, change: virtax_cluster::proto::Change) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while cluster.proposer().propose(change.clone()).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the join is agreed in time");
 }

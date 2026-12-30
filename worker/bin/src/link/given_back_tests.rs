@@ -242,6 +242,7 @@ fn a_layer_said_to_hold_nothing_is_reported_while_a_chain_still_names_it() {
             live: Some(LayerName::from("dsk_a-1")),
             open: None,
             held: None,
+            lost: None,
             left: None,
         },
     );

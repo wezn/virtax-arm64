@@ -7,6 +7,7 @@ fn apply(state: &mut State, change: proto::Change) -> Outcome {
 fn raise(to: u32) -> proto::Change {
     proto::Change {
         change: Some(Change::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to,
             judged: Vec::new(),
         })),

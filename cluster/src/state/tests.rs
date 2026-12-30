@@ -2004,6 +2004,10 @@ fn a_state_is_made_only_from_a_literal_but_where_listed() {
 /// program's build never resolves one.
 const DEV_ONLY_FEATURES: &[(&str, &str)] = &[
     (
+        "proposals-said",
+        "the proposer keeping what its last forwarded change came to, for a test's words",
+    ),
+    (
         "from-rest",
         "a State made from a rest, its tables left empty",
     ),
@@ -2018,6 +2022,10 @@ const DEV_ONLY_FEATURES: &[(&str, &str)] = &[
     (
         "rules-at",
         "a control node started as one of a build that applies older rules, by the two-worker bench",
+    ),
+    (
+        "apply-held",
+        "a node held before it applies an entry, by the worker's hibernation bench",
     ),
 ];
 

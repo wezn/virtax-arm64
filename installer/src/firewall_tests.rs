@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::firewall::{TUNNEL, dry_run, needs, warnings};
+use crate::firewall::{TUNNEL, dry_run, dry_run_forward_path, needs, warnings};
 use crate::spec::ClusterSpec;
 
 const FILE: &str = r#"
@@ -195,4 +195,47 @@ fn the_dry_run_gives_a_single_node_no_several_hosts_lines() {
     assert!(said.iter().all(|line| !line.contains(TUNNEL)
         && !line.contains("firewall-cmd")
         && !line.contains("ufw allow")));
+}
+
+/// The dry run says of a worker's host that a FORWARD policy of DROP forwards nothing machines send out, with the
+/// lines that let them, from the file's own block of machines' addresses.
+#[test]
+fn the_dry_run_says_what_a_forward_policy_of_drop_does_to_machines_and_the_lines() {
+    let spec = file();
+    let machines = crate::firewall::machines(&spec);
+    let said = dry_run_forward_path(&spec).expect("a file with a worker");
+    assert!(said.contains("iptables FORWARD policy is DROP"), "{said}");
+    assert!(
+        said.ends_with(&format!(
+            "iptables -I DOCKER-USER -s {machines} -j ACCEPT; iptables -I DOCKER-USER -d {machines} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+        )),
+        "{said}"
+    );
+    let mut none = file();
+    none.worker.clear();
+    assert_eq!(
+        dry_run_forward_path(&none),
+        None,
+        "no worker, no machines to forward"
+    );
+}
+
+#[test]
+fn a_worker_s_host_whose_rules_let_the_machines_through_is_not_told_of_forwarding() {
+    let spec = file();
+    let all = needs(&spec, &apart());
+    let let_through = format!(
+        "ufw Status: inactive\nforward -P FORWARD DROP\nforward -A FORWARD -j DOCKER-USER\ndocker-user -N DOCKER-USER\ndocker-user -A DOCKER-USER -d {MACHINES} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\ndocker-user -A DOCKER-USER -s {MACHINES} -j ACCEPT\nfirewalld \n"
+    );
+    assert!(warnings(&let_through, &all[1], MACHINES).is_empty());
+    let not_yet = "ufw Status: inactive\nforward -P FORWARD DROP\nforward -A FORWARD -j DOCKER-USER\ndocker-user -N DOCKER-USER\ndocker-user -A DOCKER-USER -j RETURN\nfirewalld \n";
+    let said = warnings(not_yet, &all[1], MACHINES);
+    assert_eq!(said.len(), 1);
+    assert!(
+        said[0].contains(&format!(
+            "has no rule of the two below's shapes letting {MACHINES} out and back before anything that may drop them), so machines reach nothing outside; let them, in Docker's chain for the host's own rules: iptables -I DOCKER-USER -s {MACHINES} -j ACCEPT"
+        )),
+        "{}",
+        said[0]
+    );
 }

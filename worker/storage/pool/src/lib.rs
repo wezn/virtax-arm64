@@ -385,6 +385,45 @@ impl PoolVolume {
         self.shared().kill_lane(lane)
     }
 
+    /// Holds, for a test, the placing of what waits in the backlog on the
+    /// threads that do it at each tick, as a send the target does not take
+    /// holds it.
+    #[cfg(test)]
+    fn hold_drains(&self, held: bool) {
+        self.shared()
+            .drain_held
+            .store(held, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Runs `pause` once, for a test, in a drain that passed a Flush over,
+    /// before it is put back.
+    #[cfg(test)]
+    fn before_put_back(&self, pause: Box<dyn FnOnce() + Send>) {
+        *crate::command::lock(&self.shared().before_put_back) = Some(pause);
+    }
+
+    /// Closes the volume, for a test, as its last handle going does.
+    #[cfg(test)]
+    fn close_for_a_test(&self) {
+        self.shared().close();
+    }
+
+    /// Holds, for a test, the watch's dropping of connections with an
+    /// overdue command.
+    #[cfg(test)]
+    fn hold_overdue(&self, held: bool) {
+        self.shared()
+            .overdue_held
+            .store(held, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Runs `pause` once, for a test, between a send of this volume's that
+    /// failed and the shutting of its socket; none for none.
+    #[cfg(test)]
+    fn after_a_failed_send(&self, pause: Option<Box<dyn FnOnce() + Send>>) {
+        *crate::command::lock(&self.shared().after_a_failed_send) = pause;
+    }
+
     #[cfg(test)]
     fn connections_up(&self) -> usize {
         self.shared().lanes_up()

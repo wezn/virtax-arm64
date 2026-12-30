@@ -437,6 +437,29 @@ fn the_words_say_the_times_the_reason_and_at_what_time_it_is_started_next() {
     );
 }
 
+/// A start the vmm refuses because this host's KVM does not take a register
+/// the machine's state holds (a wake, or a start from a point, placed on a
+/// host that lacks it): counted as an end at the start, the register named
+/// in the reason, and never a plain failure tried again for ever.
+#[tokio::test]
+async fn a_start_refused_for_a_register_this_host_does_not_take_ends_at_the_start() {
+    let ending = Ending::with("register-not-taken", |starts| {
+        *starts.not_taken.lock().unwrap() = Some(String::from("MSR 0x3a"));
+    })
+    .await;
+    let (once, _) = ending.words("once").await;
+    assert_eq!(
+        why_said(&once, "once"),
+        ": this host does not take the machine's MSR 0x3a"
+    );
+    let state = ending.local.state();
+    let machine = &state.machines[&ending.id];
+    assert_eq!(
+        (machine.phase, machine.wanted),
+        (Phase::Stopped, Phase::Running)
+    );
+}
+
 /// A start the vmm refuses because it cannot build the machine on its host,
 /// as one without vhost-net: counted as an end at the start, with the vmm's
 /// reason, and started again less and less often, past the tries that end
@@ -648,6 +671,72 @@ async fn from_the_eleventh_rules_a_machine_whose_vmm_faults_while_it_runs_says_s
             ),
             false => assert!(off.is_empty(), "{name}: {off:?}"),
         }
+        assert_eq!(
+            *ending.processes.ended_as_asked.lock().unwrap(),
+            Vec::<PathBuf>::new(),
+            "{name}: the vmm of a machine that faulted is not ended as asked: its log is kept"
+        );
+        ending.end().await;
+    }
+}
+
+/// Has the host end the vmm of the machine that runs with `signal`, as the
+/// kernel's OOM killer ends one with SIGKILL: its process is gone at once,
+/// saying nothing.
+fn killed(ending: &Ending, signal: i32) {
+    let mut running = ending.processes.running.lock().unwrap();
+    let sockets: Vec<PathBuf> = running.keys().cloned().collect();
+    for socket in sockets {
+        if let Some((stop, _)) = running.remove(&socket) {
+            ending
+                .processes
+                .signalled
+                .lock()
+                .unwrap()
+                .insert(socket, signal);
+            stop.cancel();
+        }
+    }
+}
+
+/// From the eleventh rules, a machine whose vmm the host ended with a
+/// signal the worker did not send is stopped and says so; one the host's
+/// OOM killer ended says that it may have been out of memory.
+#[tokio::test]
+async fn from_the_eleventh_rules_a_machine_whose_vmm_the_host_kills_says_so() {
+    for (name, signal, why) in [
+        (
+            "killed-nine",
+            libc::SIGKILL,
+            "the host ended the machine's process (SIGKILL); the host may have run out of memory",
+        ),
+        (
+            "killed-term",
+            libc::SIGTERM,
+            "the host ended the machine's process (SIGTERM)",
+        ),
+    ] {
+        let ending = Ending::with(name, |_| {}).await;
+        ending.local.at_the_eleventh_rules();
+        ending
+            .processes
+            .silent
+            .store(false, std::sync::atomic::Ordering::Release);
+        runs(&ending).await;
+        killed(&ending, signal);
+        let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+            while ending.local.state().machines[&ending.id].phase != Phase::Stopped {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(stopped.is_ok(), "{name}: the machine is stopped");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            called_off(&ending.local, &ending.id),
+            [(crate::state::Doing::Run, String::from(why))],
+            "{name}"
+        );
         ending.end().await;
     }
 }

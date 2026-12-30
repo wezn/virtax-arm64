@@ -86,6 +86,11 @@ message WriteRequest {
   optional uint64 size = 3;
   Chunk bytes = 4;
   optional string user = 5;
+  // The path must hold nothing when the file is put there: anything there
+  // then, however it came, refuses the write as Exists, and the file is not
+  // put. Asked by init's own callers (a gateway's exclusive open); the
+  // control API's write never asks it.
+  optional bool new = 6;
 }
 
 message StatRequest {

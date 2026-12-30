@@ -1,0 +1,172 @@
+#!/bin/bash
+# Tests worker/try/nightly/logs on this computer, at small sizes. Its host script is read by bash -s from its
+# standard input, as the stage sends it, against stand-ins for virtax's programs that hold their logs as their
+# standard output, with O_APPEND (>>) or without (>). Checked:
+#   - a big log held with O_APPEND keeps its last bytes as <name>.kept and is emptied in place, its holder writing on
+#     at the new end, whatever its path (one with a space);
+#   - one held without O_APPEND is left as it is, and said;
+#   - a copy that cannot be made, or a log that cannot be read, is said failed, leaves no .kept.new, and the log is
+#     not emptied; a link put at .kept.new is never written through;
+#   - a small log is not touched; a log no virtax program holds is not seen, nor one reached through a symlink;
+#   - a live vmm's log over the most is said apart and never emptied;
+#   - a vmm log of a gone vmm older than 3 days goes; one with its socket beside it, or a newer one, stays;
+#   - a .kept-DATE older than 7 days goes, a newer one stays;
+#   - a dry run does nothing;
+#   - the stage touches nothing unless staging's lock is this run's.
+#
+#   worker/try/nightly/logs-test
+set -uo pipefail
+stage=$(cd "$(dirname "$0")" && pwd)
+here=$(mktemp -d)
+pids=()
+trap 'kill "${pids[@]}" 2>/dev/null; chmod -R u+w "$here" 2>/dev/null; [ -n "${KEEP:-}" ] || rm -rf "$here"' EXIT
+failed=0
+expect() {
+    if [ "$2" = 0 ]; then echo "ok: $1"; else echo "FAILED: $1${3:+: $3}"; failed=1; fi
+}
+holds() {
+    if [ "$1" = "!" ]; then shift; if "$@"; then echo 1; else echo 0; fi; return; fi
+    if "$@"; then echo 0; else echo 1; fi
+}
+
+python3 -c "import sys; s=open(sys.argv[1]).read(); open(sys.argv[2], 'w').write(s.split('HOST = r\"\"\"')[1].split('\"\"\"')[0])" \
+    "$stage/logs" "$here/host.sh"
+holder=$here/bin/virtax-holder
+mkdir -p "$here/bin" "$here/run/worker/vmm" "$here/other" "$here/with space" "$here/shut" "$here/unread" "$here/planted"
+cp "$(command -v sleep)" "$holder"
+big() { head -c "$2" /dev/zero | tr '\0' x >>"$1"; }
+run_host() { bash -s -- 1000 100 3 7 "$1" <"$here/host.sh" 2>&1; }
+
+big "$here/run/storage.log" 5000
+big "$here/run/worker/worker.log" 300
+big "$here/other/unheld.log" 5000
+big "$here/with space/ingress.log" 5000
+big "$here/shut/control.log" 5000
+big "$here/unread/control.log" 5000
+big "$here/planted/ingress.log" 5000
+echo "not to be written" >"$here/victim"
+ln -s "$here/victim" "$here/planted/ingress.log.kept.new"
+ln -s "$here/run/storage.log" "$here/other/linked.log"
+(exec "$holder" 600 >>"$here/run/storage.log" 2>&1) & pids+=($!)
+(exec "$holder" 600 >>"$here/run/worker/worker.log" 2>&1) & pids+=($!)
+(exec "$holder" 600 >"$here/other/control.log" 2>&1) & pids+=($!)
+(exec "$holder" 600 >>"$here/with space/ingress.log" 2>&1) & pids+=($!)
+(exec "$holder" 600 >>"$here/shut/control.log" 2>&1) & pids+=($!)
+(exec "$holder" 600 >>"$here/unread/control.log" 2>&1) & pids+=($!)
+(exec "$holder" 600 >>"$here/planted/ingress.log" 2>&1) & pids+=($!)
+(exec sleep 600 >>"$here/other/unheld.log" 2>&1) & pids+=($!)
+vmm=$here/run/worker/vmm
+(exec "$holder" 600 >"$vmm/vmm.live-big.log" 2>&1) & pids+=($!)
+: >"$vmm/vmm.live-big.sock"
+sleep 0.3
+# Filled after their holders opened them, which truncates them.
+big "$here/other/control.log" 5000
+big "$vmm/vmm.live-big.log" 5000
+for id in gone-old live-old gone-new; do echo "$id" >"$vmm/vmm.$id.log"; done
+: >"$vmm/vmm.live-old.sock"
+touch -d '5 days ago' "$vmm/vmm.gone-old.log" "$vmm/vmm.live-old.log"
+echo old >"$here/run/storage.log.kept-20261201"
+echo new >"$here/run/storage.log.kept-20261227"
+touch -d '9 days ago' "$here/run/storage.log.kept-20261201"
+# A directory its .kept cannot be written into, and a log that cannot be read (this test does not run as root).
+chmod a-w "$here/shut"
+chmod a-r "$here/unread/control.log"
+
+dry=$(run_host 1)
+expect "a dry run empties nothing" "$(holds [ "$(stat -c %s "$here/run/storage.log")" = 5000 ])"
+expect "a dry run removes no vmm log" "$(holds [ -e "$vmm/vmm.gone-old.log" ])"
+expect "a dry run says what it would do" "$(holds grep -qx "log 5000 5000 dry - $here/run/storage.log" <<<"$dry")" "$dry"
+
+said=$(run_host 0)
+echo "$said" | sed 's/^/    /'
+expect "a big log held with O_APPEND is emptied in place" \
+    "$(holds grep -qx "log 5000 0 emptied - $here/run/storage.log" <<<"$said")"
+expect "its last bytes are kept as <name>.kept" "$(holds [ "$(stat -c %s "$here/run/storage.log.kept")" = 100 ])"
+echo "written after" >>"$here/run/storage.log"
+expect "it is written at its new end" "$(holds [ "$(cat "$here/run/storage.log")" = "written after" ])"
+expect "a log whose path has a space is emptied and said whole" \
+    "$(holds grep -qx "log 5000 0 emptied - $here/with space/ingress.log" <<<"$said")" "$said"
+expect "a big log held without O_APPEND is left, and said" \
+    "$(holds grep -qxE "log 5000 5000 left held-without-O_APPEND:[0-9]+/fd/1,[0-9]+/fd/2 $here/other/control.log" <<<"$said")" "$said"
+expect "a copy that cannot be made is said failed, and the log is not emptied" \
+    "$(holds grep -qx "log 5000 5000 failed its-last-bytes-were-not-kept $here/shut/control.log" <<<"$said")" "$said"
+expect "it leaves no .kept.new" "$(holds [ ! -e "$here/shut/control.log.kept.new" ])"
+expect "a log whose last bytes cannot be read is said failed, and not emptied after a short copy" \
+    "$(holds grep -qx "log 5000 5000 failed its-last-bytes-were-not-kept $here/unread/control.log" <<<"$said")" "$said"
+expect "a link put at .kept.new is not written through" \
+    "$(holds [ "$(cat "$here/victim")" = "not to be written" ])"
+expect "the log beside it is kept and emptied all the same" \
+    "$(holds grep -qx "log 5000 0 emptied - $here/planted/ingress.log" <<<"$said")" "$said"
+expect "a small log is not touched" "$(holds grep -qx "log 300 300 small - $here/run/worker/worker.log" <<<"$said")"
+expect "a log no virtax program holds is not seen" "$(holds ! grep -q unheld <<<"$said")"
+expect "a log reached through a symlink is not seen" "$(holds ! grep -q linked <<<"$said")"
+expect "a live vmm's log over the most is said apart, and not emptied" \
+    "$(holds grep -qx "vmmbig 5000 $vmm/vmm.live-big.log" <<<"$said")" "$said"
+expect "it keeps its bytes" "$(holds [ "$(stat -c %s "$vmm/vmm.live-big.log")" = 5000 ])"
+expect "a vmm log of a gone vmm older than 3 days goes" "$(holds [ ! -e "$vmm/vmm.gone-old.log" ])"
+expect "a live vmm's log stays, however old" "$(holds [ -e "$vmm/vmm.live-old.log" ])"
+expect "a newer vmm log stays" "$(holds [ -e "$vmm/vmm.gone-new.log" ])"
+expect "the vmm logs are counted before and after" "$(holds grep -qx "vmm 4 3 1 $vmm" <<<"$said")" "$said"
+expect "a .kept-DATE older than 7 days goes" "$(holds [ ! -e "$here/run/storage.log.kept-20261201" ])"
+expect "a newer .kept-DATE stays" "$(holds [ -e "$here/run/storage.log.kept-20261227" ])"
+
+# The lock: through the stage's own body, a stand-in ssh running its commands here.
+mkdir -p "$here/lock.d"
+cat >"$here/bin/ssh" <<'SSH'
+#!/bin/bash
+for command; do :; done
+exec bash -c "$command"
+SSH
+chmod +x "$here/bin/ssh"
+PATH="$here/bin:$PATH" NIGHTLY_LOCK="$here/lock.d" python3 - "$stage" "$here" <<'PY'
+import importlib.machinery
+import importlib.util
+import sys
+import threading
+import time
+
+stage_dir, here = sys.argv[1], sys.argv[2]
+sys.path.insert(0, stage_dir)
+loader = importlib.machinery.SourceFileLoader("logs", f"{stage_dir}/logs")
+spec = importlib.util.spec_from_loader("logs", loader)
+logs = importlib.util.module_from_spec(spec)
+loader.exec_module(logs)
+nightly = logs.nightly
+nightly.SSH = ["ssh"]
+reached = []
+logs.keep_small = lambda stage, host: reached.append(host)
+failed = []
+
+
+def a_stage():
+    stage = object.__new__(nightly.Stage)
+    stage.name, stage.out, stage.run, stage.label = "logs", None, "51999", "virtax.test=nightly-51999"
+    stage.lock = threading.Lock()
+    stage.logged, stage.checks, stage.figures, stage.notes = 0, [], {}, []
+    stage.began, stage.budget, stage.reserve = time.monotonic(), 900, 0
+    stage.say = lambda line: None
+    return stage
+
+
+for owner, held in (("nightly 51999 since 2026-12-27T23:07:00Z", True), ("nightly 52000 since 2026-12-27", False),
+                    ("a try by hand since 08:00", False), (None, False)):
+    path = f"{here}/lock.d/owner"
+    if owner is None:
+        import os
+        os.path.exists(path) and os.remove(path)
+    else:
+        open(path, "w").write(owner + "\n")
+    reached.clear()
+    stage = a_stage()
+    logs.body(stage)
+    check = next((one for one in stage.checks if one["name"] == "staging is held by this run"), None)
+    right = check is not None and check["ok"] == held and bool(reached) == held
+    print(f"{'ok' if right else 'FAILED'}: with the lock's owner {owner!r}, "
+          f"{'the hosts are reached' if held else 'nothing is touched and the check fails'}")
+    failed += [] if right else [owner]
+sys.exit(1 if failed else 0)
+PY
+[ $? = 0 ] || failed=1
+
+echo "logs-test: $([ $failed = 0 ] && echo PASSED || echo FAILED)"
+exit $failed

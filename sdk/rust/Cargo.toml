@@ -30,6 +30,8 @@ virtax-machine.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+# The fake serves Fs as control does: a write its caller cancelled is cut, never ended (rules/grpc `cut`).
+virtax-program.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync", "time", "test-util"] }
 tokio-stream = { workspace = true, features = ["net", "sync"] }
 

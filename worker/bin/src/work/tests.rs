@@ -26,9 +26,11 @@ mod arrived;
 mod back;
 mod behind;
 mod ended;
+mod ended_memory;
 mod ended_starting;
 mod ended_states;
 mod fabric;
+mod one_place;
 
 /// A worker's peers as the tests serve them: what `Peers` answers, and a
 /// round of pages taken and counted, since the worker a machine moves to is
@@ -49,6 +51,9 @@ pub(super) static MOVE_PEERS_KEPT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet
 /// The first chunk of every call of a last a fake worker-1 took, by every
 /// test: the machine, and the part and parts it named.
 static LASTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
+/// When the fake worker the machine moved to stopped reading a machine's
+/// last sent again, by the machine.
+static STALLED_AT: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
 
 /// Every chunk of a round a fake worker-1 took, by every test: the machine
 /// and how many runs the chunk carried.
@@ -104,6 +109,12 @@ static ANSWERED_LATE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// When a fake worker-1 was asked each Pushed, by every test, in order.
 static PUSHED_AT: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+/// What a test has done once, as the vmm of the machine of that id saves
+/// its state, before it answers: taken away as it is done.
+#[allow(clippy::type_complexity)]
+pub(super) static ON_SAVE: Mutex<BTreeMap<String, Box<dyn FnOnce() + Send>>> =
+    Mutex::new(BTreeMap::new());
 
 /// The blocks and nets a fake vmm held when it saved the state of a machine
 /// named `…as-held…`, by machine: a fake vmm that takes such a state holds
@@ -269,6 +280,22 @@ impl crate::proto::workers_server::Workers for TakesPages {
                     .lock()
                     .unwrap()
                     .push((chunk.machine.clone(), chunk.part, chunk.parts));
+                // Takes the call and reads nothing more of it, ever, as a
+                // worker whose connection answers its pings while its handler
+                // stands still: a last sent again stalls so.
+                let sent_before = LASTS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(of, part, _)| *of == chunk.machine && *part == 0)
+                    .count();
+                if chunk.machine.contains("stalls-again") && sent_before > 1 {
+                    STALLED_AT
+                        .lock()
+                        .unwrap()
+                        .insert(chunk.machine.clone(), Instant::now());
+                    std::future::pending::<()>().await;
+                }
             }
             if !chunk.machine.is_empty() {
                 machine.clone_from(&chunk.machine);
@@ -309,6 +336,10 @@ impl crate::proto::workers_server::Workers for TakesPages {
             sends_again,
             ..
         } = request.into_inner();
+        if machine.contains("stalls-again") && STALLED_AT.lock().unwrap().contains_key(&machine) {
+            // Once its last sent again stalled, it answers no call either.
+            std::future::pending::<()>().await;
+        }
         if machine.contains("cannot-open") {
             CANNOT_RUN_SINCE
                 .lock()
@@ -511,6 +542,8 @@ struct Module {
     /// The memory each region is mapped into; removing the region takes the
     /// pages written there with it.
     mapped: BTreeMap<RegionName, String>,
+    /// Regions its listing leaves out, as a paged listing may miss one.
+    unlisted: BTreeSet<RegionName>,
     unmapped: Vec<String>,
     /// How long letting go of a machine's mapping takes, as unmapping many
     /// pages does.
@@ -560,6 +593,8 @@ struct Module {
     /// Layers `held` fails for, as an ask that fails does, whether or not the
     /// module has them.
     held_fails: BTreeSet<MemoryLayerName>,
+    /// What a layer holds, in bytes, as `held` answers it, where a test says.
+    held_bytes: BTreeMap<MemoryLayerName, u64>,
     /// What the module was asked and what was read, in order.
     seen: Vec<Seen>,
     /// The ask for what was written, counted from 0, that fails as one whose
@@ -940,7 +975,7 @@ impl Memory for FakeMemory {
         Ok(holds)
     }
 
-    fn regions(&self) -> anyhow::Result<Option<Vec<(RegionName, MemoryLayerName)>>> {
+    fn regions(&self) -> anyhow::Result<Option<Vec<crate::memory::Listed>>> {
         let module = self.0.lock().unwrap();
         match module.listing {
             Listing::Lists => {}
@@ -953,9 +988,22 @@ impl Memory for FakeMemory {
             module
                 .regions
                 .iter()
-                .map(|(region, (_, own))| (region.clone(), own.clone()))
+                .filter(|(region, _)| !module.unlisted.contains(*region))
+                .map(|(region, (_, own))| crate::memory::Listed {
+                    name: region.clone(),
+                    own: own.clone(),
+                    memory: module.mapped.get(region).cloned(),
+                })
                 .collect(),
         ))
+    }
+
+    fn knows(&self, layer: &MemoryLayerName) -> anyhow::Result<bool> {
+        let module = self.0.lock().unwrap();
+        if module.held_fails.contains(layer) {
+            return Err(anyhow!("the module was not asked about {layer}: EIO"));
+        }
+        Ok(module.layers.contains(layer) || module.regions.values().any(|(_, own)| own == layer))
     }
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {
@@ -967,6 +1015,8 @@ impl Memory for FakeMemory {
                 && !module.regions.values().any(|(_, own)| own == layer)
             {
                 Err(anyhow!("no such layer of memory {layer}"))
+            } else if let Some(bytes) = module.held_bytes.get(layer) {
+                Ok(*bytes)
             } else {
                 Ok(match module.written.is_empty() {
                     true => 0,
@@ -1117,11 +1167,36 @@ struct FakeAssets {
     cache: Mutex<Option<PathBuf>>,
 }
 
+/// What the fakes' assets named by `tag` hold.
+fn fake_assets_of(tag: char) -> String {
+    format!("the assets {tag}\n").repeat(100)
+}
+
+/// The name of the fakes' assets `tag`: the SHA-256 of what they hold.
+fn fake_assets_name(tag: char) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(fake_assets_of(tag).as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// What the fakes write for the assets `name`: what a name of theirs holds.
+fn fake_assets_content(name: &str) -> String {
+    ['a', 'b']
+        .into_iter()
+        .find(|tag| fake_assets_name(*tag) == name)
+        .map_or_else(
+            || format!("the assets {name}\n").repeat(100),
+            fake_assets_of,
+        )
+}
+
 impl FakeAssets {
     fn own(&self) -> String {
         let own = self.own.lock().unwrap();
         match own.is_empty() {
-            true => "a".repeat(64),
+            true => fake_assets_name('a'),
             false => own.clone(),
         }
     }
@@ -1234,6 +1309,9 @@ struct StartsOf {
     /// The vmms refuse every start as a vmm that cannot build the machine on
     /// its host does (CannotStart), with this reason.
     cannot_build: Mutex<Option<String>>,
+    /// A register every restore and start refuses, as a host whose KVM does
+    /// not take one the state holds.
+    not_taken: Mutex<Option<String>>,
     asked: std::sync::atomic::AtomicUsize,
     /// The vmms are of a build that cannot be built ahead for a machine.
     old: std::sync::atomic::AtomicBool,
@@ -1244,6 +1322,9 @@ struct StartsOf {
     /// How many of the next calls asking a vmm that holds a machine what it
     /// holds fail as a broken channel would, while the vmm lives on.
     holding_fails: std::sync::atomic::AtomicUsize,
+    /// While set, the vmm answers a question of what it holds with an
+    /// error of its own: it answers, and is not hung.
+    holding_refuses: std::sync::atomic::AtomicBool,
     /// How many times any vmm was asked what it holds.
     holdings: std::sync::atomic::AtomicUsize,
     /// The machines whose ring a bench guest has started on these vmms'
@@ -1360,6 +1441,13 @@ impl Vmm for FakeVmm {
         self.6
             .holdings
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .6
+            .holding_refuses
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Status::failed_precondition("this vmm cannot say now"));
+        }
         if self.0.lock().unwrap().holding.is_some()
             && self
                 .6
@@ -1390,8 +1478,11 @@ impl Vmm for FakeVmm {
         {
             let mut held = self.0.lock().unwrap();
             if held.holding.is_some() {
-                return Err(Status::failed_precondition(
+                return Err(virtax_program::failure(
+                    tonic::Code::FailedPrecondition,
                     "this vmm already has a machine",
+                    "virtax.vmm.Occupied",
+                    &vmm::Occupied {},
                 ));
             }
             held.taken_with_state = request
@@ -1545,6 +1636,10 @@ impl Vmm for FakeVmm {
             let Some((built, _)) = held.prepared.clone() else {
                 return Err(Status::failed_precondition("this vmm has no machine"));
             };
+            let refused = self.6.not_taken.lock().unwrap().clone();
+            if let Some(register) = refused {
+                return Err(not_taken(&register));
+            }
             if self.6.unfit.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(virtax_program::failure(
                     tonic::Code::FailedPrecondition,
@@ -1557,6 +1652,7 @@ impl Vmm for FakeVmm {
             }
             held.restored = Some(request.state);
         }
+        self.0.lock().unwrap().boots += 1;
         match request.paused {
             Some(true) => self.to(machine::Phase::Paused),
             Some(false) | None => {
@@ -1580,6 +1676,10 @@ impl Vmm for FakeVmm {
                 "the state cannot be read: it is not a state a vmm saved",
             ));
         }
+        let refused = self.6.not_taken.lock().unwrap().clone();
+        if let Some(register) = refused {
+            return Err(not_taken(&register));
+        }
         let cannot_build = self.6.cannot_build.lock().unwrap().clone();
         if let Some(why) = cannot_build {
             return Err(virtax_program::failure(
@@ -1597,6 +1697,10 @@ impl Vmm for FakeVmm {
             drop(held);
             return self.to(machine::Phase::Stopped);
         }
+        // A boot of the machine, as a vmm counts each install of one (a start
+        // or a restore): a vmm that holds a machine and was never asked to
+        // start it has none.
+        self.0.lock().unwrap().boots += 1;
         match request.into_inner().paused {
             Some(true) => self.to(machine::Phase::Paused),
             Some(false) | None => {
@@ -1719,12 +1823,14 @@ impl Vmm for FakeVmm {
                     &vmm::NoAssets {},
                 )
             })?;
-        let directory = std::env::temp_dir().join("virtax-fake-seen");
+        let directory = std::env::temp_dir()
+            .join("virtax-fake-seen")
+            .join(virtax_vmm::assets::seen::SEEN);
         let file = directory.join(format!("{assets}.assets"));
         if !file.exists() {
             std::fs::create_dir_all(&directory)
                 .map_err(|error| Status::internal(error.to_string()))?;
-            std::fs::write(&file, format!("the assets {assets}\n").repeat(100))
+            std::fs::write(&file, fake_assets_content(&assets))
                 .map_err(|error| Status::internal(error.to_string()))?;
         }
         Ok(Response::new(vmm::Seen {
@@ -1734,6 +1840,16 @@ impl Vmm for FakeVmm {
     }
 
     async fn save(&self, _: Request<vmm::SaveRequest>) -> Result<Response<vmm::Saved>, Status> {
+        let holding = self
+            .0
+            .lock()
+            .unwrap()
+            .holding
+            .as_ref()
+            .map(|(machine, _)| machine.id.clone());
+        if let Some(hook) = holding.and_then(|id| ON_SAVE.lock().unwrap().remove(&id)) {
+            hook();
+        }
         {
             let mut held = self.0.lock().unwrap();
             held.saves += 1;
@@ -2044,6 +2160,8 @@ impl Vmm for FakeVmm {
 #[derive(Clone, Default)]
 struct FakeProcesses {
     running: Arc<Mutex<BTreeMap<PathBuf, (CancellationToken, FakeVmm)>>>,
+    /// The signals that ended vmms the worker did not end, by their sockets.
+    signalled: Arc<Mutex<BTreeMap<PathBuf, i32>>>,
     begun: Begun,
     silent: Silent,
     stops: Stops,
@@ -2056,6 +2174,11 @@ struct FakeProcesses {
     prepared_unsaid: Arc<std::sync::atomic::AtomicBool>,
     serving: Option<tokio::runtime::Handle>,
     ended_within: Arc<Mutex<Vec<Duration>>>,
+    /// The vmms the worker ended as asked, for good: their logs go.
+    ended_as_asked: Arc<Mutex<Vec<PathBuf>>>,
+    /// While set, every end fails, as one of a vmm there that cannot be
+    /// reached does.
+    ends_fail: Arc<std::sync::atomic::AtomicBool>,
     taps: Arc<Mutex<BTreeSet<String>>>,
     /// How many taps it was asked to make.
     taps_made: Arc<std::sync::atomic::AtomicUsize>,
@@ -2208,7 +2331,19 @@ impl Processes for FakeProcesses {
         Ok(())
     }
 
+    fn signalled(&self, socket: &Path) -> Option<i32> {
+        self.signalled.lock().unwrap().remove(socket)
+    }
+
+    async fn end_as_asked(&self, socket: &Path, within: Duration) -> anyhow::Result<()> {
+        self.ended_as_asked.lock().unwrap().push(socket.to_owned());
+        self.end(socket, within).await
+    }
+
     async fn end(&self, socket: &Path, within: Duration) -> anyhow::Result<()> {
+        if self.ends_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("the vmm is there but takes no connection to be ended");
+        }
         self.ended_within.lock().unwrap().push(within);
         let ended = self.running.lock().unwrap().remove(socket);
         if let Some((stop, _)) = ended {
@@ -2299,6 +2434,9 @@ struct Here {
     /// Never says its sizes, which it tells last of what it holds, as a
     /// storage server that is not up yet.
     never_sized: bool,
+    /// How long after the conversation opens it tells what it holds
+    /// released, and its sizes after it.
+    tells_released_late: Option<Duration>,
     /// The places each read on up to a point was given, as the worker that
     /// writes the disk named them.
     followed_with: Vec<Vec<(String, u64)>>,
@@ -2687,6 +2825,7 @@ impl FakeStorage {
                         }),
                         why: String::from("an order of no kind"),
                         takes_writes: false,
+                        no_room: false,
                     }))],
                     false => Vec::new(),
                 }
@@ -2793,9 +2932,10 @@ impl FakeStorage {
                 }))]
             }
             O::Freeze(freeze)
-                if freeze.if_written
-                    && !self.here.lock().unwrap().freezes_whatever
-                    && !self.here.lock().unwrap().written.contains(&freeze.volume) =>
+                if freeze.if_written && {
+                    let here = self.here.lock().unwrap();
+                    !here.freezes_whatever && !here.written.contains(&freeze.volume)
+                } =>
             {
                 let live = self
                     .lives
@@ -2932,6 +3072,7 @@ impl FakeStorage {
                         told(wire::told::Told::Behind(wire::TellBehind {
                             volume: volume.clone(),
                             live: live.clone(),
+                            why: String::new(),
                         }))
                     })
                     .collect()
@@ -2972,24 +3113,16 @@ impl StorageLink for FakeStorage {
                 .send(told(wire::told::Told::Behind(wire::TellBehind {
                     volume,
                     live,
+                    why: String::new(),
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         }
-        let lets_go = storage.here.lock().unwrap().lets_go;
-        if !storage.here.lock().unwrap().never_sized {
-            saying
-                .send(told(wire::told::Told::Sizes(wire::TellSizes {
-                    pools: Vec::new(),
-                    keeps_logs: !old_build,
-                    store: store.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
-                    fresh: store.is_some_and(|(_, fresh)| fresh),
-                    answers_known_store: false,
-                    keeps_pins: false,
-                    lets_go,
-                })))
-                .await
-                .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        // What it holds released is told late, after this long, and then
+        // before its sizes, as a storage server tells it.
+        let late = storage.here.lock().unwrap().tells_released_late;
+        if let Some(late) = late {
+            tokio::time::sleep(late).await;
         }
         let released = storage.here.lock().unwrap().released_on_connect.clone();
         for volume in released {
@@ -3006,6 +3139,21 @@ impl StorageLink for FakeStorage {
                     volume,
                     live,
                     ..Default::default()
+                })))
+                .await
+                .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        }
+        let lets_go = storage.here.lock().unwrap().lets_go;
+        if !storage.here.lock().unwrap().never_sized {
+            saying
+                .send(told(wire::told::Told::Sizes(wire::TellSizes {
+                    pools: Vec::new(),
+                    keeps_logs: !old_build,
+                    store: store.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
+                    fresh: store.is_some_and(|(_, fresh)| fresh),
+                    answers_known_store: false,
+                    keeps_pins: false,
+                    lets_go,
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
@@ -4325,7 +4473,20 @@ fn settings(address: &str) -> Vec<init::NetSettings> {
         largest: 1450,
         name_servers: vec!["10.64.0.1".into()],
         routes: Vec::new(),
+        former: String::new(),
     }]
+}
+
+/// [`settings`] of a machine carried on from a point of another machine,
+/// whose net was at `former` there.
+fn carried_settings(address: &str, former: &str) -> Vec<init::NetSettings> {
+    settings(address)
+        .into_iter()
+        .map(|net| init::NetSettings {
+            former: former.into(),
+            ..net
+        })
+        .collect()
 }
 
 fn begun_of(begun: &Begun, machine: &str) -> Vec<init::BeginRequest> {
@@ -4503,8 +4664,10 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
         })
         .unwrap();
     want(&local, phase_of("n", Phase::Running)).await;
+    // Carried on from a point of m, its net is told with its address at
+    // that point, which its device is still named for.
     let carried = told_times(&processes.begun, "n", 1).await;
-    assert_eq!(carried[0].nets, settings("10.64.0.4"));
+    assert_eq!(carried[0].nets, carried_settings("10.64.0.4", "10.64.0.3"));
     assert_eq!(processes.taken_with_state(), 1);
 
     want(
@@ -4537,7 +4700,11 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
         .unwrap();
     let changed = told_times(&processes.begun, "n", 2).await;
     assert_eq!(changed[1].run.as_ref().unwrap().args, vec!["-c", "true"]);
-    assert_eq!(changed[1].nets, settings("10.64.0.4"));
+    assert_eq!(
+        changed[1].nets,
+        carried_settings("10.64.0.4", "10.64.0.3"),
+        "told again while it is still carried on from m's point, as at its start"
+    );
     assert_eq!(begun_of(&processes.begun, "m").len(), 2);
 
     stop.cancel();
@@ -6136,7 +6303,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
     .unwrap()
     .answering(asked);
     let working = tokio::spawn(worker.work(stop.clone()));
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    let tap = crate::taps::first("vx", "m", "eth0");
     use crate::proto::workers_server::Workers;
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
@@ -7299,6 +7466,11 @@ async fn a_stopped_machine_is_said_stopped_only_once_its_disks_are_let_go() {
             .contains(&"m.root".to_owned()),
         "its disk was let go before it was said stopped"
     );
+    assert_eq!(
+        bench.processes.ended_as_asked.lock().unwrap().len(),
+        1,
+        "a machine stopped as wanted has its vmm ended as asked: its log goes"
+    );
     bench.end().await;
 }
 
@@ -7448,6 +7620,7 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         why_ended: None,
         faulted: false,
         ended: None,
+        forget_again: None,
     };
     hand.bring(None, std::slice::from_ref(&layer))
         .await
@@ -7551,7 +7724,7 @@ async fn a_machine_woken_where_its_assets_come_out_other_is_carried_on_over_its_
         );
         assert_eq!(here.fetched_seen, 0);
     }
-    *bench.processes.assets.own.lock().unwrap() = "b".repeat(64);
+    *bench.processes.assets.own.lock().unwrap() = fake_assets_name('b');
     want(
         &bench.local,
         Want::Want {
@@ -8062,7 +8235,7 @@ fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
         arriving: None,
     };
     let id = MachineId::from("m");
-    let nets = crate::work::nets_with_scopes("vx-", &id, &machine);
+    let nets = crate::work::nets_with_scopes(&crate::taps::Taps::from("vx-"), &id, &machine);
     let scopes: Vec<(std::net::Ipv4Addr, virtax_network::Scope)> = nets
         .iter()
         .map(|(_, address, scope)| (*address, *scope))
@@ -9018,6 +9191,7 @@ fn a_point_ready_before_it_is_taken_holds_up_no_freeze_and_no_move() {
             live: None,
             open: None,
             held: None,
+            lost: None,
             left: None,
         },
     );
@@ -9138,4 +9312,17 @@ fn a_record_kept_on_a_worker_s_own_is_as_last_changed_after_a_power_loss() {
             "{lost:?}: the record as last changed"
         );
     }
+}
+
+/// The vmm's refusal of a state that holds `register`, which this host's
+/// KVM does not take.
+fn not_taken(register: &str) -> Status {
+    virtax_program::failure(
+        tonic::Code::FailedPrecondition,
+        format!("this host does not take the machine's {register}"),
+        "virtax.vmm.NotTaken",
+        &vmm::NotTaken {
+            register: register.to_owned(),
+        },
+    )
 }

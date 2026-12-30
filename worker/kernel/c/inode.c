@@ -25,8 +25,18 @@ void virtax_inode_free(struct inode *inode)
 	iput(inode);
 }
 
+#ifdef VIRTAX_TEST_HOOKS
+/* For the module's tests: how many times a region's pages were taken out of sight. */
+static ulong zaps;
+module_param(zaps, ulong, 0400);
+MODULE_PARM_DESC(zaps, "for tests: how many times pages of a region were taken out of its mappings");
+#endif
+
 void virtax_zap(struct inode *inode, u64 first, u64 count)
 {
+#ifdef VIRTAX_TEST_HOOKS
+	atomic_long_inc((atomic_long_t *)&zaps);
+#endif
 	unmap_mapping_range(inode->i_mapping, (loff_t)first << PAGE_SHIFT, (loff_t)count << PAGE_SHIFT, 1);
 }
 

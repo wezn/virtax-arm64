@@ -91,7 +91,7 @@ async fn a_machine_whose_vmm_was_built_ahead_is_restored_into_it_from_its_last_o
     let mut coming = coming_built(Some(built())).await;
     coming.sent().await;
     prepared(&coming.processes).await;
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    let tap = crate::taps::first("vx", "m", "eth0");
     assert_eq!(
         vmms(&coming.processes),
         vec![(
@@ -242,13 +242,15 @@ async fn a_move_called_off_after_its_vmm_was_built_ahead_ends_that_vmm() {
 
 impl Coming {
     /// The switch is agreed: the machine is on this worker as it was where it
-    /// ran, `wanted`, its volume open here, and carried on from no point.
+    /// ran, `wanted`, arriving from worker-0, its volume open here, and
+    /// carried on from no point.
     pub(super) fn switched(&self, wanted: Phase) {
         self.local
             .change(|state| {
                 if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
                     m.on = Some("worker-1".into());
                     m.moving = None;
+                    m.arriving = Some("worker-0".into());
                     m.from = None;
                     m.phase = wanted;
                     m.wanted = wanted;
@@ -273,7 +275,7 @@ async fn a_machine_switched_here_with_no_point_is_restored_from_its_last_and_its
     prepared(&coming.processes).await;
     coming.switched(Phase::Running);
     coming.told_to_run().await;
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    let tap = crate::taps::first("vx", "m", "eth0");
     assert_eq!(
         vmms(&coming.processes),
         vec![(
@@ -1275,7 +1277,7 @@ async fn a_machine_switched_here_makes_no_tap_while_it_is_held_still() {
         made,
         "no tap is made in the switch"
     );
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    let tap = crate::taps::first("vx", "m", "eth0");
     assert!(
         coming.processes.taps.lock().unwrap().contains(&tap),
         "its tap is there"
@@ -1323,7 +1325,9 @@ async fn a_machine_switched_here_whose_tap_was_made_for_another_address_has_it_m
 /// Runs a machine moving here on a real network in a namespace of its own:
 /// expected, sent, its vmm built ahead, then `between` with its tap's name,
 /// then switched and run. Answers what the worker and the network logged.
-fn on_a_real_network(between: impl FnOnce(&str) + Send) -> String {
+fn on_a_real_network(
+    between: impl FnOnce(&str, &Mutex<virtax_network::Network>, &std::path::Path) + Send,
+) -> String {
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
@@ -1385,6 +1389,8 @@ fn on_a_real_network(between: impl FnOnce(&str) + Send) -> String {
                     largest_segments: Vec::new(),
                     endpoint: None,
                     single_node: None,
+                    owners: None,
+                    single_node_ingress: false,
                 })
                 .expect("the network opens");
                 let network = Arc::new(Mutex::new(network));
@@ -1412,7 +1418,7 @@ fn on_a_real_network(between: impl FnOnce(&str) + Send) -> String {
                         coming_networked(Some(built()), |_| {}, Some(Arc::clone(&network))).await;
                     coming.sent().await;
                     prepared(&coming.processes).await;
-                    between(&crate::vmm::tap_name("vx", "m", "eth0"));
+                    between(&crate::taps::first("vx", "m", "eth0"), &network, &pins);
                     coming.switched(Phase::Running);
                     coming.told_to_run().await;
                     coming.end().await;
@@ -1456,11 +1462,20 @@ fn set_up(logged: &str, tap: &str) -> Vec<String> {
 #[test]
 #[ignore = "needs root: ./check runs it with sudo"]
 fn as_root_a_machine_switched_here_asks_the_network_for_no_tap_in_the_switch() {
-    let logged = on_a_real_network(|_| {});
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
-    assert_eq!(
-        set_up(&logged, &tap).len(),
-        1,
+    let at_the_expect = std::sync::atomic::AtomicBool::new(false);
+    let logged = on_a_real_network(|tap, network, pins| {
+        at_the_expect.store(
+            set_up_here(tap, network, pins),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    });
+    let tap = crate::taps::first("vx", "m", "eth0");
+    assert!(
+        at_the_expect.load(std::sync::atomic::Ordering::SeqCst),
+        "the tap is the network's, its program attached, as the machine is expected: {logged}"
+    );
+    assert!(
+        set_up(&logged, &tap).len() <= 1,
         "the tap is set up on the network once, as the machine is expected: {logged}"
     );
     assert!(
@@ -1478,17 +1493,41 @@ fn as_root_a_machine_switched_here_asks_the_network_for_no_tap_in_the_switch() {
 #[test]
 #[ignore = "needs root: ./check runs it with sudo"]
 fn as_root_a_tap_removed_from_outside_after_the_expect_is_set_up_again_in_the_switch() {
-    let logged = on_a_real_network(|tap| run("ip", &["link", "del", tap]));
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
-    let set = set_up(&logged, &tap);
-    assert_eq!(
-        set.len(),
-        2,
-        "set up at the expect, and again in the switch: {logged}"
-    );
+    let at_the_expect = std::sync::atomic::AtomicBool::new(false);
+    let logged = on_a_real_network(|tap, network, pins| {
+        at_the_expect.store(
+            set_up_here(tap, network, pins),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        run("ip", &["link", "del", tap]);
+    });
+    let tap = crate::taps::first("vx", "m", "eth0");
     assert!(
-        set[1].contains("made=true"),
-        "the device is made again: {}",
-        set[1]
+        at_the_expect.load(std::sync::atomic::Ordering::SeqCst),
+        "set up at the expect: the tap is the network's, its program attached: {logged}"
     );
+    let set = set_up(&logged, &tap);
+    assert!(
+        set.last().is_some_and(|line| line.contains("made=true")),
+        "set up again in the switch, the device made again: {logged}"
+    );
+}
+
+/// Whether the network has tap `tap` set up whole: it carries a net there,
+/// its device is there and the program at the tap is pinned for it. Read
+/// from the network itself, not from what it logged: a test's log, kept
+/// through a dispatcher of its own while other tests in the same process
+/// make theirs, can miss an event whose callsite is first met meanwhile.
+fn set_up_here(
+    tap: &str,
+    network: &Mutex<virtax_network::Network>,
+    pins: &std::path::Path,
+) -> bool {
+    let name: virtax_network::TapName = tap.parse().expect("a tap's name");
+    network.lock().unwrap().is_tapped(&name)
+        && std::process::Command::new("ip")
+            .args(["link", "show", tap])
+            .output()
+            .is_ok_and(|shown| shown.status.success())
+        && pins.join("taps").join(tap).exists()
 }

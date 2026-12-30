@@ -68,6 +68,7 @@ virtax.cluster.HasSaid
 virtax.cluster.HeldCapture
 virtax.cluster.HibernateMachine
 virtax.cluster.HoldAddresses
+virtax.cluster.Holding
 virtax.cluster.Host
 virtax.cluster.Host.ByCluster
 virtax.cluster.Host.ByOwner
@@ -164,10 +165,12 @@ virtax.cluster.Reported.Dropped
 virtax.cluster.Reported.Failed
 virtax.cluster.Reported.Frozen
 virtax.cluster.Reported.GivenBack
+virtax.cluster.Reported.Found
 virtax.cluster.Reported.Gone
 virtax.cluster.Reported.Granted
 virtax.cluster.Reported.Here
 virtax.cluster.Reported.Local
+virtax.cluster.Reported.Lost
 virtax.cluster.Reported.Moved
 virtax.cluster.Reported.Reached
 virtax.cluster.Reported.Resolved
@@ -245,6 +248,8 @@ virtax.cluster.UpdateStore
 virtax.cluster.UpdateZone
 virtax.cluster.Volume
 virtax.cluster.WaitingPairing
+virtax.cluster.WaitingSaid
+virtax.cluster.WaitingWords
 virtax.cluster.WakeForHost
 virtax.cluster.WakeMachine
 virtax.cluster.Worker

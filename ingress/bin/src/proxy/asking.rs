@@ -10,7 +10,7 @@ use virtax_cluster::proto::{self, NotHibernated, ProposeRequest, WakeForHost, ch
 use virtax_cluster::{Control, NodeName, ports, raft};
 use virtax_machine::MachineId;
 
-use super::wake::{Asked, Asker, WAKING};
+use super::wake::{Asked, Asker, NotTaken, WAKING};
 use crate::state::HostId;
 
 const NOT_HIBERNATED: &str = "virtax.cluster.NotHibernated";
@@ -102,7 +102,9 @@ impl Asker for Asking {
                                 tracing::debug!(%machine, "the machine is waking already");
                                 Ok(())
                             }
-                            Some(Outcome::Refused(refusal)) => Err(refusal.reason),
+                            Some(Outcome::Refused(refusal)) => {
+                                Err(NotTaken::Refused(refusal.reason))
+                            }
                             Some(Outcome::Done(_)) | None => Ok(()),
                         };
                     }
@@ -112,12 +114,16 @@ impl Asker for Asking {
                     }
                 }
             }
-            Err(last)
+            Err(NotTaken::Unanswered(last))
         };
         Box::pin(async move {
             tokio::time::timeout(ASKING, asking)
                 .await
-                .unwrap_or_else(|_| Err("no control node answered in time".to_owned()))
+                .unwrap_or_else(|_| {
+                    Err(NotTaken::Unanswered(
+                        "no control node answered in time".to_owned(),
+                    ))
+                })
         })
     }
 }
@@ -189,7 +195,7 @@ mod tests {
         Asking::new(
             NodeName::from("ingress-0".to_owned()),
             controls,
-            NodeProof::new(None),
+            NodeProof::default(),
             leading,
         )
     }

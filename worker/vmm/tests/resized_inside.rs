@@ -124,7 +124,7 @@ async fn start(
 
 /// Init's channel, once its root answers.
 async fn reached(vm: &Vm) -> Channel {
-    let channel = virtax_vmm::call::channel(vm.connector());
+    let channel = virtax_vmm::call::channel(vm.connector(), vm.paused()).channel();
     let asked = Instant::now();
     loop {
         match tokio::time::timeout(

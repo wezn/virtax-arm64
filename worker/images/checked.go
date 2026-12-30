@@ -4,20 +4,46 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"hash"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/mutate"
 )
 
 // checks keeps the first thing found wrong with an image's layers while
-// they are extracted.
+// they are extracted, and counts what they unpack to: every byte read of
+// them, decompressed and held to their diff ids, written or not.
 type checks struct {
 	mu    sync.Mutex
 	first error
+	// most is the most the layers may unpack to in all; none when 0.
+	most     int64
+	unpacked atomic.Int64
+	past     atomic.Pointer[error]
+}
+
+// read counts n more bytes unpacked, and answers how many of them lie
+// within most, refusing the rest.
+func (c *checks) read(n int) (int, error) {
+	total := c.unpacked.Add(int64(n))
+	if c.most == 0 || total <= c.most {
+		return n, nil
+	}
+	within := max(c.most-(total-int64(n)), 0)
+	err := oursf("the image's layers unpack to more than %d bytes, the most a disk of its size takes in", c.most)
+	c.past.CompareAndSwap(nil, &err)
+	return int(within), err
+}
+
+// beyond is why the layers' unpacking was ended past most, if it was: what
+// a failure of the files made of them is told as.
+func (c *checks) beyond() error {
+	if past := c.past.Load(); past != nil {
+		return *past
+	}
+	return nil
 }
 
 func (c *checks) found(err error) {
@@ -55,7 +81,7 @@ type checkedLayer struct {
 func (l *checkedLayer) Uncompressed() (io.ReadCloser, error) {
 	from, err := l.Layer.Uncompressed()
 	if err != nil {
-		return nil, fmt.Errorf("layer %d is not the tar it claims to be: %w", l.at, err)
+		return nil, oursf("layer %d is not the tar it claims to be: %w", l.at, err)
 	}
 	return &checkedReader{from: from, hash: sha256.New(), layer: l}, nil
 }
@@ -74,13 +100,18 @@ func (r *checkedReader) Read(b []byte) (n int, err error) {
 	defer caught(func(why string) {
 		n, err = 0, errors.New(why)
 		r.failed = true
-		r.layer.checks.found(fmt.Errorf("layer %d is not the tar it claims to be: %s", r.layer.at, why))
+		r.layer.checks.found(oursf("layer %d is not the tar it claims to be: %s", r.layer.at, why))
 	})
 	n, err = r.from.Read(b)
 	r.hash.Write(b[:n])
+	if within, over := r.layer.checks.read(n); over != nil {
+		r.failed = true
+		r.layer.checks.found(over)
+		return within, over
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		r.failed = true
-		r.layer.checks.found(fmt.Errorf("layer %d is not the tar it claims to be: %w", r.layer.at, err))
+		r.layer.checks.found(oursf("layer %d is not the tar it claims to be: %w", r.layer.at, err))
 	}
 	return n, err
 }
@@ -88,27 +119,34 @@ func (r *checkedReader) Read(b []byte) (n int, err error) {
 func (r *checkedReader) Close() (err error) {
 	defer r.from.Close()
 	defer caught(func(why string) {
-		r.layer.checks.found(fmt.Errorf("layer %d is not the tar it claims to be: %s", r.layer.at, why))
+		r.layer.checks.found(oursf("layer %d is not the tar it claims to be: %s", r.layer.at, why))
 		err = nil
 	})
 	if r.failed {
 		return nil
 	}
-	if _, err := io.Copy(r.hash, r.from); err != nil {
-		r.layer.checks.found(fmt.Errorf("layer %d is not the tar it claims to be: %w", r.layer.at, err))
+	// What is left is read through Read, so that it is hashed and counted
+	// as the rest was, and a read past the most ends the drain.
+	if _, err := io.Copy(io.Discard, struct{ io.Reader }{r}); err != nil || r.failed {
+		if !r.failed {
+			r.layer.checks.found(oursf("layer %d is not the tar it claims to be: %w", r.layer.at, err))
+		}
 		return nil
 	}
 	got := hex.EncodeToString(r.hash.Sum(nil))
 	if got != r.layer.diffID.Hex {
-		r.layer.checks.found(fmt.Errorf("layer %d unpacks to sha256:%s, not to the diff id its config names, %s", r.layer.at, got, r.layer.diffID))
+		r.layer.checks.found(oursf("layer %d unpacks to sha256:%s, not to the diff id its config names, %s", r.layer.at, got, r.layer.diffID))
 	}
 	return nil
 }
 
-// extracted is the files of `img` as one tar, as mutate.Extract gives them,
-// with each layer checked against its config's diff id. What is wrong is
+// extracted is the files of `img` as one tar, as merged gives them (a
+// file a layer above hides is kept, past what is held in memory, in
+// `scratch`, on the worker's disk),
+// with each layer checked against its config's diff id, and its layers'
+// unpacking ended past `most` bytes in all (none when 0). What is wrong is
 // known only once the tar has been read to its end: see ended.
-func extracted(img v1.Image) (io.ReadCloser, *checks, error) {
+func extracted(img v1.Image, most int64, scratch string) (io.ReadCloser, *checks, error) {
 	file, err := img.ConfigFile()
 	if err != nil {
 		return nil, nil, err
@@ -119,23 +157,23 @@ func extracted(img v1.Image) (io.ReadCloser, *checks, error) {
 	}
 	diffIDs := file.RootFS.DiffIDs
 	if len(diffIDs) != len(layers) {
-		return nil, nil, fmt.Errorf("the image has %d layers and its config names %d diff ids", len(layers), len(diffIDs))
+		return nil, nil, oursf("the image has %d layers and its config names %d diff ids", len(layers), len(diffIDs))
 	}
-	found := &checks{}
+	found := &checks{most: most}
 	checked := make([]v1.Layer, len(layers))
 	for at, layer := range layers {
 		if diffIDs[at].Algorithm != "sha256" {
-			return nil, nil, fmt.Errorf("layer %d's diff id is not a sha256: %s", at, diffIDs[at])
+			return nil, nil, oursf("layer %d's diff id is not a sha256", at)
 		}
 		checked[at] = &checkedLayer{Layer: layer, at: at, diffID: diffIDs[at], checks: found}
 	}
-	return mutate.Extract(&checkedImage{Image: img, layers: checked}), found, nil
+	return merged(&checkedImage{Image: img, layers: checked}, scratch), found, nil
 }
 
 // ended reads `from`, a tar that has been read up to its end, to the end of
-// the stream: mutate.Extract ends its tar before it tells a layer it could
-// not read, so a reader that stops at the tar's end never sees the failure.
-// Then what the layers' checks found.
+// the stream: merged ends its tar before it tells a layer it could not read,
+// so a reader that stops at the tar's end never sees the failure. Then what
+// the layers' checks found.
 func (c *checks) ended(from io.Reader) error {
 	if _, err := io.Copy(io.Discard, from); err != nil {
 		return err

@@ -49,6 +49,15 @@ var begun: u64 = 0;
 var last_evicted: u64 = 0;
 var ended: u64 = 0;
 var keep: u64 = no_limit;
+/// The first failure the draining batch's write-back was started with
+/// (kernel.file.start), 0 when none: it fails the batch as a failed
+/// write-back does.
+var started: c_int = 0;
+/// Whether the next batch to finish is failed with the one before it: that
+/// batch's failure was told while this one's pages were already written to
+/// the file, where the host's own write-back may have taken them, so that
+/// the failure may be theirs. Told once, with the batch that learned of it.
+var failed_with_last = false;
 
 var cursor: ?*Layer = null;
 var hand: u64 = 0;
@@ -315,7 +324,11 @@ fn launch() void {
     first_slots[ranges] = first;
     last_slots[ranges] = last;
     ranges += 1;
-    for (first_slots[0..ranges], last_slots[0..ranges]) |from, to| _ = kernel.file.start(target, from, to);
+    started = 0;
+    for (first_slots[0..ranges], last_slots[0..ranges]) |from, to| {
+        const answer = kernel.file.start(target, from, to);
+        if (answer < 0 and started == 0) started = answer;
+    }
 }
 
 /// Lets go of what a batch's entry keeps: its page and its layer.
@@ -338,17 +351,29 @@ fn undone(slot: u64) void {
 /// free again: nothing is lost, the module says so, and eviction rests. A
 /// slot whose page was not put back is given back by whoever changed its
 /// entry, never by the batch as well.
+///
+/// Whether it failed is the writing file's own cursor's to say, asked once
+/// every run is waited for: whatever else reads the file meanwhile (the
+/// direct reader of a bring, which clears the mapping's flags) cannot take
+/// the failure from it. The cursor says that some write-back failed since it
+/// was last asked, not whose: one of the next batch, written to the file
+/// already, may have been written back by the host and failed before this
+/// one asks, so that batch is failed too, told with this one.
 fn finish() void {
     const target = file orelse return;
     if (draining_len == 0) return;
     kernel.away.holdWriteback();
-    var failure: c_int = 0;
-    for (first_slots[0..ranges], last_slots[0..ranges]) |from, to| {
-        const answer = kernel.file.finish(target, from, to);
-        if (answer < 0 and failure == 0) failure = answer;
-    }
+    for (first_slots[0..ranges], last_slots[0..ranges]) |from, to| kernel.file.finish(target, from, to);
+    const own = kernel.file.writtenBack(target);
+    var failure: c_int = if (started < 0) started else own;
     if (failure == 0 and kernel.away.failWriteback()) failure = -E.IO;
+    const told_before = failure == 0 and failed_with_last;
+    if (told_before) failure = -E.IO;
     kernel.lock.hold();
+    // Under the lock, as `evict` adds to the next batch under it: a page
+    // written to the file once the failure was learned of cannot be its.
+    const with_next = own < 0 and pending_len != 0;
+    failed_with_last = with_next;
     if (failure != 0) {
         var restored: u64 = 0;
         for (draining[0..draining_len]) |entry| {
@@ -376,7 +401,7 @@ fn finish() void {
                 _ = drained(entry.slot);
             }
         }
-        kernel.away.reportFailed(failure, draining_len, restored);
+        if (!told_before) kernel.away.reportFailed(failure, draining_len, restored, with_next);
         failed_at = kernel.away.now();
     } else {
         for (draining[0..draining_len]) |entry| {
@@ -410,6 +435,7 @@ export fn virtax_away_listed() callconv(.c) bool {
 }
 
 export fn virtax_away_read(slot: u64, into: *kernel.Page) callconv(.c) c_int {
+    if (kernel.away.failRead()) return -E.IO;
     if (kernel.away.keptCopy(slot, into)) return 0;
     beginReading();
     defer endReading();
@@ -597,6 +623,21 @@ pub fn roomWithin(need: u64, bound_ms: u64) bool {
     }
 }
 
+/// Room for NEED more pages for a layer being handed in, made as a fault
+/// makes it and waited for as long as the away thread can make it: 0, or
+/// -ENOSPC once keep is reached and the put-away file is full as well (no
+/// slot free and none being written), which waiting does not change while
+/// nothing else does; -EINTR when the module goes or the caller is killed.
+pub fn handInRoom(need: u64) c_int {
+    while (true) {
+        if (kernel.away.dying()) return -E.INTR;
+        const seen = kernel.away.seen();
+        if (makeRoom(need)) return 0;
+        if (over(need) and roomPages() == 0 and flushingPages() == 0) return -E.NOSPC;
+        if (kernel.away.wait(seen) != 0) return -E.INTR;
+    }
+}
+
 /// Room for NEED more pages now, evicting what it needs, or false with no
 /// wait.
 pub fn roomNow(need: u64) bool {
@@ -692,7 +733,7 @@ fn evictOne(patient: bool, want: u64) Evicted {
             break :blk advance() orelse return .none;
         };
         var index = hand;
-        if (@atomicLoad(bool, &layer.filling, .acquire) or @atomicLoad(u32, &layer.merging, .acquire) != 0 or !kernel.store.nextPage(layer.store, &index)) {
+        if (@atomicLoad(u32, &layer.merging, .acquire) != 0 or !kernel.store.nextPage(layer.store, &index)) {
             if (advance() == null) {
                 wrapped += 1;
                 if (wrapped > 2) return .none;
@@ -785,15 +826,26 @@ fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
     for (regions[0..count]) |region| kernel.lock.holdBucket(region.table, bucket);
     defer for (regions[0..count]) |region| kernel.lock.releaseBucket(region.table, bucket);
     const pages = &run;
+    // A layer being handed in has its pages replaced by the hand-in with no
+    // lock this holds (no region is over it): each page is held here while
+    // it is written out, and a page replaced meanwhile is not put away, its
+    // entry changed (kernel.store.putAway). It cannot begin to be handed in
+    // while this runs: the hand-in's open takes the module's lock, as this
+    // holds it.
+    const filling = @atomicLoad(bool, &layer.filling, .acquire);
     var found: u64 = 0;
     while (found < most) : (found += 1) {
         const at = index + found;
         if (found != 0 and layer.isTouched(at)) break;
-        const page = kernel.store.get(layer.store, at) orelse break;
-        if (page == kernel.page.zero()) break;
+        const page = (if (filling) kernel.store.getRef(layer.store, at) else kernel.store.get(layer.store, at)) orelse break;
+        if (page == kernel.page.zero()) {
+            if (filling) kernel.page.put(page);
+            break;
+        }
         pages[found] = page;
     }
     if (found == 0) return 0;
+    defer if (filling) for (pages[0..found]) |page| kernel.page.put(page);
     if (layer.origin == .file) {
         for (regions[0..count]) |region| region.zap(index, found);
         var dropped: u64 = 0;
@@ -829,7 +881,18 @@ fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
     return evicted;
 }
 
+/// The least a keep may be, in pages: one touch may take two (a page brought
+/// back and the copy a write makes of it, `fault.needed`), and under two no
+/// putting away ever makes room for it, so that every fault would wait for
+/// ever.
+const least_keep = 2;
+
 pub fn order(argument: *abi.PutAway) c_int {
+    // Refused before anything of the put-away under way changes.
+    if (argument.keep != no_limit and argument.keep / page_size < least_keep) {
+        argument.failure = .keep_too_small;
+        return 0;
+    }
     const limit = if (argument.keep == no_limit) no_limit else argument.keep / page_size;
     const empty = argument.into[0] == 0;
     const same = !empty and file != null and std.mem.eql(u8, std.mem.sliceTo(&argument.into, 0), std.mem.sliceTo(&path, 0));
@@ -843,6 +906,16 @@ pub fn order(argument: *abi.PutAway) c_int {
         if (!empty) {
             var size: u64 = 0;
             const opened = kernel.file.openAway(@ptrCast(&argument.into), &size) orelse return -E.NOENT;
+            // Refused before anything of the put-away under way changes: a
+            // file kept in memory would hold every page put away into it,
+            // and its pages in the page cache would stop putting away for
+            // good once they reach the bound, leaving machines waiting for
+            // room that never comes.
+            if (kernel.file.inMemory(opened)) {
+                kernel.file.close(opened);
+                argument.failure = .in_memory;
+                return 0;
+            }
             const count = @min(size / page_size, most_slots);
             const map = kernel.heap.words(stateWords(count)) orelse {
                 kernel.file.close(opened);
@@ -860,6 +933,8 @@ pub fn order(argument: *abi.PutAway) c_int {
             close();
             // The count before the map: see stateOf.
             @atomicStore(u64, &slots, count, .seq_cst);
+            // A new file's slots are looked for from its first on.
+            @atomicStore(u64, &hint, 0, .monotonic);
             @atomicStore(?*kernel.File, &file, opened, .seq_cst);
             @atomicStore(?*kernel.File, &reader, kernel.file.openDirect(@ptrCast(&argument.into)), .seq_cst);
             @atomicStore(?[*]u64, &states, map, .seq_cst);
@@ -934,6 +1009,8 @@ pub fn close() void {
     for (draining[0..draining_len]) |entry| release(entry);
     pending_len = 0;
     draining_len = 0;
+    failed_with_last = false;
+    started = 0;
     @atomicStore(u64, &slots, 0, .seq_cst);
     @atomicStore(u64, &used, 0, .release);
     @atomicStore(u64, &flushing, 0, .release);

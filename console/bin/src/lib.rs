@@ -12,7 +12,7 @@ use axum::Router;
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 
-pub use api::{Answers, Api, Area, Asked, Call, Following, Input, Opening, Token};
+pub use api::{Answers, Api, Area, Asked, Call, Caller, Following, Input, Opening, Token};
 pub use failure::{Class, Failure};
 pub use virtax_cluster::configuration::SecretKey;
 use virtax_cluster::kek;

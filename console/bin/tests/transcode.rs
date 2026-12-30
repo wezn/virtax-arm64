@@ -9,7 +9,7 @@ use tonic::codegen::BoxStream;
 use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status, Streaming};
 use virtax_cluster::proto::{Control, Learner, Member, Placed, Worker, learner, placed::Ended};
-use virtax_console::{Api, Asked, Call, Class, Failure, Token};
+use virtax_console::{Api, Asked, Call, Caller, Class, Failure, Token};
 use virtax_control_api::cluster::cluster_server::{Cluster, ClusterServer};
 use virtax_control_api::cluster::{
     Event, EventsRequest, MachinePhase, NoSuchNode, NodeAnswer, NodeRequest, event, node_answer,
@@ -71,6 +71,16 @@ impl Machine for Fake {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Placed>, Status> {
         let caller = proof(&request);
         let machine = request.into_inner().machine;
+        if machine == "large" {
+            let labels = (0..5)
+                .map(|n| (format!("label-{n}"), "x".repeat(1 << 20)))
+                .collect();
+            return Ok(Response::new(Placed {
+                id: machine,
+                labels,
+                ..Placed::default()
+            }));
+        }
         if machine == "gone" {
             return Err(virtax_program::failure(
                 Code::NotFound,
@@ -399,6 +409,38 @@ async fn the_page_cannot_ask_what_the_console_does_itself() {
 }
 
 #[tokio::test]
+async fn an_operation_the_page_may_not_ask_is_refused_however_it_is_spelled() {
+    for operation in [
+        "Begin", "Finish", "SignOut", "Pair", "Paired", "BEGIN", "FINISH", "SIGNOUT", "PAIR",
+        "PAIRED", "bEgIn", "fInIsH", "SiGnOuT", "signout", "pAiR", "PaIrEd",
+    ] {
+        let refused = Asked::parse(Call {
+            area: "access".to_owned(),
+            operation: operation.to_owned(),
+            request: json!({}),
+        })
+        .expect_err(operation);
+        assert_eq!(refused.class, Class::Invalid, "{operation}");
+        assert_eq!(
+            refused.reason, "the page cannot ask for this operation",
+            "{operation}"
+        );
+    }
+    for operation in ["provider", "Provider"] {
+        let provider = Asked::parse(Call {
+            area: "access".to_owned(),
+            operation: operation.to_owned(),
+            request: json!({}),
+        })
+        .expect("the page may ask who signs it in");
+        assert!(
+            matches!(provider.caller(), Caller::NotNeeded),
+            "{operation}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_stream_is_followed_and_ends_with_its_failure() {
     let api = fake().await;
 
@@ -510,4 +552,28 @@ async fn a_text_that_is_not_a_license_comes_back_with_its_reason_alone() {
         })
     );
     assert!(!failure.to_json().to_string().contains(text));
+}
+
+/// An answer past tonic's default 4 MiB, as a list of every machine of a
+/// cluster of thousands is, comes back whole.
+#[tokio::test]
+async fn an_answer_past_four_mebibytes_comes_back_whole() {
+    let api = fake().await;
+
+    let answer = api
+        .ask(
+            asked("machine", "get", json!({ "machine": "large" })),
+            Some(&token()),
+        )
+        .await
+        .expect("an answer of 5 MiB is read");
+
+    assert_eq!(
+        answer["labels"].as_object().map(serde_json::Map::len),
+        Some(5)
+    );
+    assert_eq!(
+        answer["labels"]["label-4"].as_str().map(str::len),
+        Some(1 << 20)
+    );
 }

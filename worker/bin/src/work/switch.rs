@@ -407,7 +407,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 crate::waiting::Source::Moved,
                 super::not_run_there(to, &why),
             );
-        } else if let Err(error) = self.give_up_machine(id, Leaving::Leaves).await {
+        } else if let Err(error) = self
+            .give_up_machine(id, Leaving::Leaves, super::VmmLog::Goes)
+            .await
+        {
             tracing::warn!(%id, %to, "what this worker had of the machine that moved is not given up yet: {error:#}");
         }
         Switched::Agreed(Took {
@@ -554,18 +557,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         tracing::info!(%id, %to, carried_bytes = carried, written_bytes = written, "the last carries what the rounds left and what was written since");
         let pages = reader.share();
         let sending = async {
-            let sent = tokio::time::timeout(
-                remaining(),
-                straight::send_last(
-                    &peers,
-                    pages,
-                    straight::units(&runs),
-                    &id.0,
-                    state.bytes,
-                    self.takes(to),
-                    &self.attempt,
-                    self.again,
-                ),
+            let sent = straight::send_last(
+                &peers,
+                pages,
+                straight::units(&runs),
+                &id.0,
+                state.bytes,
+                self.takes(to),
+                &self.attempt,
+                self.again,
+                Some(tokio::time::Instant::now() + remaining()),
             )
             .await;
             (sent, still.elapsed())
@@ -621,12 +622,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             return Err(error.context("its disks were not let go as they are in time"));
         }
-        let (sent, ready_us) = sent.map_err(|_| {
-            anyhow!(
+        let (sent, ready_us) = sent.map_err(|error| match error.downcast_ref::<straight::Late>() {
+            Some(_) => anyhow!(
                 "{to} did not take the last of the machine within the {} s it may be held still",
                 at_most.as_secs_f64()
-            )
-        })??;
+            ),
+            None => error,
+        })?;
         tracing::info!(%id, %to, last_bytes = sent.data, last_zero_bytes = sent.zeros, ready_us, "the last of the machine is on the other worker");
         tracing::info!(%id, %to, disks_handed_us = disks_handed.saturating_sub(released_at).as_micros(), "its disks were read there up to where they were let go");
         let released: Vec<Released> = self.parts.link.heard.read(|heard| {
@@ -808,6 +810,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             format!("it is sent again to {to}, which lost what was sent ({why})"),
         );
         let started = Instant::now();
+        // Sent again within the bound its last was sent within, whatever the
+        // other worker does: past it, the machine is asked back.
+        let at_most = self
+            .parts
+            .cluster
+            .state()
+            .machines
+            .get(id)
+            .and_then(|machine| machine.held_still_at_most)
+            .unwrap_or(self.still_at_most);
+        let deadline = started + at_most;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let out_of_bound = |what: &str| {
+            anyhow::Error::new(SentAgainOutOfBound(format!(
+                "{what} did not reach {to} within the {} s its last may take",
+                at_most.as_secs_f64()
+            )))
+        };
         // The switch let go of the machine's regions in the cluster's state;
         // the worker it moved to makes its regions for the pages from them.
         // That worker, the one the machine is on, tells them to the cluster:
@@ -835,7 +855,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .peer(to)
             .ok_or_else(|| anyhow!("no client reaches {to}"))?;
         let answer = tokio::time::timeout(
-            EXPECTING,
+            EXPECTING.min(left()),
             peer.expect(crate::proto::ExpectRequest {
                 assets: false,
                 machine: id.0.clone(),
@@ -864,6 +884,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         );
         let peers = self.move_clients(peer, to);
         self.keep_move_peer(id, peers.clone());
+        self.its_regions_listed(id).context(
+            "the host module does not say its regions are the machine's, so none is read",
+        )?;
         let held = lock(&self.held)
             .0
             .get(id)
@@ -895,19 +918,32 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .await?;
         let units = straight::units(&runs);
         let bytes: u64 = units.iter().map(|unit| unit.len).sum();
-        let sent = straight::send_round(
-            &peers,
-            reader.share(),
-            units,
-            &id.0,
-            0,
-            &over.join(","),
-            self.takes(to).runs,
-            &self.attempt,
-            0,
+        let sent = tokio::time::timeout(
+            left(),
+            straight::send_round(
+                &peers,
+                reader.share(),
+                units,
+                &id.0,
+                0,
+                &over.join(","),
+                self.takes(to).runs,
+                &self.attempt,
+                0,
+            ),
         )
-        .await
-        .context("its pages did not reach the worker it moved to again")?;
+        .await;
+        let sent = match sent {
+            Ok(sent) => sent.context("its pages did not reach the worker it moved to again"),
+            Err(_) => Err(out_of_bound("its pages")),
+        };
+        let sent = match sent {
+            Ok(sent) => sent,
+            Err(error) => {
+                module_calls::let_go(reader).await;
+                return Err(error);
+            }
+        };
         if self.wanted_stopped(id) {
             anyhow::bail!("it is wanted stopped: its state is not sent again");
         }
@@ -920,25 +956,40 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .running
             .as_mut()
             .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
-        let saved = running
-            .orders
-            .save(vmm::SaveRequest {})
-            .await
-            .map_err(refused("save"))?
-            .into_inner();
-        let sent_last = straight::send_last(
-            &peers,
-            reader.share(),
-            Vec::new(),
-            &id.0,
-            saved.bytes,
-            self.takes(to),
-            &self.attempt,
-            0,
+        let saved =
+            match tokio::time::timeout(left(), running.orders.save(vmm::SaveRequest {})).await {
+                Ok(saved) => saved.map_err(refused("save")),
+                Err(_) => Err(out_of_bound("its state")),
+            };
+        let saved = match saved {
+            Ok(saved) => saved.into_inner(),
+            Err(error) => {
+                module_calls::let_go(reader).await;
+                return Err(error);
+            }
+        };
+        let sent_last = tokio::time::timeout(
+            left(),
+            straight::send_last(
+                &peers,
+                reader.share(),
+                Vec::new(),
+                &id.0,
+                saved.bytes,
+                self.takes(to),
+                &self.attempt,
+                0,
+                None,
+            ),
         )
         .await;
         module_calls::let_go(reader).await;
-        sent_last.context("its state did not reach the worker it moved to again")?;
+        match sent_last {
+            Ok(sent_last) => {
+                sent_last.context("its state did not reach the worker it moved to again")?;
+            }
+            Err(_) => return Err(out_of_bound("its last")),
+        }
         tracing::info!(%id, %to, bytes, sent_bytes = sent.data, took_ms = started.elapsed().as_millis(), "the machine was sent again, whole, to the worker it moved to, which lost what was sent");
         crate::waiting::says(
             id,
@@ -960,6 +1011,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let mut asked_back = false;
         let mut back_tries = 0;
         let mut back_next = since + super::BACK_AFTER;
+        // Past the bound of a sending again the machine is only asked back,
+        // nothing else asked of the other worker first: brought back on its
+        // word that it does not run the machine, held still while it says
+        // nothing.
+        let mut only_asked_back = false;
         loop {
             if self.wanted_stopped(id) {
                 tracing::info!(%id, %to, "the machine is wanted stopped: it is no longer told to run there");
@@ -968,6 +1024,39 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             if !self.on_there(id, to) {
                 tracing::info!(%id, %to, "the cluster no longer has the machine on the worker it moved to (it was brought back): it is no longer told to run there");
                 return None;
+            }
+            if only_asked_back {
+                // The move's end holds here too: past it the machine is held
+                // still as the still copy, saying it waits for the other.
+                if since.elapsed() >= MOVING_ON {
+                    tracing::warn!(%id, %to, "the worker the machine moved to has not run it within {} s, and it is not brought back: it is held still here", MOVING_ON.as_secs());
+                    return None;
+                }
+                let now = Instant::now();
+                if now < back_next {
+                    tokio::time::sleep((back_next - now).min(Duration::from_secs(2))).await;
+                    continue;
+                }
+                let back = self.ask_back(id, to).await;
+                back_tries += 1;
+                match back.again() {
+                    None if back == Back::Brought => return None,
+                    None => {
+                        // It runs there: told to run, as any machine that does.
+                        only_asked_back = false;
+                        asked_back = true;
+                    }
+                    Some(why) => {
+                        let again = back_again(back_tries);
+                        back_next = Instant::now() + again;
+                        crate::waiting::says(
+                            id,
+                            crate::waiting::Source::Moved,
+                            waits_to_ask_back(to, back_tries, why, again),
+                        );
+                    }
+                }
+                continue;
             }
             let Some(mut peer) = self.parts.cluster.peer(to) else {
                 tracing::warn!(%id, %to, "the worker the machine moved to cannot be told to run it");
@@ -998,6 +1087,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     sent_again += 1;
                     match self.send_again(id, to, status.message()).await {
                         Ok(()) => continue,
+                        Err(error) if error.downcast_ref::<SentAgainOutOfBound>().is_some() => {
+                            // Past the bound it is asked back at once, and not
+                            // sent again, until the move's end.
+                            tracing::warn!(%id, %to, "the machine was not sent again within its bound; it is asked back: {error:#}");
+                            sent_again = SENT_AGAIN_AT_MOST;
+                            only_asked_back = true;
+                            back_next = Instant::now();
+                            continue;
+                        }
                         Err(error) => {
                             tracing::warn!(%id, %to, "the machine is not sent again; it is kept held still here: {error:#}");
                         }
@@ -1045,6 +1143,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 }
+
+/// A machine sent again to the worker it moved to that did not get there
+/// within the bound its last was sent within: it is asked back.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct SentAgainOutOfBound(String);
 
 /// What came of asking the cluster to have a machine back.
 #[derive(Debug, Clone, PartialEq, Eq)]

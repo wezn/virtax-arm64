@@ -216,8 +216,11 @@ fn only_another_endpoints_own_address_is_a_way_to_an_endpoint() {
     );
 }
 
+/// A route taken in by its target is learned whatever VNI it came under,
+/// as a joined routed network keeps its own: the entry is the network's
+/// (its scope), and its way keeps the route's own number.
 #[test]
-fn a_route_given_under_another_vni_is_not_learned() {
+fn a_route_given_under_another_vni_is_learned_with_its_own_number() {
     let mut rib = two_links();
     let Change::Evpn {
         key,
@@ -235,7 +238,79 @@ fn a_route_given_under_another_vni_is_not_learned() {
             reach: Some(reach),
         }]),
     );
-    assert!(rib.wanted(&[network()]).learned.is_empty());
+    let learned = rib.wanted(&[network()]).learned;
+    let block: Ipv4Net = "10.60.1.0/24".parse().expect("a block");
+    let ways = &learned[&(network().vni, block)];
+    assert_eq!(
+        ways.iter().map(|way| way.vni.get()).collect::<Vec<_>>(),
+        [1003],
+        "under the network's own number, its way the route's"
+    );
+}
+
+/// Two endpoints reaching one block, each under its own number, each keep
+/// theirs.
+#[test]
+fn two_endpoints_of_one_block_each_keep_the_number_their_route_came_under() {
+    let mut rib = two_links();
+    let mut changes = Vec::new();
+    for (endpoint, vni) in [([10, 255, 0, 1], 16), ([10, 255, 0, 2], 17)] {
+        let Change::Evpn {
+            key,
+            reach: Some(mut reach),
+        } = prefix("10.60.2.7/32", endpoint, &["65100:1001"])
+        else {
+            panic!("a prefix route")
+        };
+        reach.vni = Vni::new(vni).expect("a VNI");
+        changes.push(Change::Evpn {
+            key,
+            reach: Some(reach),
+        });
+    }
+    rib.heard(&link("up1"), 4, Heard::Changes(changes));
+    let learned = rib.wanted(&[network()]).learned;
+    let block: Ipv4Net = "10.60.2.7/32".parse().expect("a block");
+    let ways: Vec<(Ipv4Addr, u32)> = learned[&(network().vni, block)]
+        .iter()
+        .map(|way| (way.endpoint, way.vni.get()))
+        .collect();
+    assert_eq!(
+        ways,
+        [
+            (Ipv4Addr::new(10, 255, 0, 1), 16),
+            (Ipv4Addr::new(10, 255, 0, 2), 17)
+        ]
+    );
+}
+
+/// Once a switch has told all, what of its EVPN routes with a way no network
+/// takes in is counted, by the commonest targets.
+#[test]
+fn routes_no_network_takes_in_are_counted_by_their_targets() {
+    let mut rib = two_links();
+    rib.heard(
+        &link("up1"),
+        4,
+        Heard::Changes(vec![
+            prefix("10.60.3.0/24", [10, 255, 0, 1], &["65100:1001"]),
+            prefix("10.60.4.0/24", [10, 255, 0, 1], &["65200:16"]),
+            prefix("10.60.5.0/24", [10, 255, 0, 2], &["65200:16"]),
+            prefix("10.60.6.0/24", [10, 255, 0, 2], &["65200:17"]),
+        ]),
+    );
+    assert!(!rib.evpn_told(&link("up1")));
+    rib.heard(&link("up1"), 4, Heard::EndOfRib(Family::Evpn));
+    assert!(rib.evpn_told(&link("up1")));
+    let (count, targets) = rib.unimported(&link("up1"), &[network()]);
+    assert_eq!(count, 3, "one is taken in");
+    assert_eq!(
+        targets,
+        vec![
+            ("65200:16".parse().expect("a target"), 2),
+            ("65200:17".parse().expect("a target"), 1)
+        ]
+    );
 }
 
 #[test]
@@ -384,5 +459,104 @@ fn a_target_of_the_four_octet_type_meets_the_same_numbers_written() {
         rib.wanted(&[network()]).learned.len(),
         1,
         "imported by the written 65100:1001"
+    );
+}
+
+/// Two of the cluster's networks on two routed networks the fabric joins (A
+/// at 100 importing what B at 200 exports, and B what A exports) do not take
+/// each other's blocks in from the fabric, whichever host told them; a third
+/// party's route in the same joined network is still taken in. Each such
+/// pair is named for the speaker to say.
+#[test]
+fn the_clusters_own_networks_on_two_routed_networks_never_reach_each_other_through_the_fabric() {
+    let a = Network {
+        vni: Vni::new(100).expect("a VNI"),
+        import: BTreeSet::from(["65000:200".parse().expect("a target")]),
+        range: "10.50.8.0/24".parse().expect("a block"),
+    };
+    let b = Network {
+        vni: Vni::new(200).expect("a VNI"),
+        import: BTreeSet::from(["65000:100".parse().expect("a target")]),
+        range: "10.60.0.0/24".parse().expect("a block"),
+    };
+    let under = |change: Change, vni: u32| match change {
+        Change::Evpn {
+            key,
+            reach: Some(mut reach),
+        } => {
+            reach.vni = Vni::new(vni).expect("a VNI");
+            Change::Evpn {
+                key,
+                reach: Some(reach),
+            }
+        }
+        other => other,
+    };
+    let mut rib = two_links();
+    rib.heard(
+        &link("up1"),
+        4,
+        Heard::Changes(vec![
+            // B's machine, told by another of the cluster's hosts.
+            under(prefix("10.60.0.9/32", [10, 255, 0, 2], &["65000:200"]), 200),
+            // A's machine, told by another of the cluster's hosts.
+            under(prefix("10.50.8.9/32", [10, 255, 0, 2], &["65000:100"]), 100),
+            // A third party in the joined network B is on.
+            under(prefix("10.70.0.0/24", [10, 255, 0, 3], &["65000:200"]), 200),
+        ]),
+    );
+    let networks = [a.clone(), b.clone()];
+    let learned = rib.wanted(&networks).learned;
+    let blocks: Vec<(u32, Ipv4Net)> = learned
+        .keys()
+        .map(|(vni, block)| (vni.get(), *block))
+        .collect();
+    assert_eq!(
+        blocks,
+        [(100, "10.70.0.0/24".parse().expect("a block"))],
+        "only the third party's, for A"
+    );
+    assert_eq!(
+        rib.joined_own(&networks),
+        BTreeSet::from([
+            (a.vni, a.range, b.vni, b.range),
+            (b.vni, b.range, a.vni, a.range)
+        ])
+    );
+}
+
+/// A route a network takes in by its target, of a block that lies in the
+/// range of another of the cluster's networks on a routed network not
+/// joined to it (it came under this one's own number, not the other's), is
+/// learned: only a route of a joined network's own is passed over.
+#[test]
+fn a_route_in_an_unjoined_networks_range_is_learned() {
+    let a = network();
+    let b = Network {
+        vni: Vni::new(2002).expect("a VNI"),
+        import: BTreeSet::from(["65100:2002".parse().expect("a target")]),
+        range: "10.60.0.0/24".parse().expect("a block"),
+    };
+    let mut rib = two_links();
+    rib.heard(
+        &link("up1"),
+        4,
+        Heard::Changes(vec![prefix(
+            "10.60.0.10/32",
+            [10, 255, 0, 3],
+            &["65100:1001"],
+        )]),
+    );
+    let networks = [a, b];
+    let block: Ipv4Net = "10.60.0.10/32".parse().expect("a block");
+    assert!(
+        rib.wanted(&networks)
+            .learned
+            .contains_key(&(Vni::new(1001).expect("a VNI"), block)),
+        "learned under its own network's number"
+    );
+    assert!(
+        rib.joined_own(&networks).is_empty(),
+        "no joined pair is said"
     );
 }

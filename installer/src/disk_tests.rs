@@ -23,6 +23,16 @@ struct Host {
 /// (which runs what it is given) and `stat` (which answers as `host`), for a
 /// worker whose layers are in `dir`/storage and whose file pools are `pools`.
 fn looked(dir: &Path, host: &Host, pools: &[(&str, u64)]) -> String {
+    looked_with(dir, host, pools, None)
+}
+
+/// [`looked`], with the worker's put_away file and its size beside its pools.
+fn looked_with(
+    dir: &Path,
+    host: &Host,
+    pools: &[(&str, u64)],
+    away: Option<(&str, u64)>,
+) -> String {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).expect("bin");
     crate::stubs::executable(
@@ -42,7 +52,7 @@ fn looked(dir: &Path, host: &Host, pools: &[(&str, u64)]) -> String {
     let layers = dir.join("storage").display().to_string();
     let output = Command::new("sh")
         .arg("-c")
-        .arg(format!("set -eu\n{}", disk_check(&layers, pools)))
+        .arg(format!("set -eu\n{}", disk_check(&layers, pools, away)))
         .env(
             "PATH",
             format!(
@@ -174,7 +184,8 @@ fn a_host_whose_look_says_nothing_is_not_judged() {
             "set -eu\n{}",
             disk_check(
                 "/var/lib/virtax/storage",
-                &[("/var/lib/virtax/pool.img", GIB)]
+                &[("/var/lib/virtax/pool.img", GIB)],
+                None
             )
         ))
         .env(
@@ -239,5 +250,275 @@ fn a_figure_under_what_a_worker_keeps_never_reads_as_that_figure() {
             .as_deref()
             .is_some_and(|refused| refused.contains("with 13.9 GiB free of 72 GiB")),
         "rounded down to its tenth, not up to 14: {refused:?}"
+    );
+}
+
+/// The look of #2485's host: 61 GiB free of 98 GiB where the layers are, and
+/// a put_away file on the same file system that may still take `away`.
+fn put_away(free: u64, away: u64, same: bool) -> DiskLook {
+    disk_look(&format!(
+        "disk {} {}\naway {} {} /var/lib/virtax/away/memory\n",
+        free,
+        98 * GIB,
+        u8::from(same),
+        away
+    ))
+    .expect("said")
+}
+
+#[test]
+fn a_put_away_file_that_leaves_little_above_the_reserve_is_warned_of() {
+    let (refused, said) = disk_judged(
+        "worker-0",
+        "/var/lib/virtax/storage",
+        &put_away(61 * GIB, 40 * GIB, true),
+        true,
+    );
+    assert_eq!(refused, None, "a warning, never a refusal");
+    assert_eq!(
+        said,
+        [
+            "worker 'worker-0''s put_away file /var/lib/virtax/away/memory, on the same file system as its layers, may still take 40 GiB, which would leave 21 GiB free: the worker keeps 20 GiB of it free, and its machines' writes wait for room once less is free than that. Leave more room than that for what they write, 10 GiB at the least, or give put_away a smaller size or another file system"
+        ]
+    );
+}
+
+#[test]
+fn a_put_away_file_that_would_take_the_reserve_itself_says_so() {
+    let (refused, said) = disk_judged(
+        "worker-0",
+        "/var/lib/virtax/storage",
+        &put_away(50 * GIB, 40 * GIB, true),
+        true,
+    );
+    assert_eq!(refused, None);
+    assert!(
+        said.len() == 1
+            && said[0].contains("may still take 40 GiB, which would leave 10 GiB of the 20 GiB the worker keeps free: once it is made, its machines' writes wait for room"),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn a_put_away_file_with_room_enough_or_elsewhere_is_not_warned_of() {
+    for (look, why) in [
+        (
+            put_away(71 * GIB, 40 * GIB, true),
+            "31 GiB left: the reserve and 11 GiB more",
+        ),
+        (
+            put_away(61 * GIB, 40 * GIB, false),
+            "on another file system",
+        ),
+        (
+            put_away(61 * GIB, 0, true),
+            "made already: it takes nothing more",
+        ),
+    ] {
+        let (refused, said) = disk_judged("worker-0", "/var/lib/virtax/storage", &look, true);
+        assert!(refused.is_none() && said.is_empty(), "{why}: {said:?}");
+    }
+}
+
+#[test]
+fn a_pool_file_and_a_put_away_file_are_counted_together() {
+    let look = disk_look(&format!(
+        "disk {} {}\npool 1 {} /var/lib/virtax/pool.img\naway 1 {} /var/lib/virtax/away/memory\n",
+        61 * GIB,
+        98 * GIB,
+        10 * GIB,
+        25 * GIB
+    ))
+    .expect("said");
+    let (_, said) = disk_judged("worker-0", "/var/lib/virtax/storage", &look, true);
+    assert!(
+        said.len() == 1 && said[0].contains("may still take 25 GiB, which would leave 26 GiB free"),
+        "the pool's 10 GiB is counted before the put_away file's: {said:?}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+fn the_look_says_the_put_away_file_beside_the_pools() {
+    let dir = TempDir::new().expect("a directory");
+    std::fs::create_dir_all(dir.path().join("away")).expect("the file's directory");
+    let host = Host {
+        free: 61 * GIB,
+        total: 98 * GIB,
+        pool_device: 2049,
+        pool_held: 0,
+    };
+    let file = dir.path().join("away/memory").display().to_string();
+    let said = looked_with(dir.path(), &host, &[], Some((&file, 40 * GIB)));
+    assert!(
+        said.contains(&format!("away 1 {} {file}", 40 * GIB)),
+        "{said}"
+    );
+}
+
+/// A look of a file system with `free` of 98 GiB where the layers are, with
+/// the pool files `pools` (each with what it may still grow by) on it, and a
+/// put_away file there that may still take `away`, where it is given.
+fn pools_on_it(free: u64, pools: &[(&str, u64)], away: Option<u64>) -> DiskLook {
+    let mut said = format!("disk {free} {}\n", 98 * GIB);
+    for (file, grows) in pools {
+        said.push_str(&format!("pool 1 {grows} {file}\n"));
+    }
+    if let Some(away) = away {
+        said.push_str(&format!("away 1 {away} /var/lib/virtax/away/memory\n"));
+    }
+    disk_look(&said).expect("said")
+}
+
+#[test]
+fn several_pool_files_on_the_layers_file_system_are_judged_together() {
+    let two = [
+        ("/var/lib/virtax/a.img", 16 * GIB),
+        ("/var/lib/virtax/b.img", 16 * GIB),
+    ];
+    let (refused, said) = disk_judged(
+        "worker-0",
+        "/var/lib/virtax/storage",
+        &pools_on_it(40 * GIB, &two, None),
+        true,
+    );
+    assert_eq!(refused, None, "a warning, never a refusal");
+    assert_eq!(
+        said,
+        [
+            "worker 'worker-0''s pool files /var/lib/virtax/a.img and /var/lib/virtax/b.img, on the same file system as its layers, may still grow by 32 GiB together, which would leave 8 GiB of the 20 GiB the worker keeps free: once they have grown, its machines' writes wait for room"
+        ],
+        "though each alone would leave 24 GiB"
+    );
+    let three = [
+        ("/var/lib/virtax/a.img", 8 * GIB),
+        ("/var/lib/virtax/b.img", 8 * GIB),
+        ("/var/lib/virtax/c.img", 8 * GIB),
+    ];
+    let (_, said) = disk_judged(
+        "worker-0",
+        "/var/lib/virtax/storage",
+        &pools_on_it(40 * GIB, &three, None),
+        true,
+    );
+    assert!(
+        said.len() == 1
+            && said[0].contains(
+                "pool files /var/lib/virtax/a.img, /var/lib/virtax/b.img and /var/lib/virtax/c.img, on the same file system as its layers, may still grow by 24 GiB together, which would leave 16 GiB of"
+            ),
+        "{said:?}"
+    );
+    let (_, said) = disk_judged(
+        "worker-0",
+        "/var/lib/virtax/storage",
+        &pools_on_it(60 * GIB, &two, None),
+        true,
+    );
+    assert!(said.is_empty(), "both fit: {said:?}");
+}
+
+#[test]
+fn of_several_pool_files_one_that_may_still_grow_is_said_in_one_pool_s_words() {
+    let pools = [
+        ("/var/lib/virtax/a.img", 32 * GIB),
+        ("/var/lib/virtax/b.img", 0),
+    ];
+    let (_, said) = disk_judged(
+        "worker-0",
+        "/var/lib/virtax/storage",
+        &pools_on_it(40 * GIB, &pools, None),
+        true,
+    );
+    assert_eq!(
+        said,
+        [
+            "worker 'worker-0''s pool file /var/lib/virtax/a.img, on the same file system as its layers, may still grow by 32 GiB, which would leave 8 GiB of the 20 GiB the worker keeps free: once it has grown, its machines' writes wait for room"
+        ],
+        "one that takes nothing more is not named"
+    );
+}
+
+#[test]
+fn pool_files_that_take_the_kept_room_already_are_said_once_with_the_put_away_file_s_share() {
+    let two = [
+        ("/var/lib/virtax/a.img", 16 * GIB),
+        ("/var/lib/virtax/b.img", 16 * GIB),
+    ];
+    let (_, said) = disk_judged(
+        "worker-0",
+        "/var/lib/virtax/storage",
+        &pools_on_it(40 * GIB, &two, Some(5 * GIB)),
+        true,
+    );
+    assert_eq!(
+        said,
+        [
+            "worker 'worker-0''s pool files /var/lib/virtax/a.img and /var/lib/virtax/b.img, on the same file system as its layers, may still grow by 32 GiB together, and the put_away file /var/lib/virtax/away/memory may take 5 GiB more, which would leave 3 GiB of the 20 GiB the worker keeps free: once they have grown, its machines' writes wait for room"
+        ],
+        "said once, with the put_away file's share in what is left"
+    );
+    let one = [("/var/lib/virtax/a.img", 32 * GIB)];
+    let (_, said) = disk_judged(
+        "worker-0",
+        "/var/lib/virtax/storage",
+        &pools_on_it(40 * GIB, &one, Some(5 * GIB)),
+        true,
+    );
+    assert_eq!(
+        said,
+        [
+            "worker 'worker-0''s pool file /var/lib/virtax/a.img, on the same file system as its layers, may still grow by 32 GiB, and the put_away file /var/lib/virtax/away/memory may take 5 GiB more, which would leave 3 GiB of the 20 GiB the worker keeps free: once they have grown, its machines' writes wait for room"
+        ]
+    );
+    let (_, said) = disk_judged(
+        "worker-0",
+        "/var/lib/virtax/storage",
+        &pools_on_it(60 * GIB, &two, Some(10 * GIB)),
+        true,
+    );
+    assert!(
+        said.len() == 1
+            && said[0].contains("put_away file /var/lib/virtax/away/memory")
+            && said[0].contains("may still take 10 GiB, which would leave 18 GiB of the 20 GiB"),
+        "where the pools leave enough, the put_away file is said in its own words: {said:?}"
+    );
+}
+
+#[test]
+fn sizes_whose_sum_overflows_are_judged_as_taking_everything() {
+    let huge = [
+        ("/var/lib/virtax/a.img", u64::MAX),
+        ("/var/lib/virtax/b.img", u64::MAX),
+    ];
+    for away in [None, Some(u64::MAX)] {
+        let (refused, said) = disk_judged(
+            "worker-0",
+            "/var/lib/virtax/storage",
+            &pools_on_it(40 * GIB, &huge, away),
+            true,
+        );
+        assert!(
+            refused.is_none()
+                && said.len() == 1
+                && said[0].contains("pool files /var/lib/virtax/a.img and /var/lib/virtax/b.img"),
+            "never wrapped to leave plenty: {said:?}"
+        );
+    }
+    let look = disk_look(&format!(
+        "disk {} {}\npool 1 {} /var/lib/virtax/a.img\npool 1 {} /var/lib/virtax/b.img\naway 1 {} /var/lib/virtax/away/memory\n",
+        40 * GIB,
+        98 * GIB,
+        GIB,
+        GIB,
+        u64::MAX
+    ))
+    .expect("said");
+    let (_, said) = disk_judged("worker-0", "/var/lib/virtax/storage", &look, true);
+    assert!(
+        said.len() == 1 && said[0].contains("put_away file /var/lib/virtax/away/memory"),
+        "{said:?}"
     );
 }

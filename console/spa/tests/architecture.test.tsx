@@ -194,7 +194,8 @@ describe("a disk's architecture", () => {
       };
       await kit.act(async () => button("An OCI image").click());
       expect(words()).toContain("The cluster's choice");
-      expect(words()).toContain("Which of the image's variants the disk holds. A machine that boots from it runs only on workers of it.");
+      expect(words()).toContain("Which of the image's variants the disk holds.");
+      expect(words()).not.toContain("runs only on workers");
       const image = document.querySelector("input[placeholder=\"docker.io/library/nginx:1.27\"]") as HTMLInputElement;
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
       await kit.act(async () => {
@@ -226,14 +227,14 @@ describe("what a machine and a point need", () => {
     await sheet.done();
   });
 
-  test("a machine's overview says it runs only on workers of its architecture", async () => {
+  test("a machine's overview shows its architecture alone", async () => {
     const machine = { id: "mch_a", shape: { cpus: 1, memory: GiB, kind: "oci", devices: [] }, phase: "stopped", wanted: "stopped", made: "2026-12-18T09:00:00Z" } as unknown as Placed;
     answering("disk", { get: async () => disk });
     let view = await shown(kit.React.createElement(kit.Overview, { machine: { ...machine, needs: { architecture: "arm64" } } }));
-    expect(field("Architecture")).toBe("arm64: it runs only on workers of it");
+    expect(field("Architecture")).toBe("arm64");
     await view.done();
     view = await shown(kit.React.createElement(kit.Overview, { machine }));
-    expect(field("Architecture")).toBe("x86-64: it runs only on workers of it");
+    expect(field("Architecture")).toBe("x86-64");
     await view.done();
   });
 });
@@ -242,15 +243,18 @@ describe("making a machine", () => {
   test("asks for the architecture for an image and an efi machine only", async () => {
     const image = { ...kit.blank, origin: "oci" as const, boot: { by: "image" as const, image: "" } };
     let form = await shown(kit.React.createElement(kit.StartFrom, { draft: image, set: () => {} }));
-    expect(words()).toContain("Which of the image's variants to use. The machine runs only on workers of it.");
+    expect(words()).toContain("Which of the image's variants to use.");
+    expect(words()).not.toContain("runs only on workers");
     await form.done();
     const efi = { ...kit.blank, origin: "efi" as const, boot: { by: "url" as const, url: "" } };
     form = await shown(kit.React.createElement(kit.StartFrom, { draft: efi, set: () => {} }));
-    expect(words()).toContain("The architecture of the system on the disk. The machine runs only on workers of it.");
+    expect(words()).toContain("The architecture of the system on the disk.");
+    expect(words()).not.toContain("runs only on workers");
     await form.done();
     const point = { ...kit.blank, origin: "point" as const, boot: { by: "copy" as const } };
     form = await shown(kit.React.createElement(kit.StartFrom, { draft: point, set: () => {} }));
-    expect(words()).not.toContain("The machine runs only on workers of it.");
+    expect(words()).not.toContain("Which of the image's variants to use.");
+    expect(words()).not.toContain("The architecture of the system on the disk.");
     await form.done();
   });
 });
@@ -340,17 +344,17 @@ describe("an arm64 machine's interrupt controller", () => {
     const machine = { id: "mch_a", shape: { cpus: 1, memory: GiB, kind: "oci", devices: [] }, phase: "stopped", wanted: "stopped", made: "2026-12-18T09:00:00Z" } as unknown as Placed;
     answering("disk", { get: async () => disk });
     let view = await shown(kit.React.createElement(kit.Overview, { machine: { ...machine, needs: { architecture: "arm64", interruptController: "gic-v2" } } }));
-    expect(field("Interrupt controller")).toBe("gic-v2: it runs only on workers that give it");
+    expect(field("Interrupt controller")).toBe("gic-v2");
     await view.done();
     view = await shown(kit.React.createElement(kit.Overview, { machine }));
-    expect(field("Architecture")).toBe("x86-64: it runs only on workers of it");
+    expect(field("Architecture")).toBe("x86-64");
     expect(field("Interrupt controller")).toBeUndefined();
     await view.done();
   });
 
   const armTotals: Totals = { ...totals, byArchitecture: [totals.byArchitecture![0], { architecture: "arm64", workers: 1, machines: 0, cpus: 64, memory: 256 * GiB, memoryUsed: 0 }] };
   const x86Totals: Totals = { ...totals, byArchitecture: [totals.byArchitecture![0]] };
-  const icHint = "For a machine of arm64, for its life. A gic-v2 has at most 8 processors, and the machine runs only on workers that give one.";
+  const icHint = "For a machine of arm64, for its life. A gic-v2 has at most 8 processors.";
 
   test("the new machine's form asks for it only where the machine may be of arm64", async () => {
     const image = { ...kit.blank, origin: "oci" as const, boot: { by: "image" as const, image: "" } };
@@ -382,7 +386,7 @@ describe("an arm64 machine's interrupt controller", () => {
     const image = { ...kit.blank, origin: "oci" as const, boot: { by: "image" as const, image: "" } };
     let chosen: unknown;
     let form = await shown(kit.React.createElement(kit.StartFrom, { draft: image, set: (next) => (chosen = next.interruptController) }));
-    const hint = "For a machine of arm64, for its life. A gic-v2 has at most 8 processors, and the machine runs only on workers that give one.";
+    const hint = "For a machine of arm64, for its life. A gic-v2 has at most 8 processors.";
     expect(words()).toContain(hint);
     const label = [...document.querySelectorAll("label")].find((each) => each.textContent?.trim().startsWith("Interrupt controller"));
     const radios = [...(label?.parentElement?.querySelectorAll("[role=radio]") ?? [])] as HTMLElement[];

@@ -937,6 +937,18 @@ impl Inner {
             .await;
         });
         let described = described.ok_or_else(|| Status::unavailable("no description"))?;
+        // Every byte asked that the object holds by its description came: a
+        // read that ends short of them would give what did not come as
+        // what is there.
+        let held = u64::try_from(described.size)
+            .unwrap_or(0)
+            .saturating_sub(from);
+        let whole = usize::try_from(held).map_or(into.len(), |held| held.min(into.len()));
+        if got < whole {
+            return Err(Status::data_loss(format!(
+                "a read of {whole} bytes the object holds ended at {got}"
+            )));
+        }
         Ok((described, got))
     }
 }
@@ -1358,6 +1370,10 @@ impl Objects for Zonal {
 
     fn whole_over_grows_needs_held(&self) -> bool {
         true
+    }
+
+    fn appends_to(&self, etag: &ETag) -> bool {
+        Tag::of(etag).is_none_or(|tag| !tag.finalized)
     }
 
     fn rewrites_apart(&self) -> Option<Duration> {

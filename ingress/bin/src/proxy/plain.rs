@@ -29,7 +29,12 @@ pub async fn connection(stream: TcpStream, ends: Ends, learned: Learned) {
         let view = learned.borrow().clone();
         async move { Ok::<_, Infallible>(respond(answer(&view, caller, &request))) }
     });
+    // A request's whole head within the bound, the first and each after:
+    // hyper times a head from when it waits for one, so a connection with
+    // no request is closed after that while too.
     if let Err(error) = hyper::server::conn::http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(super::bounds::SHOW_WITHIN)
         .serve_connection(TokioIo::new(stream), service)
         .await
     {
@@ -49,7 +54,7 @@ fn answer<B>(view: &View, caller: IpAddr, request: &Request<B>) -> Answer {
         return Answer::Refused;
     };
     let from = match view.served_for(&name) {
-        Some(Served::Own(_)) => return redirect(&name, request),
+        Some(Served::Own(own)) => own.from.as_deref(),
         Some(Served::Host(host)) => match host.mode {
             Mode::Http { .. } => host.from.as_deref(),
             Mode::Tls { .. } | Mode::Pass => return Answer::Refused,
@@ -143,5 +148,41 @@ mod tests {
         );
         assert_eq!(ask(&view, "pass.example.com", "/"), Answer::Refused);
         assert_eq!(ask(&view, "other.org", "/"), Answer::Refused);
+    }
+
+    /// The cluster's own names on port 80 answer only the callers their
+    /// `from` lets in, as a host's do: one it doesn't is refused, not sent on
+    /// to 443.
+    #[test]
+    fn the_clusters_own_names_on_port_80_answer_only_the_callers_they_let_in() {
+        let view: View = toml::from_str(
+            r#"
+            [[own-names]]
+            program = "api"
+            hostname = "api.example.com"
+            certificate = "c2"
+            from = ["198.51.100.0/24"]
+
+            [[own-names]]
+            program = "console"
+            hostname = "console.example.com"
+            certificate = "c3"
+            "#,
+        )
+        .unwrap();
+        let asked = |caller: [u8; 4], host: &str| {
+            let request = Request::get("/p").header("host", host).body(()).unwrap();
+            answer(&view, IpAddr::from(caller), &request)
+        };
+        assert_eq!(asked([192, 0, 2, 7], "api.example.com"), Answer::Refused);
+        assert_eq!(
+            asked([198, 51, 100, 9], "api.example.com"),
+            Answer::Redirect("https://api.example.com/p".to_owned())
+        );
+        assert_eq!(
+            asked([192, 0, 2, 7], "console.example.com"),
+            Answer::Redirect("https://console.example.com/p".to_owned()),
+            "a name with no from lets every caller in"
+        );
     }
 }

@@ -11,6 +11,8 @@ ConditionPathExists=|/var/lib/virtax/worker/unanswered.nft
 ConditionPathExists=|/var/lib/virtax/ingress/unanswered.nft
 
 [Service]
+# Ended by the kernel only when nothing else is left: a machine's vmm goes first (the worker sets it so).
+OOMScoreAdjust=-900
 Type=oneshot
 RemainAfterExit=yes
 # Each table on its own: one the kernel refuses leaves the other in place.

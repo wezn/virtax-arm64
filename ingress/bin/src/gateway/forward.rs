@@ -7,10 +7,18 @@ use tokio_util::sync::CancellationToken;
 
 use super::inside::{Arrived, Connection, Init, Place};
 
-pub async fn bridge(channel: Channel<Msg>, mut inside: Connection) {
+/// Carries a forwarded connection both ways until either side ends it, or
+/// until `ends`: what was forwarded into the machine ends with what it was
+/// forwarded for, whatever its other side still holds open.
+pub async fn bridge(channel: Channel<Msg>, mut inside: Connection, ends: &CancellationToken) {
     let mut outside = channel.into_stream();
-    if let Err(error) = tokio::io::copy_bidirectional(&mut outside, &mut inside).await {
-        tracing::debug!(%error, "a forwarded connection broke");
+    tokio::select! {
+        copied = tokio::io::copy_bidirectional(&mut outside, &mut inside) => {
+            if let Err(error) = copied {
+                tracing::debug!(%error, "a forwarded connection broke");
+            }
+        }
+        () = ends.cancelled() => {}
     }
 }
 
@@ -21,11 +29,12 @@ pub async fn tunnel(
     user: String,
     channel: Channel<Msg>,
     reply: ChannelOpenHandle,
+    ends: CancellationToken,
 ) {
     match init.tunnel(to, Some(user)).await {
         Ok(inside) => {
             reply.accept().await;
-            bridge(channel, inside).await;
+            bridge(channel, inside, &ends).await;
         }
         Err(error) => {
             tracing::debug!(%error, "no tunnel");
@@ -58,6 +67,7 @@ pub async fn back(
     from: Back,
     handle: Handle,
     forwarding: CancellationToken,
+    ends: CancellationToken,
 ) {
     loop {
         let arrived = tokio::select! {
@@ -71,6 +81,7 @@ pub async fn back(
         let init = init.clone();
         let handle = handle.clone();
         let from = from.clone();
+        let ends = ends.clone();
         tokio::spawn(async move {
             let inside = match init.accept(arrived.connection).await {
                 Ok(inside) => inside,
@@ -88,7 +99,7 @@ pub async fn back(
                 Back::Socket(path) => handle.channel_open_forwarded_streamlocal(path).await,
             };
             match opened {
-                Ok(channel) => bridge(channel, inside).await,
+                Ok(channel) => bridge(channel, inside, &ends).await,
                 Err(error) => tracing::debug!(%error, "the client took no forwarded connection"),
             }
         });
@@ -111,6 +122,7 @@ pub async fn agent(
         };
         let init = init.clone();
         let handle = handle.clone();
+        let ends = ends.clone();
         tokio::spawn(async move {
             let inside = match init.accept(arrived.connection).await {
                 Ok(inside) => inside,
@@ -120,7 +132,7 @@ pub async fn agent(
                 }
             };
             match handle.channel_open_agent().await {
-                Ok(channel) => bridge(channel, inside).await,
+                Ok(channel) => bridge(channel, inside, &ends).await,
                 Err(error) => tracing::debug!(%error, "the client took no agent connection"),
             }
         });

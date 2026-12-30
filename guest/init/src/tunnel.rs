@@ -15,7 +15,7 @@ use nix::fcntl::OFlag;
 use nix::sys::stat::Mode;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::BoxStream;
 use tonic::{Code, Status, Streaming};
@@ -30,6 +30,17 @@ const CHUNK: usize = 64 * 1024;
 const PATIENCE: Duration = Duration::from_secs(10);
 const MOST_SOCKET_NAME: usize = 107;
 const WAIT: Duration = Duration::from_secs(30);
+/// How many connections of one listen wait at once to be taken: one more
+/// arriving then waits outside init, in the kernel's queue of the listen,
+/// until one of them is taken or given up.
+const WAITING_MOST: usize = 64;
+/// How many connections of all of a machine's listens wait at once to be
+/// taken: one more, to any listen, waits outside init as one more than a
+/// listen's own most does.
+const WAITING_IN_A_MACHINE: usize = 256;
+/// How long a listen that cannot take a connection waits before it tries
+/// again, as when nothing more can be opened.
+const TAKE_AGAIN: Duration = Duration::from_millis(100);
 const SOCKET_MODE: u32 = 0o600;
 /// The lowest port a user other than root listens on, whatever the machine's
 /// kernel allows, as OpenSSH's server holds it.
@@ -310,6 +321,7 @@ async fn connect_as(
     world: Option<i32>,
     user: crate::spawn::Identity,
     spot: Spot,
+    also: Option<SocketAddr>,
 ) -> Result<Connection, Status> {
     enum Made {
         Tcp(std::net::TcpStream),
@@ -322,7 +334,23 @@ async fn connect_as(
     let made = tokio::task::spawn_blocking(move || {
         as_user(&user, root.as_ref(), || match (spot, root.as_ref()) {
             (Spot::Port(address), _) => {
-                std::net::TcpStream::connect_timeout(&address, PATIENCE).map(Made::Tcp)
+                let deadline = std::time::Instant::now() + PATIENCE;
+                match std::net::TcpStream::connect_timeout(&address, PATIENCE) {
+                    // The second place within what is left of the patience;
+                    // whatever keeps it from answering, the first refusal is
+                    // the answer: nothing listens there.
+                    Err(first) if refused(&first) && also.is_some() => {
+                        let left = deadline.saturating_duration_since(std::time::Instant::now());
+                        match also.filter(|_| !left.is_zero()) {
+                            Some(also) => {
+                                std::net::TcpStream::connect_timeout(&also, left).map_err(|_| first)
+                            }
+                            None => Err(first),
+                        }
+                    }
+                    made => made,
+                }
+                .map(Made::Tcp)
             }
             (Spot::Socket(path), Some(root)) => {
                 let (_, name) = entered(root, &path)?;
@@ -438,11 +466,47 @@ async fn bind_as(
     }
 }
 
-pub async fn connect(world: Option<i32>, spot: Spot) -> Result<Connection, Status> {
+/// Where a connection to `to` goes when nothing listens at the first: a port
+/// given no address is the machine's own loopback, 127.0.0.1 and then ::1.
+fn ipv6_loopback(to: Option<&Place>) -> Option<SocketAddr> {
+    match to.and_then(|place| place.at.as_ref()) {
+        Some(place::At::Port(Port {
+            port,
+            address: None,
+        })) => u16::try_from(*port)
+            .ok()
+            .map(|port| SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port)),
+        _ => None,
+    }
+}
+
+fn refused(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::ConnectionRefused
+}
+
+/// A connection to `spot`, or to `also` when nothing listens at a port of
+/// `spot` (refused, not a port that does not answer).
+pub async fn connect(
+    world: Option<i32>,
+    spot: Spot,
+    also: Option<SocketAddr>,
+) -> Result<Connection, Status> {
     match spot {
         Spot::Port(address) => {
-            match tokio::time::timeout(PATIENCE, TcpStream::connect(address)).await {
+            let deadline = tokio::time::Instant::now() + PATIENCE;
+            match tokio::time::timeout_at(deadline, TcpStream::connect(address)).await {
                 Ok(Ok(stream)) => Ok(Connection::Tcp(stream)),
+                // The second place within what is left of the patience;
+                // whatever keeps it from answering (no ::1 on a machine with
+                // IPv6 off, no answer in time), the first refusal is the
+                // answer: nothing listens there.
+                Ok(Err(error)) if refused(&error) && also.is_some() => {
+                    let also = also.expect("a second place");
+                    match tokio::time::timeout_at(deadline, TcpStream::connect(also)).await {
+                        Ok(Ok(stream)) => Ok(Connection::Tcp(stream)),
+                        Ok(Err(_)) | Err(_) => Err(nothing_listens()),
+                    }
+                }
                 Ok(Err(error)) => Err(unreachable(&error)),
                 Err(_) => Err(Status::unavailable(format!(
                     "no answer from {address} within {} seconds",
@@ -579,6 +643,12 @@ where
         loop {
             match requests.message().await {
                 Ok(Some(request)) => match sent(request) {
+                    // The caller's side was cut short: the service is reset,
+                    // never told an end (a unix socket is closed: it has no
+                    // reset).
+                    Some(chunk) if chunk.cut => {
+                        return Sent::Cut(Status::cancelled("what the caller sends was cut short"));
+                    }
                     // The last bytes the caller sends may come with its end:
                     // they are written before the service is told the end.
                     Some(chunk) if chunk.ended => {
@@ -617,6 +687,7 @@ where
                         let ended = Chunk {
                             bytes: Vec::new(),
                             ended: true,
+                            cut: false,
                         };
                         if send.send(Ok(ended)).await.is_err() {
                             writer.abort();
@@ -631,6 +702,7 @@ where
                         let chunk = Chunk {
                             bytes: buffer[..read].to_vec(),
                             ended: false,
+                            cut: false,
                         };
                         if send.send(Ok(chunk)).await.is_err() {
                             writer.abort();
@@ -723,6 +795,7 @@ where
                     let chunk = Chunk {
                         bytes: buffer[..read].to_vec(),
                         ended: false,
+                        cut: false,
                     };
                     if send.send(Ok(chunk)).await.is_err() {
                         break;
@@ -751,13 +824,14 @@ pub async fn tunnel(
         .message()
         .await?
         .ok_or_else(|| Status::invalid_argument("a tunnel needs its request"))?;
+    let also = ipv6_loopback(first.to.as_ref());
     let spot = Spot::parse(first.to)?;
     let connection = match first.r#as {
-        None => connect(machine.pid(), spot).await?,
+        None => connect(machine.pid(), spot, also).await?,
         Some(user) => {
             let user = crate::users::find(Path::new("/"), Some(&user))
                 .map_err(crate::exec::no_such_user)?;
-            connect_as(machine.pid(), user.identity, spot).await?
+            connect_as(machine.pid(), user.identity, spot, also).await?
         }
     };
     Ok(carry(
@@ -771,7 +845,16 @@ pub async fn tunnel(
 
 pub struct Waiting {
     next: AtomicU64,
-    connections: Mutex<HashMap<String, Connection>>,
+    connections: Mutex<HashMap<String, (Connection, Places)>>,
+    /// The places of all of the machine's listens together.
+    room: Arc<Semaphore>,
+}
+
+/// The places a waiting connection holds until it is taken or given up: one
+/// of its listen's, and one of the machine's.
+struct Places {
+    _listen: OwnedSemaphorePermit,
+    _machine: OwnedSemaphorePermit,
 }
 
 impl Waiting {
@@ -782,18 +865,26 @@ impl Waiting {
         Arc::new(Self {
             next: AtomicU64::new(start << 20),
             connections: Mutex::new(HashMap::new()),
+            room: Arc::new(Semaphore::new(WAITING_IN_A_MACHINE)),
         })
     }
 
-    fn connections(&self) -> std::sync::MutexGuard<'_, HashMap<String, Connection>> {
+    fn connections(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Connection, Places)>> {
         self.connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn keep(self: &Arc<Self>, connection: Connection) -> String {
+    /// A place among all of the machine's listens, once one is free.
+    async fn place(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.room).acquire_owned().await.ok()
+    }
+
+    /// Keeps `connection` to be taken, holding its `places` until it is
+    /// taken or given up.
+    fn keep(self: &Arc<Self>, connection: Connection, places: Places) -> String {
         let id = format!("{:x}", self.next.fetch_add(1, Ordering::Relaxed));
-        self.connections().insert(id.clone(), connection);
+        self.connections().insert(id.clone(), (connection, places));
         let waiting = Arc::clone(self);
         let forgotten = id.clone();
         tokio::spawn(async move {
@@ -804,7 +895,9 @@ impl Waiting {
     }
 
     fn take(&self, id: &str) -> Option<Connection> {
-        self.connections().remove(id)
+        self.connections()
+            .remove(id)
+            .map(|(connection, _places)| connection)
     }
 }
 
@@ -1025,15 +1118,32 @@ pub async fn listen(
     };
     let waiting = machine.waiting();
     let (send, receive) = mpsc::channel(16);
+    let room = Arc::new(Semaphore::new(WAITING_MOST));
     tokio::spawn(async move {
         loop {
+            let taken = tokio::select! {
+                taken = Arc::clone(&room).acquire_owned() => taken,
+                () = send.closed() => break,
+            };
+            let Ok(taken) = taken else { break };
+            let in_machine = tokio::select! {
+                in_machine = waiting.place() => in_machine,
+                () = send.closed() => break,
+            };
+            let Some(in_machine) = in_machine else { break };
             let accepted = tokio::select! {
                 accepted = listener.accept() => accepted,
                 () = send.closed() => break,
             };
             match accepted {
                 Ok((connection, from)) => {
-                    let connection = waiting.keep(connection);
+                    let connection = waiting.keep(
+                        connection,
+                        Places {
+                            _listen: taken,
+                            _machine: in_machine,
+                        },
+                    );
                     if send
                         .send(Ok(ListenAnswer { connection, from }))
                         .await
@@ -1042,7 +1152,14 @@ pub async fn listen(
                         break;
                     }
                 }
-                Err(error) => tracing::warn!(%error, "cannot take a connection"),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot take a connection");
+                    drop((taken, in_machine));
+                    tokio::select! {
+                        () = tokio::time::sleep(TAKE_AGAIN) => {}
+                        () = send.closed() => break,
+                    }
+                }
             }
         }
         drop(listener);
@@ -1097,5 +1214,117 @@ mod given {
         let file = tmp.path().join("file");
         std::fs::write(&file, b"").expect("a file");
         given_to(&file, owner).expect_err("only a socket is given");
+    }
+}
+
+#[cfg(test)]
+mod places {
+    use std::sync::Arc;
+
+    use tokio::net::UnixStream;
+    use tokio::sync::Semaphore;
+
+    use super::{Connection, Places, WAIT, WAITING_IN_A_MACHINE, Waiting};
+
+    /// A connection nobody takes is given up after [`WAIT`], and with it its
+    /// place in its listen and its place in the machine.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_given_up_frees_its_place_in_its_listen_and_in_the_machine() {
+        let waiting = Waiting::new();
+        let listen = Arc::new(Semaphore::new(1));
+        let (connection, _other) = UnixStream::pair().expect("a pair");
+        let places = Places {
+            _listen: Arc::clone(&listen)
+                .try_acquire_owned()
+                .expect("the listen's place"),
+            _machine: waiting.place().await.expect("the machine's place"),
+        };
+        let id = waiting.keep(Connection::Unix(connection), places);
+        assert_eq!(listen.available_permits(), 0);
+        assert_eq!(waiting.room.available_permits(), WAITING_IN_A_MACHINE - 1);
+        tokio::time::sleep(WAIT + std::time::Duration::from_secs(1)).await;
+        assert!(waiting.take(&id).is_none(), "it was given up");
+        assert_eq!(listen.available_permits(), 1);
+        assert_eq!(waiting.room.available_permits(), WAITING_IN_A_MACHINE);
+    }
+
+    /// A connection taken lets go of both places at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_taken_frees_its_places_at_once() {
+        let waiting = Waiting::new();
+        let listen = Arc::new(Semaphore::new(1));
+        let (connection, _other) = UnixStream::pair().expect("a pair");
+        let places = Places {
+            _listen: Arc::clone(&listen)
+                .try_acquire_owned()
+                .expect("the listen's place"),
+            _machine: waiting.place().await.expect("the machine's place"),
+        };
+        let id = waiting.keep(Connection::Unix(connection), places);
+        assert!(waiting.take(&id).is_some());
+        assert_eq!(listen.available_permits(), 1);
+        assert_eq!(waiting.room.available_permits(), WAITING_IN_A_MACHINE);
+    }
+}
+
+#[cfg(test)]
+mod no_ipv6 {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    use super::{Spot, connect};
+    use crate::off_the_host::{self, Namespace};
+
+    const INSIDE: &str =
+        "tunnel::no_ipv6::inside_with_no_ipv6_a_port_nothing_listens_on_is_nothing_listens";
+
+    /// A machine whose IPv6 is off has no ::1 to try: a port nothing listens
+    /// on is still answered NothingListens, as before ::1 was tried.
+    #[test]
+    fn with_no_ipv6_a_port_nothing_listens_on_is_nothing_listens_in_a_namespace_of_its_own() {
+        let mut child = off_the_host::command("unshare", &[Namespace::Net])
+            .args(["--map-root-user", "--net"])
+            .arg(std::env::current_exe().expect("the test's own program"))
+            .args(["--exact", INSIDE, "--ignored", "--nocapture"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("unshare runs");
+        let mut said = String::new();
+        std::io::Read::read_to_string(
+            child.stdout.as_mut().expect("the child's output"),
+            &mut said,
+        )
+        .expect("the child's output is read");
+        let _ = child.wait();
+        assert!(said.contains("test result: ok. 1 passed"), "{said}");
+    }
+
+    #[tokio::test]
+    #[ignore = "run inside a net namespace of its own by with_no_ipv6_a_port_nothing_listens_on_is_nothing_listens_in_a_namespace_of_its_own"]
+    async fn inside_with_no_ipv6_a_port_nothing_listens_on_is_nothing_listens() {
+        off_the_host::refuse_on_this_host(&[Namespace::Net]);
+        std::fs::write("/proc/sys/net/ipv6/conf/lo/disable_ipv6", "1").expect("IPv6 off on lo");
+        let up = std::process::Command::new("ip")
+            .args(["link", "set", "lo", "up"])
+            .status()
+            .expect("ip runs");
+        assert!(up.success(), "the loopback comes up");
+        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("a port")
+            .local_addr()
+            .expect("its address")
+            .port();
+        let refused = connect(
+            None,
+            Spot::Port(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)),
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)),
+        )
+        .await
+        .err()
+        .expect("nothing listens");
+        assert_eq!(refused.code(), tonic::Code::NotFound, "{refused:?}");
+        assert_eq!(
+            refused.message(),
+            "nothing listens there inside the machine"
+        );
     }
 }

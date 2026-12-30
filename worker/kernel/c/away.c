@@ -101,10 +101,24 @@ struct page *virtax_kept_get(u64 slot)
 	return page;
 }
 
-void virtax_away_report_failed(int failure, u64 pages, u64 restored)
+#ifdef VIRTAX_TEST_HOOKS
+/*
+ * For the module's tests: how many batches were told as failed, each failure
+ * once. Written under the module's lock, which every batch's finish holds.
+ */
+static ulong failed_batches;
+module_param(failed_batches, ulong, 0400);
+MODULE_PARM_DESC(failed_batches, "for tests: how many batches' write-backs were told as failed");
+#endif
+
+void virtax_away_report_failed(int failure, u64 pages, u64 restored, bool with_next)
 {
-	pr_err_ratelimited("virtax_host: writing %llu pages to the put-away file failed (%d): %llu put back in memory, nothing lost; putting away rests a second\n",
-			   pages, failure, restored);
+#ifdef VIRTAX_TEST_HOOKS
+	WRITE_ONCE(failed_batches, failed_batches + 1);
+#endif
+	pr_err_ratelimited("virtax_host: writing %llu pages to the put-away file failed (%d): %llu put back in memory, nothing lost%s; putting away rests a second\n",
+			   pages, failure, restored,
+			   with_next ? ", and the next batch's, written to the file before the failure was known, is put back with it" : "");
 }
 
 /* Copies the slot's kept page into `into`; false when none is kept. */
@@ -142,6 +156,51 @@ bool virtax_fail_writeback(void)
 
 	while (left) {
 		uint was = cmpxchg(&fail_writebacks, left, left - 1);
+
+		if (was == left)
+			return true;
+		left = was;
+	}
+	return false;
+}
+
+/*
+ * For the module's tests: so many next reads of a page put away fail, as a
+ * disk that could not read the slot back would make them fail.
+ */
+static uint fail_reads;
+module_param(fail_reads, uint, 0600);
+MODULE_PARM_DESC(fail_reads, "for tests: the next so many reads of a page put away fail");
+
+/*
+ * For the module's tests: set to N, the N-th look for a file layer's data
+ * from then on (SEEK_DATA and SEEK_HOLE of one run) fails, as a file system
+ * that could not answer it would make it fail; the looks before it go on.
+ */
+static uint fail_look_at;
+module_param(fail_look_at, uint, 0600);
+MODULE_PARM_DESC(fail_look_at, "for tests: N fails the N-th look for a file layer's data from then on");
+
+bool virtax_fail_look(void)
+{
+	uint left = READ_ONCE(fail_look_at);
+
+	while (left) {
+		uint was = cmpxchg(&fail_look_at, left, left - 1);
+
+		if (was == left)
+			return was == 1;
+		left = was;
+	}
+	return false;
+}
+
+bool virtax_fail_read(void)
+{
+	uint left = READ_ONCE(fail_reads);
+
+	while (left) {
+		uint was = cmpxchg(&fail_reads, left, left - 1);
 
 		if (was == left)
 			return true;
@@ -233,8 +292,18 @@ u32 virtax_away_steered(void)
 
 #else
 
-/* Built without the tests' hooks (VIRTAX_MODULE_TEST_HOOKS): no write-back is failed or held. */
+/* Built without the tests' hooks (VIRTAX_MODULE_TEST_HOOKS): no write-back or read is failed or held. */
 bool virtax_fail_writeback(void)
+{
+	return false;
+}
+
+bool virtax_fail_read(void)
+{
+	return false;
+}
+
+bool virtax_fail_look(void)
 {
 	return false;
 }

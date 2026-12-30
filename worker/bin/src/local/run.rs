@@ -176,6 +176,9 @@ impl Catalog {
             nets: vec![init::NetSettings {
                 net: "eth0".into(),
                 address: net.ip(m.host),
+                // This worker always has a single net. Init matches the one
+                // interface even for imported points with no former address.
+                former: String::new(),
                 gateway: net.ip(1),
                 largest: 1500,
                 routes: vec![],

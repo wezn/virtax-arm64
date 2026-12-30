@@ -26,6 +26,9 @@ pub(crate) enum Trouble {
     /// Answers a read with the first half of its data, said to be the last
     /// and a success.
     Short,
+    /// Asks for a write's data with a transfer request of no bytes, and
+    /// waits.
+    EmptyR2t,
 }
 
 pub(crate) struct Options {
@@ -54,6 +57,14 @@ pub(crate) struct Options {
     pub counts_answer: bool,
     /// What it answers a request for queues with: both counts, 0-based.
     pub granted: u32,
+    /// The NSID of the second namespace, when there is one.
+    pub second_at: u32,
+    /// The NSIDs of other namespaces it shows as active, not this host's
+    /// volumes: each a namespace of one block, of an NGUID of its own.
+    pub others: Vec<u32>,
+    /// The NSIDs whose Identify it refuses (Invalid Namespace or Format), as
+    /// a namespace removed between the list and its Identify.
+    pub identify_refused: Vec<u32>,
 }
 
 impl Default for Options {
@@ -72,6 +83,9 @@ impl Default for Options {
             shared_counts: false,
             counts_answer: false,
             granted: 0x0001_0001,
+            second_at: 2,
+            others: Vec::new(),
+            identify_refused: Vec::new(),
         }
     }
 }
@@ -86,6 +100,9 @@ pub(crate) struct State {
     path_changes: Mutex<HashMap<usize, u64>>,
     detached: Mutex<HashSet<(usize, u32)>>,
     down_paths: Mutex<HashSet<usize>>,
+    /// Paths whose new connections are taken and never answered, as a path
+    /// gone silent: one opened there waits out its time.
+    pub silent_paths: Mutex<HashSet<usize>>,
     refused_on: Mutex<HashMap<(usize, u32), u64>>,
     refusing: Mutex<HashMap<(usize, u32), u16>>,
     change: AtomicU64,
@@ -112,6 +129,19 @@ pub(crate) struct State {
     pub flushes: AtomicU64,
     /// Flushes come in but are not answered while this is set.
     pub hold_flushes: AtomicBool,
+    /// The next I/O queue to be sent a write's data with a dozen writes
+    /// granted stops reading what it is sent, its admin and the other queues
+    /// answering on, until `release_stall`: a target that stops taking what
+    /// is sent on one connection.
+    pub stall_next_data: AtomicBool,
+    pub release_stall: AtomicBool,
+    /// New connections answer the initialization and then read nothing
+    /// more, as a target gone silent on a connection already made.
+    pub mute_after_ic: AtomicBool,
+    /// Once the stalled queue is let go and its stream has ended: whether
+    /// every PDU on it after the stall was whole on its own (a stream cut
+    /// inside one is whole), or one ran on into another's bytes.
+    pub stalled_framed: Mutex<Option<bool>>,
     /// How long each Flush takes to be answered, in microseconds.
     pub flush_micros: AtomicU64,
     pub zeroes: AtomicU64,
@@ -139,6 +169,7 @@ impl Fake {
             path_changes: Mutex::new(HashMap::new()),
             detached: Mutex::new(HashSet::new()),
             down_paths: Mutex::new(HashSet::new()),
+            silent_paths: Mutex::new(HashSet::new()),
             refused_on: Mutex::new(HashMap::new()),
             refusing: Mutex::new(HashMap::new()),
             change: AtomicU64::new(0),
@@ -157,6 +188,10 @@ impl Fake {
             too_large: AtomicU64::new(0),
             flushes: AtomicU64::new(0),
             hold_flushes: AtomicBool::new(false),
+            stall_next_data: AtomicBool::new(false),
+            release_stall: AtomicBool::new(false),
+            mute_after_ic: AtomicBool::new(false),
+            stalled_framed: Mutex::new(None),
             flush_micros: AtomicU64::new(0),
             zeroes: AtomicU64::new(0),
             admins: AtomicU64::new(0),
@@ -179,6 +214,9 @@ impl Fake {
                     }
                     let state = state.clone();
                     thread::spawn(move || {
+                        while lock(&state.silent_paths).contains(&path) {
+                            thread::sleep(Duration::from_millis(10));
+                        }
                         let _ = serve(&state, path, stream);
                     });
                 }
@@ -303,7 +341,11 @@ impl Fake {
     }
 
     pub fn disk_of(&self, nsid: u32, at: usize, len: usize) -> Vec<u8> {
-        lock(&self.state.disks)[nsid as usize - 1][at..at + len].to_vec()
+        let disk = self
+            .state
+            .disk_index(nsid)
+            .expect("a namespace of the fake's own");
+        lock(&self.state.disks)[disk][at..at + len].to_vec()
     }
 }
 
@@ -341,16 +383,28 @@ impl State {
         self.group_state(path, self.group_of(nsid))
     }
 
+    /// Which of its disks the namespace `nsid` is: none for an NSID not its own.
+    fn disk_index(&self, nsid: u32) -> Option<usize> {
+        match nsid {
+            1 => Some(0),
+            _ if self.options.second && nsid == self.options.second_at => Some(1),
+            _ => None,
+        }
+    }
+
     fn attached(&self, path: usize, nsid: u32) -> bool {
-        let namespaces = lock(&self.disks).len() as u32;
-        (1..=namespaces).contains(&nsid) && !lock(&self.detached).contains(&(path, nsid))
+        self.disk_index(nsid).is_some() && !lock(&self.detached).contains(&(path, nsid))
     }
 
     fn attached_to(&self, path: usize) -> Vec<u32> {
-        let namespaces = lock(&self.disks).len() as u32;
-        (1..=namespaces)
+        let mut active: Vec<u32> = [1, self.options.second_at]
+            .into_iter()
             .filter(|&nsid| self.attached(path, nsid))
-            .collect()
+            .chain(self.options.others.iter().copied())
+            .collect();
+        active.sort_unstable();
+        active.dedup();
+        active
     }
 
     /// The asymmetric access log as `path`'s controllers give it: a group for
@@ -523,10 +577,20 @@ fn controller_identity(o: &Options, path: usize) -> Vec<u8> {
 /// serve it.
 fn namespace_identity(state: &State, path: usize, nsid: u32) -> Vec<u8> {
     let mut b = vec![0u8; pdu::IDENTIFY_DATA];
-    if !state.attached(path, nsid) {
+    if state.options.others.contains(&nsid) {
+        b[0..8].copy_from_slice(&1u64.to_le_bytes());
+        b[104..108].copy_from_slice(&nsid.to_le_bytes());
+        b[108..120].fill(0x80);
+        b[128 + 2] = SHIFT;
         return b;
     }
-    let size = lock(&state.disks)[nsid as usize - 1].len();
+    let Some(disk) = state
+        .disk_index(nsid)
+        .filter(|_| state.attached(path, nsid))
+    else {
+        return b;
+    };
+    let size = lock(&state.disks)[disk].len();
     let serves = matches!(
         state.state_of(path, nsid),
         AnaState::Optimized | AnaState::NonOptimized
@@ -537,7 +601,7 @@ fn namespace_identity(state: &State, path: usize, nsid: u32) -> Vec<u8> {
     if state.options.ana.is_some() {
         b[92..96].copy_from_slice(&state.group_of(nsid).to_le_bytes());
     }
-    let nguid = if nsid == 1 { NGUID } else { NGUID_2 };
+    let nguid = if disk == 0 { NGUID } else { NGUID_2 };
     b[104..120].copy_from_slice(&nguid);
     b[128 + 2] = SHIFT;
     b
@@ -558,12 +622,45 @@ fn serve(state: &Arc<State>, path: usize, mut s: TcpStream) -> io::Result<()> {
     .encode(&mut answer);
     answer[12..16].copy_from_slice(&H2C_LARGEST.to_le_bytes());
     s.write_all(&answer)?;
+    while state.mute_after_ic.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(10));
+    }
     let mut admin = false;
     let mut pending: HashMap<u16, Pending> = HashMap::new();
     loop {
         let mut common = [0u8; COMMON_HEADER];
         s.read_exact(&mut common)?;
         let header = Header::parse(&common).map_err(io::Error::other)?;
+        // Once a dozen writes are granted their data and wait for it: more than
+        // a connection's buffers hold, so a send into it is cut by its bound.
+        if header.kind == PduKind::H2cData
+            && pending.len() >= 12
+            && state.stall_next_data.swap(false, Ordering::SeqCst)
+        {
+            while !state.release_stall.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            // What came after, to its end: each PDU walked by its length.
+            let mut rest = Vec::new();
+            let _ = s.read_to_end(&mut rest);
+            let mut at = header.plen as usize - COMMON_HEADER;
+            let mut framed = true;
+            while at + COMMON_HEADER <= rest.len() {
+                let mut head = [0u8; COMMON_HEADER];
+                head.copy_from_slice(&rest[at..at + COMMON_HEADER]);
+                match Header::parse(&head) {
+                    Ok(next) if matches!(next.kind, PduKind::H2cData | PduKind::CapsuleCmd) => {
+                        at += next.plen as usize;
+                    }
+                    _ => {
+                        framed = false;
+                        break;
+                    }
+                }
+            }
+            *lock(&state.stalled_framed) = Some(framed);
+            return Ok(());
+        }
         let mut whole = common.to_vec();
         whole.resize(header.plen as usize, 0);
         s.read_exact(&mut whole[COMMON_HEADER..])?;
@@ -603,11 +700,22 @@ fn serve(state: &Arc<State>, path: usize, mut s: TcpStream) -> io::Result<()> {
                         let data = match pdu::le32(sqe, 40) {
                             0x01 => controller_identity(&state.options, path),
                             0x02 => {
+                                let after = pdu::le32(sqe, 4);
                                 let mut l = vec![0u8; pdu::IDENTIFY_DATA];
-                                for (i, nsid) in state.attached_to(path).into_iter().enumerate() {
+                                for (i, nsid) in state
+                                    .attached_to(path)
+                                    .into_iter()
+                                    .filter(|&nsid| nsid > after)
+                                    .take(pdu::IDENTIFY_DATA / 4)
+                                    .enumerate()
+                                {
                                     l[i * 4..i * 4 + 4].copy_from_slice(&nsid.to_le_bytes());
                                 }
                                 l
+                            }
+                            0x00 if state.options.identify_refused.contains(&pdu::le32(sqe, 4)) => {
+                                respond(&mut s, cid, 0, 0x0b)?;
+                                continue;
                             }
                             0x00 => namespace_identity(state, path, pdu::le32(sqe, 4)),
                             _ => vec![0u8; pdu::IDENTIFY_DATA],
@@ -680,8 +788,10 @@ fn serve(state: &Arc<State>, path: usize, mut s: TcpStream) -> io::Result<()> {
                     p.got == p.data.len()
                 };
                 if done && let Some(p) = pending.remove(&cid) {
-                    lock(&state.disks)[p.nsid as usize - 1][p.at..p.at + p.data.len()]
-                        .copy_from_slice(&p.data);
+                    let disk = state
+                        .disk_index(p.nsid)
+                        .ok_or_else(|| io::Error::other("a write to no namespace"))?;
+                    lock(&state.disks)[disk][p.at..p.at + p.data.len()].copy_from_slice(&p.data);
                     respond(&mut s, cid, 0, 0)?;
                 }
             }
@@ -731,11 +841,18 @@ fn io_command(
             return Ok(true);
         }
         Some(Trouble::Short) if op == 0x02 => {
-            let data = lock(&state.disks)[nsid as usize - 1][at..at + len / 2].to_vec();
+            let disk = state
+                .disk_index(nsid)
+                .ok_or_else(|| io::Error::other("a read of no namespace"))?;
+            let data = lock(&state.disks)[disk][at..at + len / 2].to_vec();
             send_data(s, cid, &data, true)?;
             return Ok(true);
         }
-        Some(Trouble::Short) | None => {}
+        Some(Trouble::EmptyR2t) if op == 0x01 && inline.len() != len => {
+            r2t(s, cid, 0)?;
+            return Ok(true);
+        }
+        Some(Trouble::Short | Trouble::EmptyR2t) | None => {}
     }
     if let Some(status) = state.refusal(path, nsid) {
         if status & 0x700 == 0x300 {
@@ -747,7 +864,9 @@ fn io_command(
     }
     *lock(&state.taken).entry((path, nsid)).or_default() += 1;
     lock(&state.order).push((path, nsid, lba as u64));
-    let disk = nsid as usize - 1;
+    let disk = state
+        .disk_index(nsid)
+        .ok_or_else(|| io::Error::other("an I/O of no namespace"))?;
     match op {
         0x02 => {
             let data = lock(&state.disks)[disk][at..at + len].to_vec();

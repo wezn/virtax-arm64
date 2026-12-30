@@ -325,9 +325,10 @@ pub fn told(told: &Told) -> crate::Told {
             Told::LetGo(volume) => crate::told::Told::LetGo(crate::TellLetGo {
                 volume: volume.as_str().to_owned(),
             }),
-            Told::Behind { volume, live } => crate::told::Told::Behind(crate::TellBehind {
+            Told::Behind { volume, live, why } => crate::told::Told::Behind(crate::TellBehind {
                 volume: volume.as_str().to_owned(),
                 live: live.as_str().to_owned(),
+                why: why.clone().unwrap_or_default(),
             }),
             Told::Frozen { volume, live, top } => crate::told::Told::Frozen(crate::TellFrozen {
                 volume: volume.as_str().to_owned(),

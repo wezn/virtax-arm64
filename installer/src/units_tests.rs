@@ -92,6 +92,23 @@ fn the_storage_server_waits_for_a_mount_of_its_local_store() {
     );
 }
 
+/// What the storage server keeps of machines is root's alone: the unit's
+/// own directories, and whatever it makes before its program sets its own
+/// mask, are private to root.
+#[test]
+fn the_storage_server_makes_what_it_keeps_private_to_root() {
+    for line in [
+        "UMask=0077",
+        "StateDirectoryMode=0700",
+        "RuntimeDirectoryMode=0700",
+    ] {
+        assert!(
+            STORAGE_UNIT.lines().any(|unit| unit == line),
+            "{line}: {STORAGE_UNIT}"
+        );
+    }
+}
+
 /// The two units as the installer writes them, under this machine's own
 /// systemd, each named for this test alone and with stand-in programs: a
 /// storage server whose pool target is not reachable yet fails, is started
@@ -447,4 +464,124 @@ fn a_worker_s_host_and_an_ingress_node_s_are_given_the_unit_by_their_release_and
             .count(),
         2
     );
+}
+
+/// Every value `key=` is given in a unit's `[Service]`.
+fn service_says<'a>(unit: &'a str, key: &str) -> Vec<&'a str> {
+    let service = unit
+        .split_once("\n[Service]\n")
+        .map_or("", |(_, rest)| rest.split("\n[").next().unwrap_or(""));
+    service
+        .lines()
+        .filter_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        .collect()
+}
+
+/// Every unit of a program of ours that stays running, and the oneshot that loads the boot's table, is ended by the
+/// kernel only when nothing else is left: a machine's vmm, which the worker raises, goes first.
+#[test]
+fn every_program_of_ours_is_the_last_the_kernel_ends_when_a_host_runs_out_of_memory() {
+    let units = [
+        (
+            "virtax-control",
+            include_str!("../node/systemd/virtax-control.service"),
+        ),
+        (
+            "virtax-console",
+            include_str!("../node/systemd/virtax-console.service"),
+        ),
+        (
+            "virtax-ingress",
+            include_str!("../node/systemd/virtax-ingress.service"),
+        ),
+        ("virtax-storage", STORAGE_UNIT),
+        ("virtax-worker", WORKER_UNIT),
+        (
+            "virtax-unanswered",
+            include_str!("../node/systemd/virtax-unanswered.service"),
+        ),
+    ];
+    for (name, unit) in units {
+        assert_eq!(service_says(unit, "OOMScoreAdjust"), ["-900"], "{name}");
+    }
+    let script = include_str!("../node/install-node.sh");
+    let start = script
+        .find("\nendpoint_speaker_unit() {")
+        .expect("the speaker's unit");
+    let speaker = &script[start..start + script[start..].find("\n}\n").expect("its end")];
+    assert_eq!(
+        service_says(speaker, "OOMScoreAdjust"),
+        ["-900"],
+        "virtax-speaker"
+    );
+    let systemd = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/node/systemd"))
+        .expect("the units")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".service"))
+        .count();
+    assert_eq!(
+        systemd,
+        units.len(),
+        "a unit the installer writes is named here"
+    );
+}
+
+/// What a program of ours makes on its host, and the directories systemd makes for it, are root's alone: every unit
+/// of a program that stays running makes its files with no bit for anyone else, and its state and runtime
+/// directories are entered by root alone, set so at each of its starts.
+#[test]
+fn what_each_program_of_ours_makes_on_its_host_is_root_s_alone() {
+    let script = include_str!("../node/install-node.sh");
+    let start = script
+        .find("\nendpoint_speaker_unit() {")
+        .expect("the speaker's unit");
+    let speaker = &script[start..start + script[start..].find("\n}\n").expect("its end")];
+    let units = [
+        (
+            "virtax-control",
+            include_str!("../node/systemd/virtax-control.service"),
+        ),
+        (
+            "virtax-console",
+            include_str!("../node/systemd/virtax-console.service"),
+        ),
+        (
+            "virtax-ingress",
+            include_str!("../node/systemd/virtax-ingress.service"),
+        ),
+        ("virtax-storage", STORAGE_UNIT),
+        ("virtax-worker", WORKER_UNIT),
+        ("virtax-speaker", speaker),
+    ];
+    for (name, unit) in units {
+        assert_eq!(service_says(unit, "UMask"), ["0077"], "{name}");
+        for (directory, mode) in [
+            ("StateDirectory", "StateDirectoryMode"),
+            ("RuntimeDirectory", "RuntimeDirectoryMode"),
+        ] {
+            let modes = service_says(unit, mode);
+            match service_says(unit, directory).is_empty() {
+                true => assert!(modes.is_empty(), "{name}: {mode} without {directory}"),
+                false => assert_eq!(modes, ["0700"], "{name}: {mode}"),
+            }
+        }
+    }
+    for (name, unit) in [
+        (
+            "virtax-control",
+            include_str!("../node/systemd/virtax-control.service"),
+        ),
+        (
+            "virtax-ingress",
+            include_str!("../node/systemd/virtax-ingress.service"),
+        ),
+        ("virtax-storage", STORAGE_UNIT),
+        ("virtax-worker", WORKER_UNIT),
+    ] {
+        assert!(
+            !service_says(unit, "StateDirectory").is_empty(),
+            "{name} keeps its state in a directory of its own"
+        );
+    }
 }

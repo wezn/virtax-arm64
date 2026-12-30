@@ -162,6 +162,10 @@ impl Objects for Counted {
         self.objects.whole_over_grows_needs_held()
     }
 
+    fn appends_to(&self, etag: &crate::objects::ETag) -> bool {
+        self.objects.appends_to(etag)
+    }
+
     fn rewrites_apart(&self) -> Option<std::time::Duration> {
         self.objects.rewrites_apart()
     }

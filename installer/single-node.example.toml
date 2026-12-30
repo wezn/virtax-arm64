@@ -104,7 +104,8 @@ blocks = ["192.0.2.10/32"]
 outside = "eth0"
 
 # Optional: how many times its memory the host may promise to machines, or
-# "disabled" (2.0 when left out).
+# "disabled" (when left out, 2.0 with put_away and 1.0 without: without it,
+# nothing gives back what a machine wrote).
 # overcommit = 2.0
 
 [[control]]

@@ -169,6 +169,7 @@ async fn a_volume_is_given_up_only_once_the_storage_server_says_so() {
             }),
             why: "volume dsk_a is not released: its live layer takes writes here".into(),
             takes_writes: true,
+            no_room: false,
         })),
     )
     .await;
@@ -290,6 +291,7 @@ async fn told_dropped_after(ordered: Order) -> (bool, bool, Vec<(Order, String)>
         told(wire::told::Told::Behind(wire::TellBehind {
             volume: "dsk_behind".into(),
             live: "dsk_behind.1".into(),
+            why: String::new(),
         })),
     )
     .await;
@@ -485,6 +487,7 @@ async fn a_layer_said_to_hold_nothing_before_the_raise_is_relayed_after_it() {
                     live: Some(LayerName::from("dsk_a-live")),
                     open: None,
                     held: None,
+                    lost: None,
                     left: None,
                 },
             );
@@ -532,4 +535,97 @@ async fn a_layer_said_to_hold_nothing_before_the_raise_is_relayed_after_it() {
         once,
         "the image's layer, still in a chain, is not proposed again at every pass"
     );
+}
+
+/// From the twelfth rules, a Dropped told for a disk the storage server
+/// does not serve, after a Drop for its machine's removal that was on its
+/// way before the worker heard so (or sent again on a new conversation):
+/// the disk is let go only once the record marks it lost by this worker.
+/// Before that the Drop fails, the disk stays heard not served, and the
+/// cluster hears nothing of a drop; once marked, the same answer lets it go.
+#[tokio::test]
+async fn from_the_twelfth_rules_a_dropped_for_a_removal_lets_a_disk_not_served_go_only_once_marked_lost()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let heard = Arc::new(Hearing::default());
+    let cluster = Local::open(
+        "worker-0".into(),
+        directory.path().join("record.json"),
+        || State::new(64 << 20, Vec::new()),
+    )
+    .unwrap();
+    cluster.at_rules(12);
+    let volume = VolumeName::from("dsk_behind");
+    let row = |lost: Option<NodeName>| crate::state::Volume {
+        size: 64 << 20,
+        frozen: Vec::new(),
+        live: Some(LayerName::from("dsk_behind.1")),
+        open: None,
+        held: Some(NodeName::from("worker-0")),
+        lost,
+        left: None,
+    };
+    cluster
+        .change(|state| {
+            state.volumes.insert(volume.clone(), row(None));
+        })
+        .unwrap();
+    let told =
+        |told: wire::told::Told| wire::talk_answer::Said::Told(wire::Told { told: Some(told) });
+    let removal = Order::Drop {
+        volume: volume.clone(),
+        removed: true,
+    };
+    heard.ordered(&removal);
+    let behind = || {
+        told(wire::told::Told::Behind(wire::TellBehind {
+            volume: "dsk_behind".into(),
+            live: "dsk_behind.1".into(),
+            why: String::new(),
+        }))
+    };
+    let dropped = || {
+        told(wire::told::Told::Dropped(wire::TellDropped {
+            volume: "dsk_behind".into(),
+        }))
+    };
+    let told_cluster = |cluster: &Local| {
+        cluster
+            .registered()
+            .iter()
+            .any(|change| matches!(change, Change::Dropped { .. }))
+    };
+    hear(&cluster, &heard, behind()).await;
+    hear(&cluster, &heard, dropped()).await;
+    assert!(
+        heard.unanswered(&|_| true).is_empty(),
+        "the Drop is answered"
+    );
+    assert_eq!(
+        heard.read(|heard| heard.failed.clone()),
+        vec![(removal.clone(), DROPPED_AWAITS_MARK.to_owned())],
+        "as failed, to be asked again"
+    );
+    assert!(
+        heard.read(|heard| heard.behind.contains_key(&volume) && !heard.dropped.contains(&volume)),
+        "still heard not served, not dropped"
+    );
+    assert!(
+        !told_cluster(&cluster),
+        "the cluster hears nothing of a drop"
+    );
+    cluster
+        .change(|state| {
+            state
+                .volumes
+                .insert(volume.clone(), row(Some(NodeName::from("worker-0"))));
+        })
+        .unwrap();
+    heard.ordered(&removal);
+    hear(&cluster, &heard, dropped()).await;
+    assert!(
+        heard.read(|heard| heard.dropped.contains(&volume) && !heard.behind.contains_key(&volume)),
+        "let go once marked"
+    );
+    assert!(told_cluster(&cluster), "and the cluster told so");
 }

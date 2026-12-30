@@ -98,6 +98,18 @@ struct Attachment {
     watcher: Option<tokio::task::AbortHandle>,
 }
 
+/// The volume whose sessions wait, as they end, before they remove their
+/// socket, and how long: for a test that has the next session bind meanwhile.
+#[cfg(feature = "testing")]
+static SOCKET_REMOVED_AFTER: Mutex<Option<(String, Duration)>> = Mutex::new(None);
+
+/// Has every session of `volume` that ends wait `pause` before it removes
+/// its socket.
+#[cfg(feature = "testing")]
+pub fn socket_removed_after(volume: &str, pause: Duration) {
+    *locked(&SOCKET_REMOVED_AFTER) = Some((volume.to_owned(), pause));
+}
+
 /// How long a stop waits for the serving threads of all its attachments.
 pub const SERVED: Duration = Duration::from_secs(5);
 
@@ -149,9 +161,23 @@ struct Inner {
     landing: Mutex<HashMap<VolumeName, Arc<vhost::Landing>>>,
     generations: AtomicU64,
     changing: tokio::sync::Mutex<()>,
+    /// Whose socket is at each volume's path: the generation of the session
+    /// that bound it. A socket is bound and removed only under this lock, so
+    /// a session that ends removes its own socket and never one a later
+    /// session of the volume bound at the same path.
+    sockets: Mutex<HashMap<VolumeName, u64>>,
+    /// How many times each volume was let go of here (dropped, given up or
+    /// let go as removed), counted with `attached` held: an attach registers
+    /// its attachment only if none came since it began, so that no vmm is
+    /// served a volume let go of while its attach was under way.
+    let_gos: Mutex<HashMap<VolumeName, u64>>,
 }
 
 impl Inner {
+    /// How many times `volume` was let go of here so far.
+    fn let_gos(&self, volume: &VolumeName) -> u64 {
+        locked(&self.let_gos).get(volume).copied().unwrap_or(0)
+    }
     /// The volume's count of writes on their way to its disk, kept while a
     /// session of it may still have one: one for every session of it.
     fn landing_of(&self, volume: &VolumeName) -> Arc<vhost::Landing> {
@@ -323,6 +349,8 @@ impl Blocks {
                 landing: Mutex::new(HashMap::new()),
                 generations: AtomicU64::new(started_numbering()),
                 changing: tokio::sync::Mutex::new(()),
+                sockets: Mutex::new(HashMap::new()),
+                let_gos: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -352,7 +380,13 @@ impl Blocks {
     }
 
     pub fn let_go(&self, volume: &VolumeName, why: LetGo) {
-        let attachment = locked(&self.inner.attached).remove(volume);
+        let attachment = {
+            let mut attached = locked(&self.inner.attached);
+            *locked(&self.inner.let_gos)
+                .entry(volume.clone())
+                .or_default() += 1;
+            attached.remove(volume)
+        };
         if let Some(attachment) = attachment {
             let (level, said) = why.said();
             match level {
@@ -393,6 +427,8 @@ impl Blocks {
         volume: VolumeName,
         block: BlockName,
     ) -> Result<u64, Refused> {
+        let let_gos = self.inner.let_gos(&volume);
+        let let_go_since = || self.inner.let_gos(&volume) != let_gos;
         let engine = self.inner.engine.clone();
         let warming = volume.clone();
         let disk = tokio::task::spawn_blocking(move || engine.warm(&warming))
@@ -403,7 +439,13 @@ impl Blocks {
                 EngineError::Unanswered(_) | EngineError::Stopped => Cause::Stopping.into(),
                 other => Cause::Engine(other).into(),
             })?;
+        #[cfg(feature = "testing")]
+        paused::reached(volume.as_str()).await;
         let _changing = self.inner.changing.lock().await;
+        if let_go_since() {
+            tracing::info!(%volume, %pid, "the volume was let go of here while the vmm's attach was under way: it is not served");
+            return Err(Refused::NoSuchVolume);
+        }
         let earlier = {
             let mut attached = locked(&self.inner.attached);
             match attached.get_mut(&volume) {
@@ -442,13 +484,18 @@ impl Blocks {
             return Err(Cause::LongPath(path.display().to_string()).into());
         }
         std::fs::create_dir_all(&self.inner.vhost).map_err(io)?;
-        match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(io(error));
+        let listener = {
+            let mut sockets = locked(&self.inner.sockets);
+            match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(io(error));
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        let listener = UnixListener::bind(&path).map_err(io)?;
+            let listener = UnixListener::bind(&path).map_err(io)?;
+            sockets.insert(volume.clone(), generation);
+            listener
+        };
         listener.set_nonblocking(true).map_err(io)?;
         let ending = Arc::new(Ending {
             stop: EventFd::new(EFD_NONBLOCK).map_err(io)?,
@@ -474,19 +521,33 @@ impl Blocks {
             .spawn(move || serving.run())
             .map_err(io)?;
         let watcher = watch(self.inner.clone(), volume.clone(), generation, process);
-        locked(&self.inner.attached).insert(
-            volume.clone(),
-            Attachment {
-                pid,
-                machine,
-                process: kept,
-                generation,
-                number: generation + 1,
-                ending,
-                thread: Some(thread),
-                watcher: Some(watcher),
-            },
-        );
+        let attachment = Attachment {
+            pid,
+            machine,
+            process: kept,
+            generation,
+            number: generation + 1,
+            ending,
+            thread: Some(thread),
+            watcher: Some(watcher),
+        };
+        let refused = {
+            let mut attached = locked(&self.inner.attached);
+            match let_go_since() {
+                true => Some(attachment),
+                false => {
+                    attached.insert(volume.clone(), attachment);
+                    None
+                }
+            }
+        };
+        if let Some(attachment) = refused {
+            tracing::info!(%volume, %pid, "the volume was let go of here while the vmm's attach was under way: what was begun for it ends, and it is not served");
+            tokio::task::spawn_blocking(move || attachment.end())
+                .await
+                .map_err(|_| Cause::Stopping)?;
+            return Err(Refused::NoSuchVolume);
+        }
         tracing::info!(%volume, %pid, attachment = generation + 1, "attached");
         self.inner
             .link
@@ -600,8 +661,31 @@ impl Serving {
                 }
             }
         }
-        if let Err(error) = std::fs::remove_file(&self.path) {
-            tracing::warn!(path = %self.path.display(), %error, "cannot remove a volume's socket");
+        #[cfg(feature = "testing")]
+        {
+            let pause = locked(&SOCKET_REMOVED_AFTER)
+                .as_ref()
+                .filter(|(volume, _)| volume == self.volume.as_str())
+                .map(|(_, pause)| *pause);
+            if let Some(pause) = pause {
+                std::thread::sleep(pause);
+            }
+        }
+        // Its own socket only: a later session of the volume may have bound
+        // another at the same path since this one was let go.
+        {
+            let mut sockets = locked(&self.inner.sockets);
+            match sockets.get(&self.volume) {
+                Some(bound) if *bound == self.generation => {
+                    if let Err(error) = std::fs::remove_file(&self.path) {
+                        tracing::warn!(path = %self.path.display(), %error, "cannot remove a volume's socket");
+                    }
+                    sockets.remove(&self.volume);
+                }
+                _ => {
+                    tracing::info!(volume = %self.volume, "a later session of the volume has its socket now: it is left as it is");
+                }
+            }
         }
         drop(self.inner.release(&self.volume, self.generation));
     }
@@ -752,6 +836,47 @@ impl crate::storage_server::Storage for Blocks {
             detached: volume.into(),
             superseded,
         }))
+    }
+}
+
+/// For a test: an attach of a volume named here waits, once its warm has
+/// ended and before it takes the attach lock, until the test lets it go on.
+#[cfg(feature = "testing")]
+pub mod paused {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use tokio::sync::Notify;
+
+    /// Notified when the attach has reached the pause; notify `go` to let
+    /// it go on.
+    #[derive(Default)]
+    pub struct Pause {
+        pub reached: Notify,
+        pub go: Notify,
+    }
+
+    static PAUSES: Mutex<Vec<(String, Arc<Pause>)>> = Mutex::new(Vec::new());
+
+    /// The next attach of `volume` pauses after its warm.
+    pub fn after_warm(volume: &str) -> Arc<Pause> {
+        let pause = Arc::new(Pause::default());
+        PAUSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((volume.to_owned(), Arc::clone(&pause)));
+        pause
+    }
+
+    pub(super) async fn reached(volume: &str) {
+        let pause = {
+            let mut pauses = PAUSES.lock().unwrap_or_else(PoisonError::into_inner);
+            let at = pauses.iter().position(|(paused, _)| paused == volume);
+            at.map(|at| pauses.remove(at).1)
+        };
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.go.notified().await;
+        }
     }
 }
 

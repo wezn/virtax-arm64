@@ -667,6 +667,10 @@ fn bare(value: &str) -> String {
     crate::up::sha256_hex(value)
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_tells_whether_it_runs_with_the_state_s_keys_without_telling_a_key() {
     let ours = state_with(&"c3".repeat(32), &"d4".repeat(32));
@@ -782,6 +786,10 @@ fn left(ran: bool, keys: Option<&str>) -> Vec<String> {
     crate::up::taken_off(&String::from_utf8_lossy(&output.stdout))
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_that_holds_only_a_first_run_s_control_node_is_told_what_to_take_off() {
     let all = [
@@ -1247,6 +1255,10 @@ fn each_host_is_asked_with_a_salt_of_its_own_fresh_for_each_run() {
     }
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn every_node_configuration_on_a_host_is_looked_at_whatever_node_it_is_made() {
     let ours = state_with(&"c3".repeat(32), &"d4".repeat(32));
@@ -1274,6 +1286,10 @@ fn every_node_configuration_on_a_host_is_looked_at_whatever_node_it_is_made() {
     assert_eq!(CONFIGURATIONS, "/etc/virtax/");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_with_the_state_s_keys_and_no_certificate_is_this_cluster() {
     let ours = state_with(&"c3".repeat(32), &"d4".repeat(32));

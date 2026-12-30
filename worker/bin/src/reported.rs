@@ -165,6 +165,14 @@ pub fn reporting(change: &Change) -> Reporting {
                 .map(|point| point.0.clone())
                 .unwrap_or_default(),
         }),
+        Change::Lost { volume, live, .. } => R::Lost(cluster::reported::Lost {
+            volume: volume.0.clone(),
+            live: live.0.clone(),
+        }),
+        Change::Found { volume, live, .. } => R::Found(cluster::reported::Found {
+            volume: volume.0.clone(),
+            live: live.0.clone(),
+        }),
         Change::Waiting { machine, why } => R::Waiting(cluster::reported::Waiting {
             machine: machine.0.clone(),
             why: why.clone(),
@@ -368,6 +376,7 @@ mod tests {
             point: "p1".into(),
             machine: "m1".into(),
             taken: crate::state::Taken {
+                of: None,
                 on: "worker-0".into(),
                 state: crate::state::Saved(Vec::new()),
                 memory: Vec::new(),
@@ -423,6 +432,7 @@ mod tests {
             point: "m.sleep".into(),
             machine: "m".into(),
             taken: crate::state::Taken {
+                of: None,
                 on: "worker-0".into(),
                 state: crate::state::Saved(Vec::new()),
                 memory: Vec::new(),

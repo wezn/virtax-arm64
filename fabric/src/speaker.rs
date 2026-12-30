@@ -347,6 +347,9 @@ pub struct Core<T, L, F> {
     gate: Gate,
     read_at: Option<Instant>,
     withheld: Option<Instant>,
+    /// The pairs of the cluster's networks on two routed networks whose
+    /// routes were passed over, said once each.
+    joined_said: BTreeSet<(Vni, Ipv4Net, Vni, Ipv4Net)>,
 }
 
 impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
@@ -387,6 +390,7 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
             record,
             gate,
             read_at: None,
+            joined_said: BTreeSet::new(),
         }
     }
 
@@ -476,7 +480,22 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
             self.read_at = Some(now);
         }
         self.reconciler.renew();
-        let wanted = self.rib.wanted(&self.record.networks());
+        let networks = self.record.networks();
+        let wanted = self.rib.wanted(&networks);
+        for (vni, range, other_vni, other_range) in self.rib.joined_own(&networks) {
+            if self
+                .joined_said
+                .insert((vni, range, other_vni, other_range))
+            {
+                tracing::info!(
+                    vni = vni.get(),
+                    %range,
+                    other_vni = other_vni.get(),
+                    %other_range,
+                    "a route of another network of the cluster, on another routed network, is passed over: the cluster's own networks do not reach each other through a joined routed network"
+                );
+            }
+        }
         let removing = self.gate.removing(now, self.rib.all_said());
         let applied = self
             .reconciler
@@ -509,7 +528,18 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
             }
             LinkEvent::Heard(heard) => {
                 if let Some(index) = self.index(link) {
+                    let told = self.rib.evpn_told(link);
                     self.rib.heard(link, index, heard);
+                    // Once a session's switch has told all of EVPN: what of
+                    // it no network takes in, by its commonest targets.
+                    if !told && self.rib.evpn_told(link) {
+                        let (count, commonest) = self.rib.unimported(link, &self.record.networks());
+                        let targets: Vec<String> = commonest
+                            .iter()
+                            .map(|(target, routes)| format!("{target} {routes}"))
+                            .collect();
+                        tracing::info!(%link, unimported = count, ?targets, "the switch has told all of EVPN: routes with a way that no network takes in, by their commonest targets");
+                    }
                 }
             }
             LinkEvent::Down(ended) => {
@@ -629,17 +659,18 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
                 held: self.up_since.get(link).map(Instant::elapsed),
             })
             .collect();
+        // Counted as the learned map is given it, over every network at once.
+        let wanted = self.rib.wanted(&self.record.networks());
         let connected = self
             .record
             .networks
             .values()
             .map(|(_, connected)| {
-                let network = Network {
-                    vni: connected.vni,
-                    import: connected.import.clone(),
-                    range: connected.range,
-                };
-                let learned = self.rib.wanted(&[network]).learned.len();
+                let learned = wanted
+                    .learned
+                    .keys()
+                    .filter(|(vni, _)| *vni == connected.vni)
+                    .count();
                 let announced = if connected.nets.is_empty() {
                     0
                 } else {

@@ -74,6 +74,7 @@ fn the_build_before_reads_a_size_said_with_a_build_as_the_build_alone() {
             cpus: 8,
             memory_total: 32 << 30,
         }),
+        of_itself: false,
     }));
     let read = ChangeBefore::decode(said.as_slice()).expect("it reads");
     assert_eq!(

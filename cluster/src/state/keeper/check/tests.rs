@@ -207,3 +207,45 @@ fn a_store_that_holds_nothing_is_not_checked() {
         Checked::Empty
     );
 }
+
+/// A machine of two memory regions, as one whose memory was grown while it
+/// ran: the second region's record leaves its ordinal to its key, and the
+/// check reads it back as a load does, so three whole cycles find nothing
+/// different and write nothing again.
+#[test]
+fn a_machine_s_second_region_is_found_as_it_was_kept() {
+    use super::super::super::{Region, Regions};
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut keeper = Keeper::open(&dir.path().join("state")).expect("a store");
+    let mut state = State::from(proto::State {
+        rules: 5,
+        ..Default::default()
+    });
+    let Ok(()) = state.put_many::<Regions>([0u64, 1].map(|ordinal| Region {
+        ordinal,
+        region: proto::MachineRegion {
+            machine: String::from("m1"),
+            at: ordinal << 30,
+            size: 1 << 30,
+            layers: Vec::new(),
+        },
+    }));
+    let touched = state.take_touched();
+    keeper.keep(&at(1), &touched, &state).expect("kept");
+    let mut regions = 0;
+    for _ in 0..3 * cycle(8, 2) {
+        match keeper.check_rows(&at(1), &state, 8).expect("checked") {
+            Checked::Part(part) => {
+                assert!(part.differing.is_empty(), "nothing differs: {part:?}");
+                if part.field == Regions::FIELD {
+                    regions += part.stored;
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(
+        regions >= 3 * 2,
+        "the regions are checked each cycle: {regions}"
+    );
+}

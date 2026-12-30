@@ -50,6 +50,9 @@ pub mod storage {
     pub const LOCAL_TOTAL: &str = "virtax.storage.local.total";
     pub const LOCAL_FREE: &str = "virtax.storage.local.free";
     pub const LOCAL_TIGHT: &str = "virtax.storage.local.tight";
+    /// The bytes of packed assets the storage server keeps for the points
+    /// taken on them.
+    pub const PACKED_ASSETS: &str = "virtax.storage.packed.assets";
     pub const CACHE_EVICTED_BYTES: &str = "virtax.storage.cache.evicted.bytes";
     /// Fetched chunks handed to their readers and not kept on the worker's
     /// disk, for the memory waiting to be kept was at its bound.

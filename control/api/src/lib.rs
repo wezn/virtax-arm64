@@ -39,6 +39,10 @@ pub mod disk {
 
 pub const PORT: u16 = 7400;
 
+/// How long a pairing waits to be approved, and so how long a wait on it
+/// may be held.
+pub const PAIRING_LASTS: std::time::Duration = std::time::Duration::from_secs(600);
+
 pub const METHODS: &[(&str, &[&str])] = include!(concat!(env!("OUT_DIR"), "/methods.rs"));
 
 pub mod proof {

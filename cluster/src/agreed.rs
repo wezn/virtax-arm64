@@ -11,8 +11,8 @@ use prost::Message;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::watch;
 
-use crate::Agreed;
 use crate::sizes::LARGEST_CHANGE;
+use crate::{Agreed, Position};
 
 /// The most changes held for followers.
 pub(crate) const MOST_CHANGES: usize = 4096;
@@ -83,6 +83,10 @@ impl Held {
 pub struct Sender {
     held: Arc<Mutex<Held>>,
     told: watch::Sender<u64>,
+    /// How far in the record every change applied is told, whatever kind of
+    /// entry ends there: an entry that is no change (an election's, or a
+    /// membership's) moves it on with none told for it.
+    through: watch::Sender<Position>,
 }
 
 /// The node is gone: said under the lock, after every change it told, and
@@ -112,7 +116,24 @@ impl Sender {
                 closed: false,
             })),
             told: watch::Sender::new(0),
+            through: watch::Sender::new(Position(0)),
         }
+    }
+
+    /// Says every change applied up to `at` is told; never moves back.
+    pub fn reached(&self, at: Position) {
+        self.through.send_if_modified(|through| {
+            let further = at > *through;
+            if further {
+                *through = at;
+            }
+            further
+        });
+    }
+
+    /// Follows how far in the record every change applied is told.
+    pub fn through(&self) -> watch::Receiver<Position> {
+        self.through.subscribe()
     }
 
     /// Tells `agreed` to every follower; with none, nothing is held.

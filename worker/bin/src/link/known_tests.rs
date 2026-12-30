@@ -69,6 +69,7 @@ async fn what_the_cluster_shows_already_is_not_reported_again_when_it_is_told_ag
                     live: Some("dsk_a.2".into()),
                     open: Some("worker-0".into()),
                     held: None,
+                    lost: None,
                     left: None,
                 },
             );

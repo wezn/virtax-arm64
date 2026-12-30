@@ -68,6 +68,8 @@ fn on_vsock(listener: RawFd) -> io::Result<bool> {
 /// and `None` is answered; the first such connection is told, the rest
 /// only counted, so that a loop inside the machine floods no log.
 fn accepted(listener: RawFd, vsock: bool) -> io::Result<Option<RawFd>> {
+    #[cfg(test)]
+    ACCEPTS.fetch_add(1, Ordering::Relaxed);
     if !vsock {
         // SAFETY: accept4 on the open listening socket, with no address wanted.
         let accepted = unsafe {
@@ -113,6 +115,35 @@ fn accepted(listener: RawFd, vsock: bool) -> io::Result<Option<RawFd>> {
     Ok(None)
 }
 
+/// How long init waits before it takes the next connection when it is out
+/// of files.
+const OUT_OF_FILES_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How often init says it is out of files, at most.
+const OUT_OF_FILES_SAID_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn out_of_files(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+}
+
+/// Whether it is time to say again that init is out of files.
+fn said_out_of_files() -> bool {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    let due = last.is_none_or(|last| now.duration_since(last) >= OUT_OF_FILES_SAID_EVERY);
+    if due {
+        *last = Some(now);
+    }
+    due
+}
+
+/// How often the loop has asked for a connection, for a test.
+#[cfg(test)]
+pub(crate) static ACCEPTS: AtomicU64 = AtomicU64::new(0);
+
 pub fn incoming(listener: RawFd) -> io::Result<ReceiverStream<io::Result<UnixStream>>> {
     let vsock = on_vsock(listener)?;
     nonblocking(listener)?;
@@ -133,6 +164,14 @@ pub fn incoming(listener: RawFd) -> io::Result<ReceiverStream<io::Result<UnixStr
                 Err(error) => {
                     match error.kind() {
                         io::ErrorKind::WouldBlock => ready.clear_ready(),
+                        _ if out_of_files(&error) => {
+                            // Out of files: what frees one comes later, so
+                            // init waits a moment, and says so at intervals.
+                            if said_out_of_files() {
+                                tracing::warn!(%error, "init is out of files: it takes no connection for now and tries again");
+                            }
+                            tokio::time::sleep(OUT_OF_FILES_WAIT).await;
+                        }
                         _ => tracing::warn!(%error, "cannot accept a connection"),
                     }
                     continue;
@@ -185,9 +224,19 @@ pub async fn read_exact<T: AsRawFd>(from: &AsyncFd<T>, buffer: &mut [u8]) -> io:
 }
 
 pub async fn write_all<T: AsRawFd>(to: &AsyncFd<T>, bytes: &[u8]) -> io::Result<()> {
+    write_counting(to, bytes, &std::sync::atomic::AtomicU64::new(0)).await
+}
+
+/// Writes all of `bytes`, adding to `counted` what each write took, so that
+/// a write cut half way has counted what reached `to`, and no more.
+pub async fn write_counting<T: AsRawFd>(
+    to: &AsyncFd<T>,
+    bytes: &[u8],
+    counted: &std::sync::atomic::AtomicU64,
+) -> io::Result<()> {
     let mut sent = 0;
     while let Some(rest) = bytes.get(sent..).filter(|rest| !rest.is_empty()) {
-        sent += to
+        let written = to
             .async_io(Interest::WRITABLE, |inner| {
                 // SAFETY: writing from a buffer that lives across the call.
                 let written =
@@ -195,6 +244,8 @@ pub async fn write_all<T: AsRawFd>(to: &AsyncFd<T>, bytes: &[u8]) -> io::Result<
                 usize::try_from(written).map_err(|_| io::Error::last_os_error())
             })
             .await?;
+        sent += written;
+        counted.fetch_add(written as u64, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(())
 }

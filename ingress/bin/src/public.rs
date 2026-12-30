@@ -154,6 +154,7 @@ pub fn settings(
     pins: PathBuf,
     answered_from: &[String],
     largest_segments: &[(String, u16)],
+    single_node_ingress: bool,
 ) -> Result<Settings, Unopened> {
     let this: Ipv4Addr = this.parse().map_err(|_| Unopened::NotV4(this.to_owned()))?;
     let mut v4 = Vec::with_capacity(answered_from.len());
@@ -181,6 +182,8 @@ pub fn settings(
         largest_segments: segments,
         endpoint: None,
         single_node: None,
+        owners: None,
+        single_node_ingress,
     })
 }
 
@@ -290,7 +293,15 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
             })
         })
         .collect();
+    // Every address a machine of the view holds, routed or not.
+    let held = view
+        .machines
+        .iter()
+        .flat_map(|machine| machine.nets.iter())
+        .filter_map(|net| v4(net.address?))
+        .collect();
     Routes {
+        held,
         nets,
         hosts,
         services: Vec::new(),
@@ -312,13 +323,32 @@ pub fn serve(
     mut learned: Learned,
     stop: CancellationToken,
 ) -> Result<std::thread::JoinHandle<()>, Unopened> {
+    let carded = !settings.edges.is_empty();
+    if !carded {
+        tracing::info!(
+            "this node is given no edge card: it reaches the machines it serves over the cluster's network, and carries no public port"
+        );
+    }
     let mut network = virtax_network::Network::open(settings)?;
+    let mut uncarried_said = false;
     let mut single_node = single_node.map(|pins| SingleNodeSet { pins, ports: None });
     let runtime = tokio::runtime::Handle::current();
     Ok(std::thread::spawn(move || {
         loop {
             let view = learned.borrow_and_update().clone();
-            let routes = routes(&view, &node, dns);
+            let mut routes = routes(&view, &node, dns);
+            // With no edge card a public port arrives nowhere: its routes are
+            // left out, said once, and the machines are reached all the same.
+            if !carded && !routes.public.is_empty() {
+                if !uncarried_said {
+                    tracing::warn!(
+                        public = routes.public.len(),
+                        "this node holds public ports but is given no edge card: they arrive nowhere until it is given one (edge in the cluster file)"
+                    );
+                    uncarried_said = true;
+                }
+                routes.public.clear();
+            }
             // Until this node has heard the cluster at all its view is empty:
             // the set the host keeps from an earlier run is left as it is,
             // not emptied and filled again.
@@ -425,6 +455,7 @@ mod tests {
             pins.clone(),
             &[],
             &[],
+            false,
         )
         .unwrap();
         assert_eq!(settings.pins, pins);
@@ -448,6 +479,7 @@ mod tests {
                 PathBuf::from("/sys/fs/bpf/virtax-ingress"),
                 &[],
                 &[],
+                false,
             )
             .unwrap();
             assert_eq!(settings.gateway, gateway, "{addresses}");
@@ -737,6 +769,7 @@ mod tests {
             PathBuf::from(virtax_network::PIN_DIRECTORY),
             &[],
             &[],
+            false,
         )
         .unwrap();
         assert_eq!(

@@ -56,6 +56,36 @@ pub struct NoRoom {
     pub laid: Bytes,
 }
 
+/// The module refuses to put pages away into a file on a file system that
+/// keeps its files in memory (tmpfs, ramfs, hugetlbfs, or an overlayfs whose
+/// file is on one): nothing put away into it would ever leave memory. It
+/// tells them by their superblock only, so a file system the kernel shows as
+/// on a disk is taken as one, even where that disk is memory itself (a loop
+/// device over a file on tmpfs, a brd ram disk, zram).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the host module refuses to put memory away into {}: its file system (tmpfs, ramfs or hugetlbfs) keeps its files in memory, so nothing put away into it would ever leave memory; it must be on the worker's disk", file.as_path().display())]
+pub struct InMemory {
+    pub file: HostFile,
+}
+
+/// The module refuses a keep under two pages: one touch may take two (a page
+/// brought back and the copy a write makes of it), and under that no putting
+/// away ever makes room for it, so every fault would wait for ever.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the host module refuses a keep of {} bytes: one touch of a machine's memory may take two pages ({} bytes), so a keep under that would leave every fault waiting for room for ever", keep.0, 2 * crate::PAGE)]
+pub struct KeepTooSmall {
+    pub keep: Bytes,
+}
+
+/// Why the module did not take an order to put pages away.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PutAwayFailure {
+    #[error(transparent)]
+    InMemory(#[from] InMemory),
+    #[error(transparent)]
+    KeepTooSmall(#[from] KeepTooSmall),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("no such memory")]
 pub struct NoSuchMemory {

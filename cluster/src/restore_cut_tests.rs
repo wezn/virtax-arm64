@@ -67,6 +67,7 @@ async fn a_state_whose_sender_goes_halfway_is_given_up_and_a_later_send_goes_thr
             text: Some(String::from("virtax-lic1_rows")),
         }),
         crate::proto::change::Change::RaiseRules(crate::proto::RaiseRules {
+            controls: Vec::new(),
             to: 5,
             judged: Vec::new(),
         }),

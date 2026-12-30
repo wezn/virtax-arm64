@@ -70,6 +70,8 @@ pub fn unpack_for(
         credentials,
         &reach.told(),
         architecture,
+        into,
+        crate::go::STALL,
         &mut tar,
     ) {
         go::Outcome::Done { text, .. } => text,
@@ -94,7 +96,20 @@ pub fn unpack_for(
 }
 
 /// Puts the entries of the tar archive `tar` into `into`, as [`unpack`] says.
+/// A failure is said by the number of the entry it came at (the first is 1)
+/// and its kind, never by an entry's name, which the image chose.
 pub fn unpack_tar(tar: impl Read, into: &Path) -> io::Result<u64> {
+    let mut at = 0;
+    unpack_entries(tar, into, &mut at).map_err(|error| {
+        let kind = error.kind();
+        io::Error::new(
+            kind,
+            format!("the image's entry {at} cannot be unpacked: {kind}"),
+        )
+    })
+}
+
+fn unpack_entries(tar: impl Read, into: &Path, at: &mut u64) -> io::Result<u64> {
     let mut archive = Archive::new(tar);
     archive.set_preserve_permissions(false);
     archive.set_preserve_ownerships(false);
@@ -102,6 +117,7 @@ pub fn unpack_tar(tar: impl Read, into: &Path) -> io::Result<u64> {
     archive.set_overwrite(true);
     let mut entries = 0;
     for entry in archive.entries()? {
+        *at += 1;
         let mut entry = entry?;
         let kind = entry.header().entry_type();
         match kind {
@@ -188,6 +204,22 @@ mod tests {
         header.set_size(4);
         header.set_cksum();
         (header, b"evil".to_vec())
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_unpacked_is_said_by_its_number_never_by_its_name() {
+        let into = tempfile::tempdir().unwrap();
+        let tar = archive(vec![
+            entry(EntryType::Regular, "a", 0o644, b"a file"),
+            entry(EntryType::Regular, "a/SECRET-NAME", 0o644, b"under a file"),
+        ]);
+        let error = unpack_tar(tar.as_slice(), into.path()).expect_err("no file goes under a file");
+        let said = format!("{error} {error:?}");
+        assert!(!said.contains("SECRET"), "{said}");
+        assert!(
+            said.contains("the image's entry 2 cannot be unpacked"),
+            "{said}"
+        );
     }
 
     #[test]

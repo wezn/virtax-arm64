@@ -19,16 +19,35 @@ if [ -z "$over" ] && [ "$bytes" -gt "$limit" ]; then
     exit 2
 fi
 
-case "$host" in
-    worker-0) host_id=9927973b-576a-4b2a-a9dc-46476fbd21e1 ;;
-    worker-1) host_id=419f308a-1a1b-424a-87bd-fec269a259ca ;;
-    *) echo "no host id is known for $host" >&2; exit 2 ;;
-esac
-paths=$(for last in $(seq 180 195); do printf '10.248.213.%s:4420,' "$last"; done)
+# The host's id is the installation's: it comes from the environment.
+host_id=${VIRTAX_TRY_HOST_ID:-}
+if [ -z "$host_id" ]; then
+    echo "set VIRTAX_TRY_HOST_ID to the host id of $host, as its storage server's configuration says" >&2
+    exit 2
+fi
+# What reaches the pool comes from the environment: none of a pool is named
+# here. A run without it says what to set and does nothing.
+for name in VIRTAX_TRY_POOL_ADDR VIRTAX_TRY_POOL_SUBSYSTEM VIRTAX_TRY_POOL_HOST_NQN; do
+    if [ -z "${!name:-}" ]; then
+        echo "set VIRTAX_TRY_POOL_ADDR (the pool's first address), VIRTAX_TRY_POOL_SUBSYSTEM and VIRTAX_TRY_POOL_HOST_NQN: $name is not set" >&2
+        exit 2
+    fi
+done
+pool_first=${VIRTAX_TRY_POOL_ADDR%.*}
+pool_last=${VIRTAX_TRY_POOL_ADDR##*.}
+if ! [[ "$pool_last" =~ ^[0-9]+$ ]] || [ "$pool_last" -gt 240 ]; then
+    echo "VIRTAX_TRY_POOL_ADDR is not an IPv4 address with 15 more after it" >&2
+    exit 2
+fi
+paths=$(for last in $(seq "$pool_last" $((pool_last + 15))); do printf '%s.%s:4420,' "$pool_first" "$last"; done)
 paths=${paths%,}
-subsystem=nqn.2024-08.com.vastdata:67d8742a-30d3-5c08-80df-405e43fae9a3:storage-test-32715:storage-test-32715-block
-host_nqn=nqn.2014-08.sh.latitude:id:sv-ogXka9ZxM0JdB
-storage_2=91cfa70d-b9f2-45d5-8c87-26d8c80e4e54
+subsystem=$VIRTAX_TRY_POOL_SUBSYSTEM
+host_nqn=$VIRTAX_TRY_POOL_HOST_NQN
+if [ -z "${VIRTAX_TRY_POOL_NGUID:-}" ]; then
+    echo "set VIRTAX_TRY_POOL_NGUID to the NGUID of the pool's volume this writes to" >&2
+    exit 2
+fi
+storage_2=$VIRTAX_TRY_POOL_NGUID
 from=$((192 << 30))
 until=$((320 << 30))
 work=/var/tmp/virtax-server-on-pool

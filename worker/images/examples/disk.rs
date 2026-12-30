@@ -23,6 +23,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 &digest,
                 None,
                 &Reach::Public(Public::default()),
+                path.parent().unwrap_or(&path),
                 &mut file,
             )?;
             println!("{:?}", converted.says);

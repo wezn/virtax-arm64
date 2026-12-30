@@ -484,6 +484,8 @@ message NoSuchNode {
 
 message NotDrained {
   string node = 1;
+  // From rules 14: the disks the worker still holds and has not let go.
+  repeated string disks = 2;
 }
 
 message NotWorker {
@@ -825,6 +827,9 @@ message RaiseRules {
   // A raise to the eleventh rules: what the proposing node found of each
   // certificate made elsewhere, as for a set of its secrets.
   repeated CertificateJudged judged = 2;
+  // A raise to the fifteenth rules: the control nodes its leader's
+  // configuration names.
+  repeated string controls = 3;
 }
 
 message Built {
@@ -833,6 +838,10 @@ message Built {
   Applies applies = 3;
   // From rules 6: how large the node's host is, as it says it.
   optional Sized size = 4;
+  // From rules 15: told by a control node of itself. A member's build, told
+  // by the leader, never carries it; a Built without it for a name that is
+  // no member is noted and changes nothing.
+  bool of_itself = 5;
 }
 
 // How large a node's host is: its processors and its memory.
@@ -901,6 +910,9 @@ message Capacity {
   // as given, and one not given is cleared.
   bool put_away_told = 16;
   bool disk_told = 17;
+  // From rules 14, of a worker that puts memory away: what it lets its
+  // machines hold. Recorded as given; absent leaves it as it is.
+  optional uint64 memory_kept = 18;
 }
 
 message PoolSeen {

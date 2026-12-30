@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""The nightly's depth stage: every way a chain of layers under a machine grows, run past the most a region may have
+(64 layers), each step bounded, so that a way that sticks says at which generation and why, and the stage goes on.
+
+    depth --out DIR --budget SECONDS --run RUN
+    depth --cleanup --run RUN
+
+The ways, side by side, each with machines of its own (alpine, 256 MiB, one processor), GENERATIONS deep (80):
+  points     a line of points: a machine started from a point, captured, the next started from that point, the old
+             machine and the older point removed, so that only the newest parent point stays
+  disk       the same line with a disk beside the boot disk, written between captures (4 MiB a generation); the last
+             machine's disk reads back what the last generation wrote
+  captures   one machine captured again and again, its newest three points kept; then a machine from the oldest kept
+             point has what was written at that capture
+  hibernate  one machine hibernated and woken again and again, written to between
+  moves      one machine moved between the two workers again and again; said and not run with one worker
+After each way at depth, its last machine is moved (with two workers), hibernated and woken, and captured, each within
+the bound. A step that does not go through within STEP seconds (120) ends its way: its check says the generation and
+the worker's waiting reason, and the stage goes on with the other ways; no step waits longer.
+
+Checks: one per way, and one for what goes through after it. Figures: for each way the time of its steps at
+generations 1, 16, 32, 48, 64 and 80 (depth_WAY_STEP_s_gN), and how deep it went (depth_WAY_generations).
+NIGHTLY_DEPTH_GENERATIONS gives fewer generations, for a try.
+"""
+
+import json
+import os
+import shlex
+import threading
+import time
+
+import nightly
+
+IMAGE = "docker.io/library/alpine:3.21"
+MEMORY = os.environ.get("NIGHTLY_DEPTH_MEMORY", "256M")
+GENERATIONS = int(os.environ.get("NIGHTLY_DEPTH_GENERATIONS", "80"))
+STEP = 120
+FIGURED = (1, 16, 32, 48, 64, 80)
+KEPT_POINTS = 3
+# The longest a removal of a machine takes: its stop, then its removal.
+REMOVAL = 2 * STEP + 60
+WRITTEN_MIB = 4
+# Inside a machine of the disk way: /data is its own disk, not a directory of the boot disk's.
+OWN_DISK = ("[ \"$(stat -c %d /data)\" != \"$(stat -c %d /)\" ] || "
+            "{ echo '/data is not a disk of its own'; exit 1; };")
+
+
+class Stuck(Exception):
+    """A step did not go through within its bound: the way ends there. IDENT is what the step made, when it made
+    something (the point a capture that sticks made), to say what it waits on."""
+
+    def __init__(self, said, ident=None):
+        super().__init__(said)
+        self.ident = ident
+
+
+def said(error):
+    """What ERROR says: a step's own words for a Stuck, its kind and words for anything else."""
+    return str(error) if isinstance(error, Stuck) else f"{type(error).__name__}: {error}"
+
+
+def after_check(way):
+    """The name of the check of what goes through after WAY at depth."""
+    return f"after {way} at depth: a move, a hibernation and a capture go through"
+
+
+class Depth:
+    def __init__(self, stage):
+        self.stage = stage
+        self.counter = 0
+        self.lock = threading.Lock()
+        self.logs = {worker: nightly.worker_log(worker) for worker in nightly.WORKERS}
+        # The disks of each machine the stage made, forgotten with it when it is removed with them.
+        self.disks = {}
+
+    def room(self, seconds):
+        """Stuck unless the stage has SECONDS left, the most the step about to begin can take."""
+        if self.stage.left() < seconds:
+            raise Stuck(f"the stage's budget has not the {seconds} s the next step may take")
+
+    def name(self, what):
+        with self.lock:
+            self.counter += 1
+            return f"nightly-{self.stage.run}-depth-{what}-{self.counter}"
+
+    # vx, on ctl-0: a call and the shell test that says it went through, timed on the control host.
+    def through(self, call, until, kind=None, timeout=STEP):
+        """vx CALL, then UNTIL (a shell test, $V is vx and $id the id in CALL's answer) again and again until it
+        holds: (answer, seconds from the call until UNTIL held). Stuck when it does not hold within TIMEOUT."""
+        self.room(timeout + 120)
+        words = " ".join(shlex.quote(str(word)) for word in call)
+        script = (
+            f"source ~/virtax-env; V={shlex.quote(self.stage.vx_path)}; b=$(date +%s.%N); end=$((SECONDS + {timeout})); "
+            f"out=$(timeout {timeout} $V --json {words}); rc=$?; printf '%s\\n' \"$out\"; "
+            f"[ $rc -ne 124 ] || {{ echo 'nightly-clock timeout' >&2; exit 124; }}; [ $rc -eq 0 ] || exit $rc; "
+            f"id=$(printf '%s' \"$out\" | jq -r '.id // empty'); "
+            f"export V id; "
+            f"until left=$((end - SECONDS)); [ $left -gt 0 ] && timeout $left bash -c {shlex.quote(until)} >/dev/null 2>&1; do "
+            f"[ $SECONDS -lt $end ] || {{ echo 'nightly-clock timeout' >&2; exit 124; }}; sleep 0.1; done; "
+            f"echo \"nightly-clock $b $(date +%s.%N)\" >&2"
+        )
+        status, out, err = nightly.ssh(nightly.CONTROL, script, timeout=timeout + 120)
+        try:
+            answer = json.loads(out) if out.strip() else {}
+        except ValueError:
+            answer = {}
+        if kind and isinstance(answer, dict) and answer.get("id"):
+            self.stage.keep(kind, answer["id"])
+        clock = [line for line in err.splitlines() if line.startswith("nightly-clock ")]
+        ident = answer.get("id") if isinstance(answer, dict) else None
+        if status == 124:
+            raise Stuck(f"vx {' '.join(map(str, call[:2]))} did not go through within {timeout} s", ident)
+        if status != 0 or not clock or len(clock[-1].split()) != 3:
+            raise Stuck(f"vx {' '.join(map(str, call[:2]))}: {' '.join((out + ' ' + err).split())[:300]}", ident)
+        _, began, ended = clock[-1].split()
+        return answer, float(ended) - float(began)
+
+    def must(self, *args, timeout=STEP):
+        self.room(timeout + 60)
+        ok, answer, _ = self.stage.vx(*args, timeout=timeout + 60)
+        if not ok:
+            raise Stuck(f"vx {' '.join(map(str, args[:3]))}: {answer}")
+        return answer
+
+    def inside(self, machine, script):
+        self.room(120)
+        ok, out, err = self.stage.inside(machine, script, timeout=60)
+        if not ok:
+            raise Stuck(f"sh in {machine}: {err or out}")
+        return out.strip()
+
+    @staticmethod
+    def answering(machine="$id"):
+        return f"$V machine exec {machine} --no-terminal -- true"
+
+    # What the worker says of a machine that sticks.
+    def why(self, machine, point=None):
+        """The worker's waiting reason for MACHINE: what the machine waits for (vx machine get's "Waiting for"),
+        what its point's disks wait on, and the last line of its worker's log about its layers or what it waits
+        for."""
+        said = []
+        if point:
+            ok, answer, _ = self.stage.vx("point", "get", point, timeout=60)
+            if ok and isinstance(answer, dict):
+                said += [f"{disk.get('name')}: {disk['waiting']}" for disk in answer.get("disks", [])
+                         if isinstance(disk, dict) and disk.get("waiting")]
+        ok, answer, _ = self.stage.vx("machine", "get", machine, timeout=60)
+        on = answer.get("on") if ok and isinstance(answer, dict) else None
+        if ok and isinstance(answer, dict):
+            if answer.get("waiting"):
+                said.insert(0, f"waiting for: {answer['waiting']}")
+            said.append(f"phase {answer.get('phase')} on {on}")
+        path = self.logs.get(on)
+        if path:
+            size = nightly.log_size(on, path) or 0
+            lines = nightly.log_lines(on, path, max(0, size - (8 << 20)), machine,
+                                      holding=("layers", "wait", "cannot"))
+            if lines:
+                said.append(f"{on} says: {lines[-1][-400:]}")
+        return "; ".join(said) or "the worker says nothing of it"
+
+    # Steps.
+    def disk_of_image(self):
+        answer, _ = self.through(["disk", "from-image", IMAGE, "--name", self.name("disk"), "--label",
+                                  self.stage.label], "$V disk wait $id", "disk", timeout=300)
+        return answer["id"]
+
+    def empty_disk(self, size="64M"):
+        answer, _ = self.through(["disk", "create", size, "--name", self.name("data"), "--label", self.stage.label],
+                                 "$V disk wait $id", "disk", timeout=300)
+        return answer["id"]
+
+    def machine(self, disk, *extra):
+        answer, _ = self.through(["machine", "create", disk, "--name", self.name("machine"), "--label",
+                                  self.stage.label, "--memory", MEMORY, *extra, "--", "sleep", "infinity"],
+                                 self.answering(), "machine", timeout=300)
+        self.disks[answer["id"]] = [disk, *(block.split("=", 1)[1].split(":", 1)[0] for block in extra[1::2])]
+        return answer["id"]
+
+    def capture(self, machine):
+        """A point of MACHINE, ready: (its id, seconds)."""
+        answer, seconds = self.through(["machine", "capture", machine, "--name", self.name("point"), "--label",
+                                        self.stage.label], "$V point wait $id", "point")
+        return answer["id"], seconds
+
+    def disks_of(self, point):
+        """{name: disk} of POINT's disks."""
+        answer = self.must("point", "get", point)
+        return {disk["name"]: disk["disk"] for disk in answer.get("disks", []) if disk.get("name")}
+
+    def copy(self, disk):
+        answer, _ = self.through(["disk", "copy", disk, "--name", self.name("copy"), "--label", self.stage.label],
+                                 "$V disk wait $id", "disk")
+        return answer["id"]
+
+    def start_from(self, point, data_path="/data"):
+        """A machine from POINT, on copies of its disks: (its id, seconds from the create until it answers)."""
+        disks = self.disks_of(point)
+        boot = self.copy(disks["boot"])
+        copies, extra = [boot], []
+        for name, disk in disks.items():
+            if name != "boot":
+                copies.append(self.copy(disk))
+                extra += ["--block", f"{name}={copies[-1]}" + (f":{data_path}" if data_path else "")]
+        answer, seconds = self.through(["machine", "create", boot, "--point", point, "--name", self.name("machine"),
+                                        "--label", self.stage.label, *extra], self.answering(), "machine")
+        self.disks[answer["id"]] = copies
+        return answer["id"], seconds
+
+    def gone(self, machine):
+        """MACHINE stopped and removed with all its disks, which are then not removed again at the stage's end."""
+        self.room(REMOVAL)
+        self.stage.vx("machine", "stop", machine, "--force", "--wait", timeout=STEP + 60, as_json=False)
+        ok, said, _ = self.stage.vx("machine", "remove", machine, "--disks", "all", timeout=STEP, as_json=False)
+        if ok or "no such" in said.lower():
+            self.stage.forget("machine", machine)
+            for disk in self.disks.pop(machine, []):
+                self.stage.forget("disk", disk)
+        return ok
+
+    def point_gone(self, point):
+        if point:
+            self.room(STEP + 60)
+        if point and self.stage.remove("point", point, patience=STEP):
+            return True
+        return False
+
+    def hibernate_wake(self, machine):
+        """(seconds to hibernate, seconds from the wake until it answers)."""
+        _, slept = self.through(["machine", "hibernate", machine, "--wait"], "true", timeout=STEP)
+        _, woke = self.through(["machine", "wake", machine], self.answering(machine), timeout=STEP)
+        return slept, woke
+
+    def move(self, machine):
+        """Seconds to move MACHINE to the other worker, and whether it is there."""
+        before = self.must("machine", "get", machine).get("on")
+        _, seconds = self.through(["machine", "move", machine, "--wait"], self.answering(machine), timeout=STEP)
+        after = self.must("machine", "get", machine).get("on")
+        if before == after:
+            raise Stuck(f"the move left it on {before}")
+        return seconds
+
+    def figure(self, way, step, generation, seconds):
+        if generation in FIGURED:
+            self.stage.figure(f"depth_{way}_{step}_s_g{generation}", round(seconds, 3), "s", "lower")
+
+    # The ways. Each returns (its last machine, the generation it reached, why it stuck or None).
+    def way_points(self, way="points", data=False):
+        machine, parent, reached = None, None, 0
+        try:
+            boot = self.disk_of_image()
+            extra = ["--block", f"data={self.empty_disk()}:/data"] if data else []
+            machine = self.machine(boot, *extra)
+            written = None
+            for generation in range(1, GENERATIONS + 1):
+                if data:
+                    # The generation before's file goes: the disk holds one generation's writing at a time.
+                    written = self.inside(machine, f"set -e; {OWN_DISK} rm -f /data/g{generation - 1}; dd if=/dev/urandom "
+                                                   f"of=/data/g{generation} bs=1M count={WRITTEN_MIB} 2>/dev/null || "
+                                                   f"{{ df -h /data; exit 1; }}; echo {generation} > /data/last; sync; "
+                                                   f"sha256sum /data/g{generation} | cut -d' ' -f1")
+                point, captured = self.capture(machine)
+                self.figure(way, "capture", generation, captured)
+                started, seconds = self.start_from(point)
+                self.figure(way, "start", generation, seconds)
+                self.gone(machine)
+                self.point_gone(parent)
+                machine, parent, reached = started, point, generation
+            if data:
+                last = self.inside(machine, f"set -e; {OWN_DISK} cat /data/last; "
+                                            "sha256sum /data/g$(cat /data/last) | cut -d' ' -f1")
+                if last.split() != [str(reached), written]:
+                    return machine, reached, f"the disk reads {last.split()} after {reached}, not {reached} {written}"
+            return machine, reached, None
+        except Exception as stuck:  # noqa: BLE001: whatever ends a way is its check's
+            return machine, reached, f"at generation {reached + 1}: {said(stuck)}; {self.why(machine, getattr(stuck, 'ident', None)) if machine else ''}"
+
+    def way_disk(self):
+        return self.way_points("disk", data=True)
+
+    def way_captures(self):
+        machine, reached, kept = None, 0, []
+        try:
+            machine = self.machine(self.disk_of_image())
+            for generation in range(1, GENERATIONS + 1):
+                self.inside(machine, f"echo {generation} > /root/at && sync")
+                point, captured = self.capture(machine)
+                self.figure("captures", "capture", generation, captured)
+                kept.append((generation, point))
+                while len(kept) > KEPT_POINTS:
+                    self.point_gone(kept.pop(0)[1])
+                reached = generation
+            oldest, point = kept[0]
+            started, seconds = self.start_from(point)
+            self.figure("captures", "start", reached, seconds)
+            at = self.inside(started, "cat /root/at")
+            self.gone(started)
+            if at != str(oldest):
+                return machine, reached, f"the machine from capture {oldest} has /root/at {at!r}"
+            return machine, reached, None
+        except Exception as stuck:  # noqa: BLE001: whatever ends a way is its check's
+            return machine, reached, f"at capture {reached + 1}: {said(stuck)}; {self.why(machine, getattr(stuck, 'ident', None)) if machine else ''}"
+
+    def way_hibernate(self):
+        machine, reached = None, 0
+        try:
+            machine = self.machine(self.disk_of_image())
+            for generation in range(1, GENERATIONS + 1):
+                self.inside(machine, f"echo {generation} > /root/at && sync")
+                slept, woke = self.hibernate_wake(machine)
+                self.figure("hibernate", "hibernate", generation, slept)
+                self.figure("hibernate", "wake", generation, woke)
+                at = self.inside(machine, "cat /root/at")
+                if at != str(generation):
+                    return machine, generation, f"woken after hibernation {generation}, it has /root/at {at!r}"
+                reached = generation
+            return machine, reached, None
+        except Exception as stuck:  # noqa: BLE001: whatever ends a way is its check's
+            return machine, reached, f"at hibernation {reached + 1}: {said(stuck)}; {self.why(machine) if machine else ''}"
+
+    def way_moves(self):
+        machine, reached = None, 0
+        try:
+            machine = self.machine(self.disk_of_image())
+            for generation in range(1, GENERATIONS + 1):
+                self.inside(machine, f"echo {generation} > /root/at")
+                self.figure("moves", "move", generation, self.move(machine))
+                at = self.inside(machine, "cat /root/at")
+                if at != str(generation):
+                    return machine, generation, f"moved for the {generation}th time, it has /root/at {at!r}"
+                reached = generation
+            return machine, reached, None
+        except Exception as stuck:  # noqa: BLE001: whatever ends a way is its check's
+            return machine, reached, f"at move {reached + 1}: {said(stuck)}; {self.why(machine) if machine else ''}"
+
+    def after(self, way, machine, reached):
+        """Way 6: a move, a hibernation and wake, and a capture of the way's last machine, each within the bound."""
+        if machine is None:
+            self.stage.check(after_check(way), False,
+                             "the way left no machine")
+            return
+        done = []
+        try:
+            if len(nightly.WORKERS) > 1 and not nightly.left_out("move"):
+                self.stage.figure(f"depth_{way}_after_move_s", round(self.move(machine), 3), "s", "lower")
+                done.append("moved")
+            slept, woke = self.hibernate_wake(machine)
+            self.stage.figure(f"depth_{way}_after_wake_s", round(woke, 3), "s", "lower")
+            done.append("hibernated and woken")
+            point, captured = self.capture(machine)
+            self.stage.figure(f"depth_{way}_after_capture_s", round(captured, 3), "s", "lower")
+            self.point_gone(point)
+            done.append("captured")
+            self.stage.check(after_check(way), True,
+                             f"at generation {reached}: {', '.join(done)}")
+        except Exception as stuck:  # noqa: BLE001: whatever ends it is its check's
+            self.stage.check(after_check(way), False,
+                             f"at generation {reached}, after {', '.join(done) or 'nothing'}: {said(stuck)}; "
+                             f"{self.why(machine)}")
+
+
+WAYS = {
+    "points": "a line of points goes {n} generations deep, every capture and start within {step} s",
+    "disk": "a line of points with a disk written between captures goes {n} generations deep and keeps what it wrote",
+    "captures": "a machine captured {n} times, its newest {kept} points kept, starts again from the oldest of them",
+    "hibernate": "a machine hibernated and woken {n} times keeps what was written between",
+    "moves": "a machine moved {n} times between the workers keeps what was written between",
+}
+
+
+def body(stage):
+    depth = Depth(stage)
+    stage.notes.append(f"{GENERATIONS} generations a way, side by side; alpine machines of {MEMORY}; a step given up "
+                       f"after {STEP} s.")
+    two = len(nightly.WORKERS) > 1 and not nightly.left_out("move")
+    ways = [way for way in WAYS if way != "moves" or two]
+    if not two:
+        reason = nightly.left_out("move") or "the stage has one worker to use"
+        stage.say(f"moves: not run: {reason}")
+        stage.notes.append(f"The moves way is not run: {reason}.")
+
+    def named(way):
+        return WAYS[way].format(n=GENERATIONS, step=STEP, kept=KEPT_POINTS)
+
+    def run(way):
+        began = time.monotonic()
+        machine = None
+        try:
+            machine, reached, stuck = getattr(depth, f"way_{way}")()
+            stage.figure(f"depth_{way}_generations", reached, "generations", "higher")
+            stage.check(named(way), stuck is None, f"{reached} deep in {time.monotonic() - began:.0f} s"
+                        if stuck is None else f"stuck: {stuck}")
+            depth.after(way, machine, reached)
+        except Exception as error:  # noqa: BLE001: a way that errors is a check that failed, never none
+            stage.check(named(way), False, f"the way ended on an error of the stage: {said(error)}")
+        finally:
+            if machine:
+                try:
+                    depth.gone(machine)
+                except Exception as error:  # noqa: BLE001: what is left is removed at the stage's end
+                    stage.say(f"{way}: its last machine {machine} is left to the stage's end: {said(error)}")
+
+    threads = [threading.Thread(target=run, args=(way,), name=way) for way in ways]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    # Every way says how it went: one that made no check, for whatever reason, fails.
+    made = {check["name"] for check in stage.checks}
+    for way in ways:
+        for name in (named(way), after_check(way)):
+            if name not in made:
+                stage.check(name, False, "the way made no check: it did not run to its end")
+
+
+if __name__ == "__main__":
+    nightly.main("depth", 300, body)

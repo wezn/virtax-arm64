@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { connect, GiB, VirtaxError, type Client, type OciMachine } from "virtax";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import protobuf from "protobufjs";
+import { Type } from "../src/internal/codec.js";
 import { known } from "../src/internal/failures.js";
 import { protos, Wire } from "../src/internal/wire.js";
 import { control, givenOrder, type Control } from "../src/testing/control.js";
@@ -265,19 +265,19 @@ const bases: Record<string, Record<string, unknown>> = {
   "Zone.Set": { zone: "zon_none", name: "www", kind: "RECORD_KIND_A", values: ["192.0.2.1"], ttl: 300 },
 };
 
-function typeOf(method: string): protobuf.Type {
+function typeOf(method: string): Type {
   const [service, name] = method.split(".") as [string, string];
   const snake = service.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
   return protos().root.lookupService(`virtax.control.${snake}.${service}`).methods[name]!.resolvedRequestType!;
 }
 
-function chooseIn(type: protobuf.Type, message: Record<string, unknown>, member: string): void {
+function chooseIn(type: Type, message: Record<string, unknown>, member: string): void {
   const choice = type.fields[member]?.partOf;
   if (choice && !choice.name.startsWith("_")) for (const other of choice.oneof) if (other !== member) delete message[other];
 }
 
 /** The request with one field left out: a string empty, a number nothing, a choice made of neither, the first of a list. */
-function leaveOut(type: protobuf.Type, message: Record<string, unknown>, path: string[]): void {
+function leaveOut(type: Type, message: Record<string, unknown>, path: string[]): void {
   const [head, ...rest] = path as [string, ...string[]];
   const name = head.replace("[]", "");
   const choice = type.oneofs?.[name];
@@ -294,20 +294,20 @@ function leaveOut(type: protobuf.Type, message: Record<string, unknown>, path: s
   if (head.endsWith("[]")) {
     const list = message[name] as unknown[];
     if (rest.length === 0) list[0] = field.type === "string" ? "" : 0;
-    else leaveOut(field.resolvedType as protobuf.Type, list[0] as Record<string, unknown>, rest);
+    else leaveOut(field.resolvedType as Type, list[0] as Record<string, unknown>, rest);
     return;
   }
   const inner = (message[name] ??= {}) as Record<string, unknown>;
-  const innerType = field.resolvedType as protobuf.Type;
+  const innerType = field.resolvedType as Type;
   const next = rest[0]!.replace("[]", "");
   if (innerType.fields[next]?.partOf && innerType.fields[next]!.type !== "string" && rest.length > 1) inner[next] ??= { from: 80, to: 90 };
   leaveOut(innerType, inner, rest);
 }
 
 /** A request with every field the table names given: a string, bytes, a number, the first member of a choice. */
-function filledFor(type: protobuf.Type, order: readonly string[]): Record<string, unknown> {
+function filledFor(type: Type, order: readonly string[]): Record<string, unknown> {
   const request: Record<string, unknown> = {};
-  const fill = (at: protobuf.Type, message: Record<string, unknown>, path: string[]) => {
+  const fill = (at: Type, message: Record<string, unknown>, path: string[]) => {
     const [head, ...rest] = path as [string, ...string[]];
     const name = head.replace("[]", "");
     const choice = at.oneofs?.[name];
@@ -316,7 +316,7 @@ function filledFor(type: protobuf.Type, order: readonly string[]): Record<string
       return;
     }
     const field = at.fields[name]!;
-    const value = (inner: protobuf.Type | null) => {
+    const value = (inner: Type | null) => {
       if (inner) {
         const made: Record<string, unknown> = {};
         if (rest.length > 0) fill(inner, made, rest);
@@ -324,7 +324,7 @@ function filledFor(type: protobuf.Type, order: readonly string[]): Record<string
       }
       return field.type === "string" ? "x" : field.type === "bytes" ? new Uint8Array([47]) : 1;
     };
-    const inner = field.resolvedType instanceof protobuf.Type ? field.resolvedType : null;
+    const inner = field.resolvedType instanceof Type ? field.resolvedType : null;
     if (head.endsWith("[]")) message[name] ??= [value(inner)];
     else if (inner && message[name] !== undefined && rest.length > 0) fill(inner, message[name] as Record<string, unknown>, rest);
     else message[name] ??= value(inner);
@@ -333,14 +333,14 @@ function filledFor(type: protobuf.Type, order: readonly string[]): Record<string
   return request;
 }
 
-function sameChoice(type: protobuf.Type, one: string, other: string): boolean {
+function sameChoice(type: Type, one: string, other: string): boolean {
   const parts = (path: string) => path.split(".").map((part) => part.replace("[]", ""));
   const [a, b] = [parts(one), parts(other)];
   let at = type;
   for (let depth = 0; depth < Math.min(a.length, b.length); depth++) {
     const [x, y] = [at.fields[a[depth]!], at.fields[b[depth]!]];
     if (a[depth] !== b[depth]) return x?.partOf !== undefined && x?.partOf !== null && x.partOf === y?.partOf && !x.partOf.name.startsWith("_");
-    if (!(x?.resolvedType instanceof protobuf.Type)) return false;
+    if (!(x?.resolvedType instanceof Type)) return false;
     at = x.resolvedType;
   }
   return false;

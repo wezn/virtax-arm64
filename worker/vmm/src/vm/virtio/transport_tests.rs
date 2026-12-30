@@ -1,7 +1,7 @@
 //! A driver's writes to a queue it started, and a device whose queues
 //! cannot be taken up again after a pause or from a saved state.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use vm_memory::{Address, Bytes, GuestAddress};
 
@@ -60,6 +60,10 @@ fn a_queue_outside_the_machines_memory_or_across_two_regions_does_not_fit() {
 struct Taking {
     activated: Arc<AtomicUsize>,
     failing: Arc<AtomicBool>,
+    /// How many times a mend of it was asked for.
+    mends: Arc<AtomicUsize>,
+    /// What it offers now: nothing, as a block whose link is down.
+    offers: Arc<AtomicU64>,
 }
 
 impl Backend for Taking {
@@ -70,7 +74,7 @@ impl Backend for Taking {
         0x01_8000
     }
     fn features(&self) -> u64 {
-        1 << 32
+        self.offers.load(Ordering::SeqCst)
     }
     fn queues(&self) -> u16 {
         1
@@ -94,6 +98,9 @@ impl Backend for Taking {
     }
     fn reset(&mut self) -> crate::vm::virtio::Ending {
         crate::vm::virtio::Ending::default()
+    }
+    fn mend_later(&self) {
+        self.mends.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -129,6 +136,36 @@ fn transport_of(
     failing: &Arc<AtomicBool>,
     memory: GuestMemoryMmap,
 ) -> Transport {
+    transport_mended(label, activated, failing, &Arc::default(), memory)
+}
+
+/// As [`transport_of`], counting in `mends` each mend its backend is asked.
+fn transport_mended(
+    label: Label,
+    activated: &Arc<AtomicUsize>,
+    failing: &Arc<AtomicBool>,
+    mends: &Arc<AtomicUsize>,
+    memory: GuestMemoryMmap,
+) -> Transport {
+    transport_offering(
+        label,
+        activated,
+        failing,
+        mends,
+        &Arc::new(AtomicU64::new(1 << 32)),
+        memory,
+    )
+}
+
+/// As [`transport_mended`], its backend offering what `offers` holds.
+fn transport_offering(
+    label: Label,
+    activated: &Arc<AtomicUsize>,
+    failing: &Arc<AtomicBool>,
+    mends: &Arc<AtomicUsize>,
+    offers: &Arc<AtomicU64>,
+    memory: GuestMemoryMmap,
+) -> Transport {
     let vm = crate::vm::arch::machine_for_tests();
     let routes = Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes"));
     Transport::new(
@@ -136,6 +173,8 @@ fn transport_of(
         Box::new(Taking {
             activated: Arc::clone(activated),
             failing: Arc::clone(failing),
+            mends: Arc::clone(mends),
+            offers: Arc::clone(offers),
         }),
         routes,
         Arc::new(Windows(Vec::new())),
@@ -761,6 +800,8 @@ fn a_driver_s_start_over_a_running_device_starts_nothing_and_ends_it_with_the_ro
         Box::new(Taking {
             activated,
             failing: Arc::new(AtomicBool::new(false)),
+            mends: Arc::default(),
+            offers: Arc::new(AtomicU64::new(1 << 32)),
         }),
         other,
     );
@@ -1166,4 +1207,589 @@ fn shared_memory_encodes_the_high_size_word_for_large_bars() {
         shared_memory_base(&config, &windows, 8 * gib).unwrap(),
         8 * gib
     );
+}
+
+/// The turn of a mend asked for a block whose driver's start found its
+/// backend out of reach starts only such a block: one its driver started
+/// since is left as it is, never started a second time, as a broken link's
+/// turn would.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn an_unjoined_turn_starts_only_a_block_still_waiting_and_leaves_one_started() {
+    let activated = Arc::new(AtomicUsize::new(0));
+    let failing = Arc::new(AtomicBool::new(false));
+    let mut root = crate::vm::pci::Root::new();
+    let slot = root.free().expect("a free slot");
+    let mut device = transport_of(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("data"),
+        },
+        &activated,
+        &failing,
+        memory(),
+    );
+    started(&mut device, 0x1000);
+    assert!(root.place(slot, Box::new(device)));
+    assert!(!root.repair_unjoined(slot), "nothing waits");
+    assert_eq!(
+        activated.load(Ordering::SeqCst),
+        1,
+        "the started block is left as it is"
+    );
+
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let away = Arc::new(AtomicBool::new(true));
+    let other = root.free().expect("another free slot");
+    let mut device = transport_of(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("more"),
+        },
+        &waiting,
+        &away,
+        memory(),
+    );
+    started(&mut device, 0x1000);
+    assert!(root.place(other, Box::new(device)));
+    assert!(
+        root.repair_unjoined(other),
+        "its backend still away, it waits"
+    );
+    away.store(false, Ordering::SeqCst);
+    assert!(
+        !root.repair_unjoined(other),
+        "its backend back, it is started"
+    );
+    assert_eq!(waiting.load(Ordering::SeqCst), 3);
+}
+
+/// A block a state holds as left needing a reset by its link, restored while
+/// its storage server is still out of reach: the machine comes back, the
+/// block waits for its server without holding a resume up, and it is started
+/// once the server is back.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_block_restored_needing_a_reset_by_its_link_while_its_server_is_away_comes_back_waiting() {
+    let label = || Label {
+        kind: saved::Kind::Block,
+        name: String::from("data"),
+    };
+    let activated = Arc::new(AtomicUsize::new(0));
+    let mut device = transport_of(
+        label(),
+        &activated,
+        &Arc::new(AtomicBool::new(false)),
+        memory(),
+    );
+    started(&mut device, 0x1000);
+    let mut saved = device.save().expect("saved");
+    saved.transport.as_mut().expect("a transport").status |= u32::from(NEEDS_RESET);
+    let restored_activated = Arc::new(AtomicUsize::new(0));
+    let away = Arc::new(AtomicBool::new(true));
+    let mut restored = transport_of(label(), &restored_activated, &away, memory());
+    restored
+        .restore(&saved)
+        .expect("the machine comes back with its block's server away");
+    assert!(!restored.running(), "the block waits");
+    assert!(
+        Function::unjoined(&restored) && !restored.lost(),
+        "holding no resume up"
+    );
+    away.store(false, Ordering::SeqCst);
+    restored.repair();
+    assert!(
+        restored.running() && !Function::unjoined(&restored),
+        "its server back, it runs"
+    );
+}
+
+/// A block waiting for its backend, started once at a resume while the
+/// backend is still away (as a machine held paused at its restore is), asks
+/// for its mend again: it is started once the backend is back, without
+/// another pause.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_block_started_in_vain_at_a_resume_asks_for_its_mend_again() {
+    let activated = Arc::new(AtomicUsize::new(0));
+    let away = Arc::new(AtomicBool::new(true));
+    let mends = Arc::new(AtomicUsize::new(0));
+    let mut device = transport_mended(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("data"),
+        },
+        &activated,
+        &away,
+        &mends,
+        memory(),
+    );
+    started(&mut device, 0x1000);
+    assert_eq!(
+        mends.load(Ordering::SeqCst),
+        1,
+        "its driver's start asked for a mend"
+    );
+    device.repair();
+    assert_eq!(
+        mends.load(Ordering::SeqCst),
+        2,
+        "a start in vain asks for it again"
+    );
+    assert!(!device.running() && Function::unjoined(&device));
+    away.store(false, Ordering::SeqCst);
+    device.repair();
+    assert!(
+        device.running(),
+        "the backend back, the mend's turn starts it"
+    );
+}
+
+/// Asks for features 0 and 32 of a device that offers 32 alone, settles them
+/// and starts the device, as a driver that asks beyond the offer would.
+fn asked_beyond_the_offer(transport: &mut Transport) {
+    transport.write_common(0x14, u64::from(ACKNOWLEDGE | DRIVER));
+    transport.write_common(0x08, 0);
+    transport.write_common(0x0c, 1);
+    transport.write_common(0x08, 1);
+    transport.write_common(0x0c, 1);
+    transport.write_common(0x14, u64::from(ACKNOWLEDGE | DRIVER | FEATURES_OK));
+    transport.write_common(0x16, 0);
+    transport.write_common(0x18, 16);
+    transport.write_common(0x20, 0x1000);
+    transport.write_common(0x28, 0x2000);
+    transport.write_common(0x30, 0x3000);
+    transport.write_common(0x1c, 1);
+    transport.write_common(
+        0x14,
+        u64::from(ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK),
+    );
+}
+
+/// A device runs only with what it offers: what its driver asks for beyond
+/// that is refused at the start, which starts nothing and leaves the device
+/// needing a reset, and its state, holding none of it, is carried on.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_device_starts_only_with_features_it_offers_and_its_state_holds_no_other() {
+    let activated = Arc::new(AtomicUsize::new(0));
+    let mut device = transport(&activated);
+    asked_beyond_the_offer(&mut device);
+    assert_eq!(activated.load(Ordering::SeqCst), 0, "nothing is started");
+    let status = device.read_common(0x14);
+    assert_eq!(
+        status & u64::from(FEATURES_OK),
+        0,
+        "the features are refused"
+    );
+    assert_ne!(status & u64::from(NEEDS_RESET), 0, "it needs a reset");
+    let saved = device.save().expect("saved");
+    assert_eq!(
+        saved
+            .transport
+            .as_ref()
+            .expect("a transport")
+            .driver_features,
+        1 << 32,
+        "only what the device offers is in its state"
+    );
+    let restored_activated = Arc::new(AtomicUsize::new(0));
+    let mut restored = transport(&restored_activated);
+    restored.restore(&saved).expect("its state is carried on");
+    assert_eq!(restored_activated.load(Ordering::SeqCst), 0);
+    assert!(!restored.running(), "it still needs a reset");
+    restored.write_common(0x14, 0);
+    started(&mut restored, 0x1000);
+    assert_eq!(
+        restored_activated.load(Ordering::SeqCst),
+        1,
+        "a reset lets its driver start it with what it offers"
+    );
+}
+
+/// What a driver asks for is fixed once FEATURES_OK is set: a write of it
+/// after changes nothing the device runs with or saves.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn features_written_once_they_are_settled_change_nothing() {
+    let activated = Arc::new(AtomicUsize::new(0));
+    let mut device = transport(&activated);
+    started(&mut device, 0x1000);
+    device.write_common(0x08, 0);
+    device.write_common(0x0c, 1);
+    assert_eq!(device.read_common(0x0c), 0, "the write is ignored");
+    let saved = device.save().expect("saved");
+    device.thaw();
+    let mut restored = transport(&activated);
+    restored.restore(&saved).expect("its state is carried on");
+    assert!(restored.running(), "it runs on from the state");
+}
+
+/// A state of a build before may hold features a driver asked for beyond
+/// the offer and never had settled: it is carried on with them left out,
+/// the device needing a reset when that build started it anyway. Features
+/// settled that the device no longer offers are still refused.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_state_holding_features_never_settled_is_carried_on_without_them() {
+    let activated = Arc::new(AtomicUsize::new(0));
+    let mut device = transport(&activated);
+    started(&mut device, 0x1000);
+    let saved = device.save().expect("saved");
+    device.thaw();
+    let mut unsettled = saved.clone();
+    let transport_of_it = unsettled.transport.as_mut().expect("a transport");
+    transport_of_it.driver_features |= 1;
+    transport_of_it.status = u32::from(ACKNOWLEDGE | DRIVER | DRIVER_OK);
+    let restored_activated = Arc::new(AtomicUsize::new(0));
+    let mut restored = transport(&restored_activated);
+    restored
+        .restore(&unsettled)
+        .expect("carried on without what was never settled");
+    assert_eq!(
+        restored_activated.load(Ordering::SeqCst),
+        0,
+        "nothing is started"
+    );
+    assert_ne!(restored.read_common(0x14) & u64::from(NEEDS_RESET), 0);
+    assert_eq!(
+        restored
+            .save()
+            .expect("saved again")
+            .transport
+            .expect("a transport")
+            .driver_features
+            & 1,
+        0
+    );
+    let mut settled = saved;
+    settled
+        .transport
+        .as_mut()
+        .expect("a transport")
+        .driver_features |= 1;
+    assert!(
+        transport(&restored_activated).restore(&settled).is_err(),
+        "settled features no longer offered are refused"
+    );
+}
+
+/// A block saved while its link is down offers nothing then, though its
+/// driver settled its features and runs with them: its state keeps them,
+/// and it restores and goes on with them.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn features_settled_are_kept_whole_by_a_state_taken_while_the_device_offers_nothing() {
+    let label = Label {
+        kind: saved::Kind::Block,
+        name: String::from("root"),
+    };
+    let activated = Arc::new(AtomicUsize::new(0));
+    let offers = Arc::new(AtomicU64::new(1 << 32));
+    let mut device = transport_offering(
+        label.clone(),
+        &activated,
+        &Arc::new(AtomicBool::new(false)),
+        &Arc::default(),
+        &offers,
+        memory(),
+    );
+    device.write_common(0x14, u64::from(ACKNOWLEDGE | DRIVER));
+    device.write_common(0x08, 1);
+    device.write_common(0x0c, 1);
+    started(&mut device, 0x1000);
+    assert_eq!(activated.load(Ordering::SeqCst), 1, "started by its driver");
+    offers.store(0, Ordering::SeqCst);
+    let saved = device.save().expect("saved");
+    device.thaw();
+    assert_eq!(
+        saved
+            .transport
+            .as_ref()
+            .expect("a transport")
+            .driver_features,
+        1 << 32,
+        "the state keeps what its driver settled"
+    );
+    let restored_activated = Arc::new(AtomicUsize::new(0));
+    let mut restored = transport_offering(
+        label,
+        &restored_activated,
+        &Arc::new(AtomicBool::new(false)),
+        &Arc::default(),
+        &Arc::new(AtomicU64::new(1 << 32)),
+        memory(),
+    );
+    restored.restore(&saved).expect("restored");
+    assert!(restored.running(), "it goes on");
+    restored.write_common(0x08, 1);
+    assert_eq!(
+        restored.read_common(0x0c),
+        1,
+        "with the features its driver settled"
+    );
+}
+
+/// A backend that counts its resets and its ends.
+struct Ends {
+    resets: Arc<AtomicUsize>,
+    ends: Arc<AtomicUsize>,
+}
+
+impl Backend for Ends {
+    fn id(&self) -> u16 {
+        2
+    }
+    fn class(&self) -> u32 {
+        0x01_8000
+    }
+    fn features(&self) -> u64 {
+        1 << 32
+    }
+    fn queues(&self) -> u16 {
+        1
+    }
+    fn queue_size(&self) -> u16 {
+        256
+    }
+    fn read_config(&self, _offset: u64, data: &mut [u8]) {
+        data.fill(0);
+    }
+    fn activate(&mut self, _activation: Activation) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn quiesce(&mut self) -> anyhow::Result<Positions> {
+        Ok(vec![Some(Position::settled(0))])
+    }
+    fn reset(&mut self) -> crate::vm::virtio::Ending {
+        self.resets.fetch_add(1, Ordering::SeqCst);
+        crate::vm::virtio::Ending::default()
+    }
+    fn end(&mut self) -> crate::vm::virtio::Ending {
+        self.ends.fetch_add(1, Ordering::SeqCst);
+        crate::vm::virtio::Ending::default()
+    }
+}
+
+/// A device whose machine goes (its transport dropped, as a stop drops the
+/// machine or a removal takes the device away) is ended, never reset: a
+/// block ended asks nothing of its storage server. Its driver's own reset is
+/// a reset.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_device_whose_machine_goes_is_ended_and_one_its_driver_resets_is_reset() {
+    let (resets, ends) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let vm = crate::vm::arch::machine_for_tests();
+    let routes = Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes"));
+    let mut transport = Transport::new(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("root"),
+        },
+        Box::new(Ends {
+            resets: resets.clone(),
+            ends: ends.clone(),
+        }),
+        routes,
+        Arc::new(Windows(Vec::new())),
+        memory(),
+        0xe000_0000,
+        0,
+    )
+    .expect("a transport");
+    started(&mut transport, 0x1000);
+    transport.write_common(0x14, 0);
+    assert_eq!(
+        resets.load(Ordering::SeqCst),
+        1,
+        "its driver's reset resets it"
+    );
+    assert_eq!(ends.load(Ordering::SeqCst), 0);
+    drop(transport);
+    assert_eq!(
+        ends.load(Ordering::SeqCst),
+        1,
+        "its machine's going ends it"
+    );
+    assert_eq!(resets.load(Ordering::SeqCst), 1, "and resets it no more");
+}
+
+/// A backend that says whether it serves its queues now: from its start
+/// until its reset or its quiesce, counting each.
+#[derive(Clone, Default)]
+struct Serving {
+    serving: Arc<AtomicBool>,
+    starts: Arc<AtomicUsize>,
+    resets: Arc<AtomicUsize>,
+    quiesces: Arc<AtomicUsize>,
+}
+
+impl Backend for Serving {
+    fn id(&self) -> u16 {
+        2
+    }
+    fn class(&self) -> u32 {
+        0x01_8000
+    }
+    fn features(&self) -> u64 {
+        1 << 32
+    }
+    fn queues(&self) -> u16 {
+        1
+    }
+    fn queue_size(&self) -> u16 {
+        256
+    }
+    fn read_config(&self, _offset: u64, data: &mut [u8]) {
+        data.fill(0);
+    }
+    fn activate(&mut self, _activation: Activation) -> anyhow::Result<()> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        self.serving.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn quiesce(&mut self) -> anyhow::Result<Positions> {
+        self.quiesces.fetch_add(1, Ordering::SeqCst);
+        self.serving.store(false, Ordering::SeqCst);
+        Ok(vec![Some(Position::settled(0))])
+    }
+    fn reset(&mut self) -> crate::vm::virtio::Ending {
+        self.resets.fetch_add(1, Ordering::SeqCst);
+        self.serving.store(false, Ordering::SeqCst);
+        crate::vm::virtio::Ending::default()
+    }
+}
+
+fn serving_transport(serving: &Serving) -> Transport {
+    let vm = crate::vm::arch::machine_for_tests();
+    let routes = Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes"));
+    Transport::new(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("root"),
+        },
+        Box::new(serving.clone()),
+        routes,
+        Arc::new(Windows(Vec::new())),
+        memory(),
+        0xe000_0000,
+        0,
+    )
+    .expect("a transport")
+}
+
+/// A started block whose driver writes `taken_back`, a status that takes
+/// back a bit it set, without a reset: served no more from then on. Its
+/// backend is reset at once, the device says it needs a reset, a state
+/// taken afterwards holds it stopped, and from that state it comes back
+/// needing a reset, never lost and never started, until its driver resets it.
+fn taken_back_without_a_reset(taken_back: u8) {
+    let ok = u64::from(ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+    let serving = Serving::default();
+    let mut device = serving_transport(&serving);
+    started(&mut device, 0x1000);
+    assert!(
+        serving.serving.load(Ordering::SeqCst),
+        "started by its driver"
+    );
+    device.write_common(0x14, u64::from(taken_back));
+    assert!(
+        !serving.serving.load(Ordering::SeqCst),
+        "nothing goes on serving its queues behind the machine's back"
+    );
+    assert_eq!(
+        serving.resets.load(Ordering::SeqCst),
+        1,
+        "its backend is reset"
+    );
+    assert_eq!(
+        device.read_common(0x14) & u64::from(NEEDS_RESET),
+        u64::from(NEEDS_RESET),
+        "it says it needs a reset"
+    );
+    let saved = device.save().expect("saved");
+    assert_eq!(
+        serving.quiesces.load(Ordering::SeqCst),
+        0,
+        "the save finds it stopped already"
+    );
+    device.thaw();
+    assert!(
+        !serving.serving.load(Ordering::SeqCst),
+        "the machine running on after the save starts nothing"
+    );
+    let transport = saved.transport.as_ref().expect("a transport");
+    assert!(
+        transport.started_again,
+        "the state holds it needing a reset"
+    );
+    let again = Serving::default();
+    let mut restored = serving_transport(&again);
+    restored.restore(&saved).expect("restored");
+    assert!(!restored.running() && !restored.lost());
+    assert_eq!(again.starts.load(Ordering::SeqCst), 0, "nothing is started");
+    assert_eq!(
+        restored.read_common(0x14) & u64::from(NEEDS_RESET),
+        u64::from(NEEDS_RESET)
+    );
+    restored.write_common(0x14, ok);
+    assert_eq!(
+        again.starts.load(Ordering::SeqCst),
+        0,
+        "a start without a reset starts nothing"
+    );
+    restored.write_common(0x14, 0);
+    started(&mut restored, 0x1000);
+    assert_eq!(
+        again.starts.load(Ordering::SeqCst),
+        1,
+        "a reset lets its driver start it"
+    );
+    assert_eq!(restored.read_common(0x14), ok);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_driver_that_takes_driver_ok_back_without_a_reset_is_served_no_more() {
+    taken_back_without_a_reset(ACKNOWLEDGE | DRIVER | FEATURES_OK);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_driver_that_takes_features_ok_back_without_a_reset_is_served_no_more() {
+    taken_back_without_a_reset(ACKNOWLEDGE | DRIVER | DRIVER_OK);
+}
+
+/// A started block whose link is down, so that it offers nothing, and whose
+/// driver writes the status it already has again, takes nothing back: it is
+/// served on, and needs no reset.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_status_written_again_as_it_is_while_a_block_offers_nothing_takes_nothing_back() {
+    let ok = u64::from(ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+    let activated = Arc::new(AtomicUsize::new(0));
+    let offers = Arc::new(AtomicU64::new(1 << 32));
+    let mut device = transport_offering(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("root"),
+        },
+        &activated,
+        &Arc::new(AtomicBool::new(false)),
+        &Arc::default(),
+        &offers,
+        memory(),
+    );
+    device.write_common(0x08, 1);
+    device.write_common(0x0c, 1);
+    started(&mut device, 0x1000);
+    assert_eq!(activated.load(Ordering::SeqCst), 1, "started by its driver");
+    offers.store(0, Ordering::SeqCst);
+    device.write_common(0x14, ok);
+    assert_eq!(
+        device.read_common(0x14) & u64::from(NEEDS_RESET),
+        0,
+        "it needs no reset"
+    );
+    assert!(device.running(), "it is served on");
 }

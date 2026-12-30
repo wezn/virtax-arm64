@@ -2,6 +2,7 @@
 #include <linux/fs.h>
 #include <linux/bvec.h>
 #include <linux/highmem.h>
+#include <linux/magic.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/uio.h>
@@ -40,19 +41,31 @@ int virtax_file_page(struct file *file, u64 index, struct page *page)
 	return read < 0 ? read : 1;
 }
 
-bool virtax_file_data(struct file *file, u64 from, u64 *data, u64 *hole)
+/*
+ * The next run of data of `file` from page `from` on: 1 with it in
+ * `*data` and `*hole` (its first page past it); 0 when the file has no data
+ * from there on (-ENXIO, the end); or the error of a look that failed, which
+ * is never taken for the end: a run left out of a layer's runs would leave
+ * its pages out of what is read of it.
+ */
+int virtax_file_data(struct file *file, u64 from, u64 *data, u64 *hole)
 {
-	loff_t start = vfs_llseek(file, (loff_t)from << PAGE_SHIFT, SEEK_DATA);
+	loff_t start;
 	loff_t end;
 
+	if (virtax_fail_look())
+		return -EIO;
+	start = vfs_llseek(file, (loff_t)from << PAGE_SHIFT, SEEK_DATA);
+	if (start == -ENXIO)
+		return 0;
 	if (start < 0)
-		return false;
+		return start;
 	end = vfs_llseek(file, start, SEEK_HOLE);
 	if (end < 0)
-		return false;
+		return end;
 	*data = start >> PAGE_SHIFT;
 	*hole = (end + PAGE_SIZE - 1) >> PAGE_SHIFT;
-	return true;
+	return 1;
 }
 
 struct file *virtax_file_open_away(const char *path, u64 *size)
@@ -63,24 +76,79 @@ struct file *virtax_file_open_away(const char *path, u64 *size)
 		return NULL;
 	vfs_fadvise(file, 0, 0, POSIX_FADV_RANDOM);
 	filemap_write_and_wait(file->f_mapping);
+	/*
+	 * The file's own cursor of its mapping's write-back errors starts past
+	 * any that came before this open: a batch learns only of failures of
+	 * write-backs begun from here on (virtax_file_written_back).
+	 */
+	file_check_and_advance_wb_err(file);
 #if VIRTAX_CAN_ORDER_FOLIOS
 	mapping_set_folio_order_range(file->f_mapping, 0, 0);
 #endif
 	invalidate_mapping_pages(file->f_mapping, 0, -1);
-	*size = i_size_read(file_inode(file));
+	/* The size of what the file's data is: the device's, for a node of one. */
+	*size = i_size_read(file->f_mapping->host);
 	return file;
+}
+
+/*
+ * Whether the file keeps its pages in memory: on tmpfs (shmem) or ramfs, a
+ * page written to the file is the file's data itself, which no invalidation
+ * takes out of the page cache, so nothing put away into it ever leaves
+ * memory and the bound on the file's cached pages (virtax_file_cached) is
+ * reached for good. On hugetlbfs, whose files are memory too, a file takes
+ * no write at all: every batch put away into it would fail and its pages
+ * stay in memory. Asked of the file's own inode and of the one its data is
+ * on: an overlayfs file's data is on its upper file system's file, here
+ * copied up by the open for writing.
+ *
+ * Only what a superblock says is told: a file system on a block device that
+ * is itself memory (a loop device over a file on tmpfs, a brd ram disk,
+ * zram) says nothing of it, and is not refused.
+ */
+static bool virtax_in_memory(const struct inode *inode)
+{
+	unsigned long kind = inode->i_sb->s_magic;
+
+	return kind == TMPFS_MAGIC || kind == RAMFS_MAGIC || kind == HUGETLBFS_MAGIC;
+}
+
+bool virtax_file_in_memory(struct file *file)
+{
+	return virtax_in_memory(file_inode(file)) || virtax_in_memory(d_real_inode(file->f_path.dentry));
+}
+
+/*
+ * A direct read first writes back and waits for the file's dirty pages in
+ * its range, and then answers with the mapping's error flags, whatever range
+ * they came from, clearing them (filemap_write_and_wait_range): a batch's
+ * failed write-back would fail a read whose own bytes are sound. Such an
+ * answer is not the read's own, and the read is asked again: the flags are
+ * cleared by then. The batch learns of its failure from the writing file's
+ * own cursor all the same. A read of the disk that fails fails each time.
+ */
+#define VIRTAX_DIRECT_TRIES 3
+
+static bool virtax_file_asked_again(struct file *file, int error, int tries)
+{
+	return (file->f_flags & O_DIRECT) && (error == -EIO || error == -ENOSPC) && tries < VIRTAX_DIRECT_TRIES;
 }
 
 static int virtax_file_page_io(struct file *file, u64 index, struct page *page, bool write)
 {
 	struct bio_vec vector;
 	struct iov_iter iterator;
-	loff_t position = (loff_t)index << PAGE_SHIFT;
+	loff_t position;
 	ssize_t done;
+	int tries = 0;
 
-	bvec_set_page(&vector, page, PAGE_SIZE, 0);
-	iov_iter_bvec(&iterator, write ? ITER_SOURCE : ITER_DEST, &vector, 1, PAGE_SIZE);
-	done = write ? vfs_iter_write(file, &iterator, &position, 0) : vfs_iter_read(file, &iterator, &position, 0);
+	do {
+		position = (loff_t)index << PAGE_SHIFT;
+		bvec_set_page(&vector, page, PAGE_SIZE, 0);
+		iov_iter_bvec(&iterator, write ? ITER_SOURCE : ITER_DEST, &vector, 1, PAGE_SIZE);
+		done = write ? vfs_iter_write(file, &iterator, &position, 0) : vfs_iter_read(file, &iterator, &position, 0);
+		tries++;
+	} while (!write && done < 0 && virtax_file_asked_again(file, done, tries));
 	if (done < 0)
 		return done;
 	return done == PAGE_SIZE ? 0 : -EIO;
@@ -116,13 +184,20 @@ static int virtax_file_run_part(struct file *file, loff_t *position, struct bio_
 	ssize_t done;
 	u32 at;
 
-	for (at = 0; at < count; at++)
-		bvec_set_page(&vectors[at], pages[at], PAGE_SIZE, 0);
-	iov_iter_bvec(&iterator, write ? ITER_SOURCE : ITER_DEST, vectors, count, bytes);
-	if (write)
-		done = vfs_iter_write(file, &iterator, position, 0);
-	else
-		done = vfs_iter_read(file, &iterator, position, 0);
+	loff_t from = *position;
+	int tries = 0;
+
+	do {
+		*position = from;
+		for (at = 0; at < count; at++)
+			bvec_set_page(&vectors[at], pages[at], PAGE_SIZE, 0);
+		iov_iter_bvec(&iterator, write ? ITER_SOURCE : ITER_DEST, vectors, count, bytes);
+		if (write)
+			done = vfs_iter_write(file, &iterator, position, 0);
+		else
+			done = vfs_iter_read(file, &iterator, position, 0);
+		tries++;
+	} while (!write && done < 0 && virtax_file_asked_again(file, done, tries));
 	if (done < 0)
 		return done;
 	return done == (ssize_t)bytes ? 0 : -EIO;
@@ -170,19 +245,31 @@ int virtax_file_start(struct file *file, u64 first, u64 last)
 }
 
 /*
- * Waits for the run's write-back, and only its failure fails the batch. The
- * written pages then leave the host's cache where they can: one the file
- * system cannot let go of yet stays, counted in the cache's bound
- * (virtax_file_cached), and is tidied later (virtax_file_tidy).
+ * Waits for the run's write-back, leaving the mapping's error flags as they
+ * are: whether it failed is the writing file's to say, once every run of the
+ * batch is waited for (virtax_file_written_back). The written pages then
+ * leave the host's cache where they can: one the file system cannot let go
+ * of yet stays, counted in the cache's bound (virtax_file_cached), and is
+ * tidied later (virtax_file_tidy).
  */
-int virtax_file_finish(struct file *file, u64 first, u64 last)
+void virtax_file_finish(struct file *file, u64 first, u64 last)
 {
 	struct address_space *mapping = file->f_mapping;
-	int error = filemap_fdatawait_range(mapping, (loff_t)first << PAGE_SHIFT,
-					    ((loff_t)(last + 1) << PAGE_SHIFT) - 1);
 
+	filemap_fdatawait_range_keep_errors(mapping, (loff_t)first << PAGE_SHIFT,
+					    ((loff_t)(last + 1) << PAGE_SHIFT) - 1);
 	invalidate_inode_pages2_range(mapping, first, last);
-	return error;
+}
+
+/*
+ * The first write-back error of the file's mapping since the last asked,
+ * from the writing file's own cursor, which nothing else that opens the file
+ * moves: a direct read clears the mapping's flags (above), never this. Each
+ * failure is told once, to the first batch that asks after it.
+ */
+int virtax_file_written_back(struct file *file)
+{
+	return file_check_and_advance_wb_err(file);
 }
 
 u64 virtax_file_cached(struct file *file)

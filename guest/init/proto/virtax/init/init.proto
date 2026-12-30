@@ -16,6 +16,7 @@ service Init {
   rpc Told(ToldRequest) returns (ToldAnswer);
   rpc Stop(StopRequest) returns (StopAnswer);
   rpc Ended(EndedRequest) returns (EndedAnswer);
+  rpc Forget(ForgetRequest) returns (ForgetAnswer);
 }
 
 message Chunk {
@@ -24,6 +25,12 @@ message Chunk {
   // this chunk carries no bytes. Said only to a caller that asked for halves,
   // and by such a caller.
   bool ended = 2;
+  // What the caller sends was cut short (a read of its own side failed): the
+  // tunnel's failure, never its end. The machine's end is reset, not told an
+  // end; a unix socket, which has no reset, is closed, which its peer reads
+  // as an end. This chunk carries no bytes. Said only by a caller that asked
+  // for halves; a build before it reads an empty chunk, and the end after.
+  bool cut = 3;
 }
 
 enum WhenItEnds {
@@ -67,6 +74,10 @@ message NetSettings {
   // The blocks this net is the way to when it is not the machine's first
   // net: for a net on a connected network, that network's own range.
   repeated string routes = 6;
+  // For a machine carried on from a point of another machine: the net's
+  // address at that point, which its device's hardware address follows
+  // from until init sets the net; empty otherwise, and from a worker before.
+  string former = 7;
 }
 
 message BeginRequest {
@@ -148,6 +159,18 @@ message ExecNameTaken {
 
 message NoSuchExec {
   string exec = 1;
+}
+
+// What a caller says once it has had a kept command's end: init forgets the
+// command at once, and keeps nothing of what it wrote. A command with no
+// such name is NOT_FOUND with NoSuchExec.
+message ForgetRequest {
+  string exec = 1;
+}
+
+// False when the command still runs: it is left as it is.
+message ForgetAnswer {
+  bool forgotten = 1;
 }
 
 // The last thing said to the caller that had a kept command, when a join

@@ -75,6 +75,7 @@ fn hand_over(worker: &Worker<Local, FakeProcesses>, socket: &Path) -> Hand<Local
         why_ended: None,
         faulted: false,
         ended: None,
+        forget_again: None,
     }
 }
 
@@ -280,7 +281,7 @@ async fn a_machine_given_up_while_marked_takes_its_mark_and_reason_with_it() {
     refuse_freeing(&processes, true);
     hand.unslow(&id).await;
     assert!(lock(&worker.shared.maybe_slowed).contains(&id));
-    hand.give_up_machine(&id, Leaving::Stays)
+    hand.give_up_machine(&id, Leaving::Stays, VmmLog::Kept)
         .await
         .expect("given up");
     assert!(

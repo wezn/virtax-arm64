@@ -1,6 +1,7 @@
 use super::{Configuration, UsageReports};
 
-const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n";
+const BASE: &str =
+    "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\nnode_key = \"node\"\n";
 const OWN: &str = "\n[own]\nname = \"ctl-0\"\nat = \"10.0.0.1\"\n";
 
 fn loaded(common: &str, own: &str) -> Result<Configuration, String> {

@@ -20,34 +20,69 @@ pub fn find(chain: *const Chain, names: []const abi.Name) ?u32 {
     return null;
 }
 
-/// The `count` layers of `merging`'s chain from `at` up made into one shared
-/// layer named `name` that takes their place: of each page of the region it
-/// has the one of the highest of them that has it, the very page, not a
-/// copy. A page one of them has put away is brought back first (most of them
-/// already were, by [`bringBack`], before the module's lock was taken). The
-/// machine runs on: faults go on through the old chain until the new one is
-/// in place, and both give the same bytes.
-pub fn region(merging: *Region, at: u32, count: u32, name: abi.Name) Layer.Error!void {
-    const old = merging.chain;
-    const merged = Layer.create(name, .shared, .kept, merging.pages) orelse return error.OutOfMemory;
-    errdefer merged.unlistLater();
-    var level = at + count;
-    while (level > at) {
+/// The pages of `layers` (lowest first) gathered into `into`, a layer not
+/// yet listed, with the module's lock not held: of each page of the region,
+/// the one of the highest of them that has it, the very page, not a copy.
+/// The layers are frozen, whole and held, and eviction leaves their pages
+/// (Layer.merging), so what they hold changes only by a page put away
+/// coming back, or one put away by a batch begun before the merge: each page
+/// is taken with a reference of its own. False when it meets a page put away:
+/// then it stops, and what it has gathered is right, every index of it from
+/// the highest layer that has one, for [`place`] to go on from under the lock.
+pub fn gatherApart(into: *Layer, layers: []const *Layer) Layer.Error!bool {
+    var level = layers.len;
+    while (level > 0) {
         level -= 1;
-        try gather(merged, old.layers[level]);
+        const from = layers[level];
+        var index: u64 = 0;
+        while (kernel.store.next(from.store, &index)) : (index += 1) {
+            if (index >= into.pages) break;
+            if (kernel.store.get(into.store, index) != null) continue;
+            // Looked for again when a page comes back between the two looks.
+            const found: ?*kernel.Page = while (true) {
+                if (kernel.store.getRef(from.store, index)) |page| break page;
+                var entry: u64 = 0;
+                if (kernel.store.look(from.store, index, &entry) != null) continue;
+                if (Away.slotOf(entry) != 0) return false;
+                break null;
+            };
+            const page = found orelse continue;
+            _ = (try into.keep(index, page)) orelse return error.OutOfMemory;
+        }
+    }
+    return true;
+}
+
+/// Under the module's lock: `merged`, the pages of the `count` layers of
+/// `merging`'s chain from `at` up (all of them when `gathered`, else as far
+/// as [`gatherApart`] went, the rest gathered here), listed and put in their
+/// place as one shared layer. The machine runs on: faults go on through the
+/// old chain until the new one is in place, and both give the same bytes.
+/// On a failure `merged` is still unlisted, the caller's to put.
+pub fn place(merging: *Region, at: u32, count: u32, merged: *Layer, gathered: bool) Layer.Error!void {
+    const old = merging.chain;
+    if (!gathered) {
+        var level = at + count;
+        while (level > at) {
+            level -= 1;
+            try gather(merged, old.layers[level]);
+        }
     }
     const chain = kernel.heap.make(Chain) orelse return error.OutOfMemory;
     chain.depth = old.depth - count + 1;
     @memcpy(chain.layers[0..at], old.layers[0..at]);
     chain.layers[at] = merged;
     @memcpy(chain.layers[at + 1 .. chain.depth], old.layers[at + count .. old.depth]);
+    merged.enlist();
     merged.under += 1;
     merged.hold();
     @atomicStore(*Chain, &merging.chain, chain, .release);
     freeze.waitForFaults(merging);
     for (old.layers[at .. at + count]) |layer| {
         layer.under -= 1;
-        layer.put();
+        // Freed, if this was its last reference, once the module's lock is
+        // released, as every free of a layer is.
+        layer.putLater();
     }
     freeze.retire(old);
 }

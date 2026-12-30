@@ -53,6 +53,26 @@ pub fn host_service_waits(service: &str, why: &str) {
     }
 }
 
+/// Says what a host service runs without, and why, once and again only
+/// when the reason changes: it starts, without `what`.
+pub fn host_service_without(service: &str, what: &str, why: &str) {
+    if new(format!("host service {service} {what}"), why) {
+        tracing::warn!(
+            service,
+            what,
+            why,
+            "a host service runs without something it may be given"
+        );
+    }
+}
+
+/// Says that a host service has `what` again, when it was said it had not.
+pub fn host_service_has(service: &str, what: &str) {
+    if over(&format!("host service {service} {what}")) {
+        tracing::info!(service, what, "a host service has it again");
+    }
+}
+
 /// Says that nothing holds `service` back any more.
 pub fn host_service_goes_on(service: &str) {
     if over(&format!("host service {service}")) {

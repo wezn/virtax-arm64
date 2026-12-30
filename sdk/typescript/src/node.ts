@@ -107,6 +107,7 @@ export interface Nodes {
   machines(node: NodeName): Promise<Machine[]>;
 
   join(node: { kind: Exclude<NodeKind, "control">; name: NodeName; at: string }): Promise<Node>;
+  /** Drains the worker and, unless `wait` is false, waits until it is drained, or serves again because someone has meanwhile undrained it, and answers it as it is then. The cluster's events about it are followed and it is read at each, and at least every 3 s beside them; there is no time limit of its own, and aborting `signal` gives up the wait only, never the drain. */
   drain(node: NodeName, options?: { wait?: boolean } & Cancel): Promise<Node>;
   undrain(node: NodeName): Promise<Node>;
   exclude(node: NodeName): Promise<Node>;

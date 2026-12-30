@@ -162,7 +162,7 @@ impl Backend for Gpu {
         Ok(positions)
     }
 
-    fn shutdown(&mut self) -> Ending {
+    fn end(&mut self) -> Ending {
         let mut ending = Ending::default();
         if let Some(worker) = self.worker.take() {
             worker.stop.set();
@@ -172,7 +172,7 @@ impl Backend for Gpu {
     }
 
     fn reset(&mut self) -> Ending {
-        let mut ending = self.shutdown();
+        let mut ending = self.end();
         let renderer = self.renderer.clone();
         let endings = self.endings.clone();
         ending.then(move || {
@@ -196,7 +196,7 @@ impl Backend for Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
-        self.shutdown().end();
+        self.end().end();
     }
 }
 

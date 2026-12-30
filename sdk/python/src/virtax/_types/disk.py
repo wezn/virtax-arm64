@@ -82,7 +82,12 @@ class Disk:
     doubtful: str | None
     """Why what the disk holds cannot be vouched for: a layer it shares was told whole naming a place in the pool that
     another layer holds, so what that layer wrote there may be another layer's. Such a disk is not copied and no machine
-    is started from it (DiskInDoubt). From rules 5."""
+    is started from it (DiskInDoubt), from rules 5. From the rules that hold it, it is put to no new use either: no
+    machine is made with it, it is plugged into none, and no machine that has it is captured. A machine that has it
+    runs on."""
+    lost: str | None
+    """The worker whose local store does not have the disk's newest writes, as it said: such a disk can be removed and
+    is not used (DiskLost) unless that worker's store comes back with them. From rules 12."""
     architecture: Architecture | str | None
     """For a disk made from an OCI image: the architecture of the image's variant it was made of, and so of the
     programs it holds; kept with every copy of it. A disk made empty or from a URL has none. From rules 8."""

@@ -19,13 +19,47 @@ pub struct Imported {
 
 const STEP: usize = 4 << 20;
 
-fn next_data(file: &File, from: u64, size: u64) -> u64 {
+/// Where the next data of `file` lies from `from` on: `size` when the
+/// file says none is left (ENXIO). Any other failure of the look is the
+/// failure it is, never taken for the file's end.
+fn next_data(file: &File, from: u64, size: u64) -> std::io::Result<u64> {
     let Ok(offset) = libc::off_t::try_from(from) else {
-        return from;
+        return Ok(from);
     };
+    match looked(file, offset) {
+        Ok(found) => Ok(found),
+        Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+            Ok(if from < size { size } else { from })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn looked(file: &File, offset: libc::off_t) -> std::io::Result<u64> {
+    #[cfg(feature = "testing")]
+    if let Some(errno) = LOOK_FAILS.with(|fails| {
+        fails
+            .get()
+            .filter(|(from, _)| i64::try_from(*from).is_ok_and(|from| offset >= from))
+            .map(|(_, errno)| errno)
+    }) {
+        return Err(std::io::Error::from_raw_os_error(errno));
+    }
     // SAFETY: lseek on a descriptor this function borrows; it reads no memory.
     let found = unsafe { libc::lseek(file.as_raw_fd(), offset, libc::SEEK_DATA) };
-    u64::try_from(found).unwrap_or(if from < size { size } else { from })
+    u64::try_from(found).map_err(|_| std::io::Error::last_os_error())
+}
+
+#[cfg(feature = "testing")]
+thread_local! {
+    static LOOK_FAILS: std::cell::Cell<Option<(u64, i32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// For a test: every look for data at `from` or past it, on this thread,
+/// fails with `errno`, as a failing device answers; None ends it.
+#[cfg(feature = "testing")]
+pub fn look_for_data_fails(from: Option<(u64, i32)>) {
+    LOOK_FAILS.with(|fails| fails.set(from));
 }
 
 impl Engine {
@@ -56,7 +90,10 @@ impl Engine {
         let mut at = 0u64;
         let mut data = 0u64;
         while at < size {
-            let found = next_data(&file, at, size);
+            let found = next_data(&file, at, size).map_err(|source| EngineError::Io {
+                what: format!("looking for data in {} at {at}", path.display()),
+                source,
+            })?;
             at = found.max(at) / BLOCK as u64 * BLOCK as u64;
             if at >= size {
                 break;

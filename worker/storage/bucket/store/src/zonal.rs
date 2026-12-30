@@ -180,6 +180,9 @@ pub enum Misread {
     /// The description says the object holds this many bytes more than it
     /// does, its bytes as they are.
     Overstated(u64),
+    /// Each range ends this many bytes short of what was asked and the
+    /// object holds, and says it has ended.
+    Short(u64),
 }
 
 /// `ranges` each as two, then an empty last at the offset asked that ends it.
@@ -275,6 +278,15 @@ fn misanswered(
                             asked.read_id,
                         ),
                     ]
+                }
+                Misread::Short(by) => {
+                    let len = content.len().saturating_sub(by as usize);
+                    vec![range_of(
+                        asked.read_offset,
+                        content[..len].to_vec(),
+                        range.range_end,
+                        asked.read_id,
+                    )]
                 }
                 Misread::Overstated(_) => vec![range_of(
                     asked.read_offset,

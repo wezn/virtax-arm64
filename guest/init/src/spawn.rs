@@ -37,6 +37,9 @@ pub struct Started {
 
 pub struct Joined {
     pub pid: i32,
+    /// The process between init and the command, which waits for it and
+    /// writes how it ended to `report`: init's own child.
+    pub reporter: i32,
     pub report: OwnedFd,
 }
 
@@ -219,16 +222,21 @@ unsafe fn become_it(prepared: &Prepared, failures: RawFd) -> ! {
         if prepared.terminal {
             libc::ioctl(0, libc::TIOCSCTTY, 0);
         }
-        libc::syscall(
-            libc::SYS_close_range,
-            3,
-            libc::c_uint::MAX,
-            libc::CLOSE_RANGE_CLOEXEC,
-        );
         let failed = |failures: RawFd| -> ! {
             tell(failures, *libc::__errno_location());
             libc::_exit(127)
         };
+        // Every descriptor but the three is closed at the exec, or the
+        // command is not started: none of init's own reaches it.
+        if libc::syscall(
+            libc::SYS_close_range,
+            3,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        ) < 0
+        {
+            failed(failures);
+        }
         // glibc's set*id wrappers signal every thread it knows of and wait for them; after a raw
         // clone3 it still counts the parent's threads, so the system calls are made directly.
         let groups = libc::syscall(
@@ -366,6 +374,7 @@ unsafe fn mounts_of_its_own() {
 pub struct Starting {
     pub pid: i32,
     pub pidfd: Option<OwnedFd>,
+    reporter: i32,
     report: OwnedFd,
     failures: OwnedFd,
 }
@@ -387,6 +396,7 @@ impl Starting {
         match got {
             0 => Ok(Joined {
                 pid: self.pid,
+                reporter: self.reporter,
                 report: self.report,
             }),
             4 => Err(io::Error::from_raw_os_error(i32::from_le_bytes(bytes))),
@@ -451,7 +461,7 @@ pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Starting> 
                 libc::_exit(0)
             }
         }
-        1.. => {
+        reporter @ 1.. => {
             drop((failing, reporting));
             let pid = read_number(&report)?
                 .filter(|pid| *pid > 0)
@@ -466,6 +476,7 @@ pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Starting> 
             Ok(Starting {
                 pid,
                 pidfd,
+                reporter,
                 report,
                 failures,
             })

@@ -487,6 +487,36 @@ async fn a_machine_is_prepared_over_the_assets_this_worker_kept_under_the_name_i
     );
 }
 
+#[tokio::test]
+async fn a_machine_not_prepared_leaves_the_vmm_s_telemetry_naming_no_machine() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let storage = Storage::new(
+        &cache.path().join("no-storage.sock"),
+        tokio::runtime::Handle::current(),
+    );
+    let sink = virtax_program::telemetry::VmmSink::default();
+    let orders = Orders::with_telemetry(
+        storage,
+        cache.path().to_path_buf(),
+        CancellationToken::new(),
+        Some(sink.clone()),
+    );
+    orders
+        .prepare(Request::new(preparing(&two.second, None)))
+        .await
+        .expect_err("plain memory cannot be prepared");
+    assert!(
+        spare(&orders).await,
+        "nothing is held after the machine is not prepared"
+    );
+    assert_eq!(
+        sink.machine(),
+        None,
+        "the spare vmm's telemetry names no machine"
+    );
+}
+
 /// What `end` does while it lets go of a machine's disks: it holds what the
 /// vmm holds and waits, from a thread of its own, for an answer that only the
 /// runtime's I/O brings. An order that looks at the vmm meanwhile must not
@@ -1004,4 +1034,230 @@ async fn a_vmm_that_stops_ends_its_streams_finished_only_when_its_machine_stoppe
             );
         }
     }
+}
+
+#[tokio::test]
+async fn a_state_taken_on_the_assets_before_its_tree_changed_is_not_carried_on_over_the_new_files()
+{
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let (old, _) = made(&two.first, cache.path());
+    std::thread::sleep(crate::assets::look::SETTLED + std::time::Duration::from_millis(50));
+    // Shown again, settled: its digest is kept under the tree's look.
+    let (again, _) = made(&two.first, cache.path());
+    assert_eq!(again, old);
+    // An upgrade replaces a file of the tree, and the assets kept of the old
+    // files are gone from the cache.
+    let new = two.first.join("init/.root.new");
+    fs::write(&new, vec![9u8; 5000]).expect("write");
+    fs::rename(&new, two.first.join("init/root")).expect("rename");
+    fs::remove_file(seen::kept(cache.path(), &old)).expect("the old assets kept");
+    let status = orders_in(cache.path())
+        .take(Request::new(taking(
+            &two.first,
+            Some(state(old.as_str())),
+            None,
+        )))
+        .await
+        .expect_err("a state is not carried on over files other than it was taken on");
+    let other = refusal(&status);
+    assert_eq!(other.taken, old.as_str());
+    let (now, _) = made(&two.first, cache.path());
+    assert_ne!(now, old);
+    assert_eq!(
+        other.handed.as_deref(),
+        Some(now.as_str()),
+        "the tree's new assets are named"
+    );
+}
+
+/// A console typing into a machine that reads none of it: each try is
+/// counted, and the bytes are given back untaken.
+fn untaken(
+    tries: Arc<std::sync::atomic::AtomicUsize>,
+) -> impl Fn(Vec<u8>) -> std::future::Ready<(usize, Vec<u8>)> {
+    move |bytes| {
+        tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::ready((0, bytes))
+    }
+}
+
+fn typed(bytes: &[u8]) -> Result<proto::ConsoleRequest, Status> {
+    Ok(proto::ConsoleRequest {
+        typed: Some(proto::Characters {
+            bytes: bytes.to_vec(),
+        }),
+    })
+}
+
+/// What is typed into a machine that reads none of it waits for the
+/// machine, ever longer between tries, and ends once the vmm stops.
+#[tokio::test(start_paused = true)]
+async fn typing_into_a_machine_that_reads_nothing_waits_for_it_and_ends_with_the_vmm() {
+    let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (send, sent) = tokio::sync::mpsc::channel(4);
+    send.send(typed(&[b'x'; 4096])).await.unwrap();
+    let stopping = CancellationToken::new();
+    let typing = tokio::spawn(super::typing(
+        tokio_stream::wrappers::ReceiverStream::new(sent),
+        stopping.clone(),
+        untaken(Arc::clone(&tries)),
+    ));
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let tried = tries.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        tried <= 60,
+        "a machine that reads nothing is tried {tried} times in 10 s"
+    );
+    stopping.cancel();
+    tokio::time::timeout(Duration::from_secs(1), typing)
+        .await
+        .expect("the typing ends with the vmm")
+        .unwrap();
+    drop(send);
+}
+
+/// What is typed into a machine that reads none of it ends once its console
+/// is gone.
+#[tokio::test(start_paused = true)]
+async fn typing_into_a_machine_that_reads_nothing_ends_with_its_console() {
+    let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (send, sent) = tokio::sync::mpsc::channel(4);
+    send.send(typed(b"ls\n")).await.unwrap();
+    let typing = tokio::spawn(super::typing(
+        tokio_stream::wrappers::ReceiverStream::new(sent),
+        CancellationToken::new(),
+        untaken(Arc::clone(&tries)),
+    ));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(send);
+    tokio::time::timeout(Duration::from_secs(1), typing)
+        .await
+        .expect("the typing ends with its console")
+        .unwrap();
+}
+
+/// What is typed into a machine that reads none of it ends once its console
+/// is cut, as a call reset by its client is.
+#[tokio::test(start_paused = true)]
+async fn typing_into_a_machine_that_reads_nothing_ends_with_its_console_cut() {
+    let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (send, sent) = tokio::sync::mpsc::channel(4);
+    send.send(typed(b"ls\n")).await.unwrap();
+    let typing = tokio::spawn(super::typing(
+        tokio_stream::wrappers::ReceiverStream::new(sent),
+        CancellationToken::new(),
+        untaken(Arc::clone(&tries)),
+    ));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    send.send(Err(Status::cancelled("the console's call was reset")))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), typing)
+        .await
+        .expect("the typing ends with its console cut")
+        .unwrap();
+    drop(send);
+}
+
+/// A stop given while a machine that restarted itself waits for its disks'
+/// storage servers to let go of its memory says the machine gone at once,
+/// before it waits for the end: the wait then ends, and the stop never
+/// waits on a storage server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_given_while_a_restart_waits_on_its_storage_servers_says_the_machine_gone_at_once() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = Arc::new(orders_in(cache.path()));
+    orders
+        .take(Request::new(taking(&two.first, None, None)))
+        .await
+        .expect("taken");
+    let leaving = Arc::new(crate::vm::virtio::vhost_user::Leaving::default());
+    {
+        let mut holding = lock(&orders.shared.holding);
+        let Holding::Busy(held) = &mut *holding else {
+            panic!("the machine is taken");
+        };
+        held.phase = Phase::Running;
+        held.run = 1;
+        held.ending = true;
+        held.leaving = Some(leaving.clone());
+    }
+    let stopping = orders.clone();
+    let stopped = tokio::spawn(async move {
+        stopping
+            .stop(Request::new(crate::proto::StopRequest { grace: None }))
+            .await
+    });
+    let began = std::time::Instant::now();
+    while !leaving.is_gone() && began.elapsed() < Duration::from_millis(500) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let said_gone = leaving.is_gone();
+    let waited = !stopped.is_finished();
+    // The end is said either way, so that the stop never hangs the test.
+    {
+        let mut holding = lock(&orders.shared.holding);
+        let Holding::Busy(held) = &mut *holding else {
+            panic!("the machine is held");
+        };
+        held.ending = false;
+        held.leaving = None;
+        held.phase = Phase::Stopped;
+    }
+    orders.shared.ended.notify_all();
+    let answer = tokio::time::timeout(Duration::from_secs(5), stopped)
+        .await
+        .expect("the stop ends once the end is said")
+        .expect("it ran");
+    let _ = answer;
+    assert!(said_gone, "the stop says the machine gone before it waits");
+    assert!(waited, "and waits for the end to be said");
+}
+
+/// A vmm built ahead restores a state only over the assets it was taken on,
+/// as a start from a state takes it (`taken_on`): a state that names none is
+/// not restored over a machine built ahead over some, nor one that names them
+/// in words no name has, and a state over the same assets is.
+#[tokio::test]
+async fn a_vmm_built_ahead_restores_a_state_only_over_the_assets_it_names() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let (prepared_on, _) = made(&two.first, cache.path());
+    assert!(super::restored_over(prepared_on.as_str(), Some(&prepared_on)).is_ok());
+    assert!(super::restored_over("", None).is_ok(), "none over none");
+    let none = super::restored_over("", Some(&prepared_on))
+        .expect_err("a state naming no assets is not restored over some");
+    assert_eq!(refusal(&none).taken, "");
+    assert_eq!(refusal(&none).handed.as_deref(), Some(prepared_on.as_str()));
+    let wrong = super::restored_over("not a name", Some(&prepared_on))
+        .expect_err("a state naming its assets wrongly is not restored");
+    assert_eq!(wrong.code(), tonic::Code::InvalidArgument);
+}
+
+/// A start or a restore that fails for a register this host does not take
+/// says so with the register named (NotTaken), under whatever context it
+/// gathered on its way; any other still cannot start.
+#[test]
+fn a_register_this_host_does_not_take_is_said_as_such_and_any_other_failure_cannot_start() {
+    let refused =
+        anyhow::Error::new(crate::vm::NotTaken(String::from("MSR 0x3a"))).context("processor 0");
+    let status = super::not_started(&refused);
+    let not = virtax_program::failure_detail::<proto::NotTaken>(&status, "virtax.vmm.NotTaken")
+        .expect("named as a register not taken");
+    assert_eq!(not.register, "MSR 0x3a");
+    assert!(
+        status
+            .message()
+            .contains("this host does not take the machine's MSR 0x3a")
+    );
+    let other = super::not_started(&anyhow::anyhow!("no room"));
+    assert!(
+        virtax_program::failure_detail::<virtax_machine::proto::CannotStart>(
+            &other,
+            "virtax.machine.CannotStart"
+        )
+        .is_some()
+    );
 }

@@ -372,6 +372,7 @@ fn moved_away(state: &mut State) {
             live: Some(live.clone()),
             open: Some("worker-1".into()),
             held: Some("worker-1".into()),
+            lost: None,
             left: None,
         },
     );

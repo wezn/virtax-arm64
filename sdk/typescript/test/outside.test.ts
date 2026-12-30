@@ -50,7 +50,7 @@ async function client(options: { apiKey?: string } = {}): Promise<Client> {
 test("https:// is one endpoint over TLS: every call carries the proof and nothing follows a leader", async () => {
   const server = await behindTls("localhost", "authority.pem");
   const c = await client({ apiKey: "secret-1" });
-  expect(await c.network.get("net_n1")).toEqual({ id: "net_n1", name: "office" });
+  expect(await c.network.get("net_n1")).toEqual({ id: "net_n1", name: "office", made: expect.any(Date) });
   await c.network.get("net_n1");
   expect(server.calls.map((call) => [call.method, call.authorization])).toEqual([
     ["Network.Get", "Bearer secret-1"],

@@ -303,6 +303,10 @@ impl HttpClient for Fake {
 struct Kept {
     ordered: Mutex<HashMap<String, Ordered>>,
     proofs: Mutex<usize>,
+    /// Whether a proof is in place.
+    proving: Mutex<bool>,
+    /// How many of the next asks to take the proof away fail.
+    failing: Mutex<usize>,
 }
 
 impl Keeper for Kept {
@@ -332,10 +336,21 @@ impl Keeper for Kept {
 
     async fn prove(&self, _: Prove) -> Result<(), String> {
         *self.proofs.lock().unwrap() += 1;
+        *self.proving.lock().unwrap() = true;
         Ok(())
     }
 
-    async fn proved(&self, _: &str) {}
+    async fn proved(&self, _: &str) {
+        let mut failing = self.failing.lock().unwrap();
+        match *failing {
+            0 => *self.proving.lock().unwrap() = false,
+            _ => *failing -= 1,
+        }
+    }
+
+    fn proving(&self, _: &str) -> bool {
+        *self.proving.lock().unwrap()
+    }
 }
 
 async fn bound(fake: &Fake, key: &[u8]) -> Result<(Account, AccountCredentials), Error> {
@@ -359,6 +374,10 @@ async fn again(fake: &Fake, credentials: &AccountCredentials) -> Account {
         .from_credentials(credentials)
         .await
         .unwrap()
+}
+
+fn directory() -> String {
+    format!("{AT}/dir")
 }
 
 fn names() -> Vec<String> {
@@ -396,9 +415,16 @@ async fn an_order_processing_for_ten_minutes_is_waited_for_and_only_one_is_made(
     let (account, _) = bound(&fake, &mac()).await.unwrap();
     let kept = Kept::default();
     let started = tokio::time::Instant::now();
-    let got = see_through(&kept, &account, "own-app", &names(), Challenge::Dns01)
-        .await
-        .expect("the certificate is issued");
+    let got = see_through(
+        &kept,
+        &account,
+        &directory(),
+        "own-app",
+        &names(),
+        Challenge::Dns01,
+    )
+    .await
+    .expect("the certificate is issued");
     assert!(started.elapsed() >= Duration::from_secs(600));
     assert_eq!(fake.authority().orders.len(), 1);
     assert_eq!(fake.authority().finalized, 1);
@@ -419,7 +445,15 @@ async fn an_order_is_resumed_after_a_restart_and_not_made_again() {
         let (kept, fake) = (kept.clone(), fake.clone());
         tokio::spawn(async move {
             let _ = fake;
-            see_through(&*kept, &account, "own-app", &names(), Challenge::Dns01).await
+            see_through(
+                &*kept,
+                &account,
+                &directory(),
+                "own-app",
+                &names(),
+                Challenge::Dns01,
+            )
+            .await
         })
     };
     while fake.authority().finalized == 0 {
@@ -429,9 +463,16 @@ async fn an_order_is_resumed_after_a_restart_and_not_made_again() {
     first.abort();
     let _ = first.await;
     let account = again(&fake, &credentials).await;
-    let got = see_through(&*kept, &account, "own-app", &names(), Challenge::Dns01)
-        .await
-        .expect("the order made before the restart is issued");
+    let got = see_through(
+        &*kept,
+        &account,
+        &directory(),
+        "own-app",
+        &names(),
+        Challenge::Dns01,
+    )
+    .await
+    .expect("the order made before the restart is issued");
     assert_eq!(fake.authority().orders.len(), 1, "no second order");
     assert_eq!(fake.authority().finalized, 1, "not finalized again");
     for_its_key(&got);
@@ -445,19 +486,33 @@ async fn an_order_the_authority_says_is_invalid_fails_and_the_next_try_makes_one
     fake.authority().fate = Some(Fate::Invalid);
     let (account, _) = bound(&fake, &mac()).await.unwrap();
     let kept = Kept::default();
-    let why = see_through(&kept, &account, "own-app", &names(), Challenge::Dns01)
-        .await
-        .err()
-        .expect("an invalid order gives no certificate");
+    let why = see_through(
+        &kept,
+        &account,
+        &directory(),
+        "own-app",
+        &names(),
+        Challenge::Dns01,
+    )
+    .await
+    .err()
+    .expect("an invalid order gives no certificate");
     assert_eq!(why, "the authority could not issue the certificate");
     assert!(
         kept.ordered("own-app").is_none(),
         "the dead order is forgotten"
     );
     fake.authority().fate = Some(Fate::Issued);
-    let got = see_through(&kept, &account, "own-app", &names(), Challenge::Dns01)
-        .await
-        .expect("the new order is issued");
+    let got = see_through(
+        &kept,
+        &account,
+        &directory(),
+        "own-app",
+        &names(),
+        Challenge::Dns01,
+    )
+    .await
+    .expect("the new order is issued");
     assert_eq!(fake.authority().orders.len(), 2, "exactly one new order");
     for_its_key(&got);
 }
@@ -470,17 +525,92 @@ async fn an_order_not_answered_within_half_an_hour_is_kept_and_seen_through_at_t
     let fake = Fake::new(Duration::from_secs(45 * 60));
     let (account, _) = bound(&fake, &mac()).await.unwrap();
     let kept = Kept::default();
-    let why = see_through(&kept, &account, "own-app", &names(), Challenge::Dns01)
-        .await
-        .err()
-        .expect("not answered within half an hour");
+    let why = see_through(
+        &kept,
+        &account,
+        &directory(),
+        "own-app",
+        &names(),
+        Challenge::Dns01,
+    )
+    .await
+    .err()
+    .expect("not answered within half an hour");
     assert!(why.contains("half an hour"), "{why}");
     assert!(kept.ordered("own-app").is_some(), "the order is kept");
     tokio::time::sleep(Duration::from_secs(3600)).await;
-    let got = see_through(&kept, &account, "own-app", &names(), Challenge::Dns01)
-        .await
-        .expect("the same order is issued at the next try");
+    let got = see_through(
+        &kept,
+        &account,
+        &directory(),
+        "own-app",
+        &names(),
+        Challenge::Dns01,
+    )
+    .await
+    .expect("the same order is issued at the next try");
     assert_eq!(fake.authority().orders.len(), 1);
     assert_eq!(fake.authority().finalized, 1);
     for_its_key(&got);
+}
+
+/// An order kept of another issuer (the issuer changed since it was made) is
+/// dropped without being asked of anyone: one order is made of this issuer,
+/// and the certificate is issued.
+#[tokio::test(start_paused = true)]
+async fn an_order_kept_of_another_issuer_is_dropped_and_one_is_made_of_this_one() {
+    let fake = Fake::new(Duration::from_secs(60));
+    let (account, _) = bound(&fake, &mac()).await.unwrap();
+    let kept = Kept::default();
+    kept.order(
+        "own-app",
+        Some(Ordered {
+            url: String::from("https://acme-staging.elsewhere.test/order/7"),
+            key: Vec::new(),
+            at: 0,
+        }),
+    )
+    .await
+    .unwrap();
+    let got = see_through(
+        &kept,
+        &account,
+        &directory(),
+        "own-app",
+        &names(),
+        Challenge::Dns01,
+    )
+    .await
+    .expect("issued by this issuer");
+    for_its_key(&got);
+    assert_eq!(
+        fake.authority().orders.len(),
+        1,
+        "one order, of this issuer"
+    );
+    let ordered = kept.ordered("own-app").expect("the new order is kept");
+    assert!(ordered.url.starts_with(AT), "{}", ordered.url);
+}
+
+/// The proof is taken away whatever comes of the order: one left in place
+/// because taking it away failed is taken away before the order is done
+/// with.
+#[tokio::test(start_paused = true)]
+async fn a_proof_left_in_place_is_taken_away_once_the_order_is_seen_through() {
+    let fake = Fake::new(Duration::from_secs(60));
+    let (account, _) = bound(&fake, &mac()).await.unwrap();
+    let kept = Kept::default();
+    *kept.failing.lock().unwrap() = 1;
+    see_through(
+        &kept,
+        &account,
+        &directory(),
+        "own-app",
+        &names(),
+        Challenge::Dns01,
+    )
+    .await
+    .expect("issued");
+    assert_eq!(*kept.proofs.lock().unwrap(), 1, "proved once");
+    assert!(!kept.proving("own-app"), "nothing of the proof is left");
 }

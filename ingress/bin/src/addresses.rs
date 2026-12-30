@@ -46,6 +46,24 @@ impl AddressBlock {
         other.prefix <= self.prefix && other.contains(self.network)
     }
 
+    /// The block `text` names when its address is not the block's first, as
+    /// one a cluster agreed before such a block was refused: its network.
+    /// None for what is no block however read.
+    pub fn network_of(text: &str) -> Option<Self> {
+        let (address, prefix) = text.split_once('/')?;
+        let address: IpAddr = address.parse().ok()?;
+        let most = if address.is_ipv4() { 32 } else { 128 };
+        let prefix = prefix.parse::<u8>().ok().filter(|prefix| *prefix <= most)?;
+        let block = Self {
+            network: address,
+            prefix,
+        };
+        Some(Self {
+            network: block.first(),
+            prefix,
+        })
+    }
+
     fn first(&self) -> IpAddr {
         match self.network {
             IpAddr::V4(network) => {

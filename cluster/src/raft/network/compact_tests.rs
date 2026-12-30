@@ -103,7 +103,8 @@ async fn sent(d: u8, rules: u32, says: &[bool]) -> Vec<&'static str> {
         stop.clone(),
     ));
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut network = Network::new(NodeProof::new(None)).following(Arc::new(AtomicU32::new(rules)));
+    let mut network = Network::new(NodeProof::new(None).expect("a key a call can carry"))
+        .following(Arc::new(AtomicU32::new(rules)));
     let mut peer = network.new_client(1, &BasicNode::new(at.to_string())).await;
     for _ in says {
         peer.append_entries(request(), RPCOption::new(Duration::from_secs(5)))

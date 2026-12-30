@@ -317,8 +317,42 @@ pub(crate) fn try_directory() -> PathBuf {
     PathBuf::from(std::env::var("VIRTAX_TRY_DIR").unwrap_or_else(|_| "/tmp".into()))
 }
 
+/// Where the tests' put-away files are made: VIRTAX_TRY_AWAY_DIR, else
+/// /var/tmp, never the try directory (often a tmpfs /tmp). A file system that
+/// keeps its files in memory is refused here, as the module refuses it.
 pub(crate) fn away_directory() -> PathBuf {
-    std::env::var_os("VIRTAX_TRY_AWAY_DIR").map_or_else(try_directory, PathBuf::from)
+    let directory = std::env::var_os("VIRTAX_TRY_AWAY_DIR")
+        .map_or_else(|| PathBuf::from("/var/tmp"), PathBuf::from);
+    assert!(
+        !in_memory(&directory),
+        "{} keeps its files in memory (tmpfs, ramfs or hugetlbfs), and the host module refuses a put-away file on it: set VIRTAX_TRY_AWAY_DIR to a directory on a disk",
+        directory.display()
+    );
+    directory
+}
+
+/// Whether `path` is on a file system that keeps its files in memory: tmpfs
+/// ramfs or hugetlbfs, by its statfs type.
+pub(crate) fn in_memory(path: &std::path::Path) -> bool {
+    const TMPFS: i64 = 0x0102_1994;
+    const RAMFS: i64 = 0x8584_58f6;
+    const HUGETLBFS: i64 = 0x9584_58f6;
+    let name =
+        std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("a path with no NUL");
+    let mut found = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: a NUL-terminated path, and room for the statfs it is given.
+    let asked = unsafe { libc::statfs(name.as_ptr(), found.as_mut_ptr()) };
+    assert_eq!(
+        asked,
+        0,
+        "the file system of {} cannot be told: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: statfs succeeded and filled it.
+    #[allow(clippy::unnecessary_cast)]
+    let kind = unsafe { found.assume_init() }.f_type as i64;
+    kind == TMPFS || kind == RAMFS || kind == HUGETLBFS
 }
 
 pub(crate) fn quiet() -> bool {

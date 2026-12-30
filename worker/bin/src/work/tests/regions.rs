@@ -132,7 +132,7 @@ async fn each_regions_pages_stand_in_place_of_its_own_round_0_layer_on_a_machine
     .unwrap()
     .answering(asked);
     let working = tokio::spawn(worker.work(stop.clone()));
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    let tap = crate::taps::first("vx", "m", "eth0");
     local
         .change(|state| {
             if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
@@ -234,6 +234,7 @@ async fn each_regions_pages_stand_in_place_of_its_own_round_0_layer_on_a_machine
                     shape,
                     boot,
                     taken: Some(crate::state::Taken {
+                        of: None,
                         on: "worker-0".into(),
                         state: Saved(Vec::new()),
                         memory: vec![

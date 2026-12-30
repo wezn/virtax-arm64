@@ -102,6 +102,7 @@ fn at_the_eighth_rules_a_join_under_a_control_node_s_name_is_refused() {
                 build: String::from("b"),
                 applies: Some(crate::APPLIES),
                 size: None,
+                of_itself: false,
             })),
         );
     };

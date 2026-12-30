@@ -456,3 +456,101 @@ async fn a_volume_ordered_warm_and_held_and_attached_meanwhile_is_told_only_as_o
     drop(worker);
     server.stop().await;
 }
+
+/// A vmm that dies while another attaches the volume at once: the session
+/// of the first, ending after the second's socket is bound at the same path,
+/// leaves that socket where it is, and the second is served.
+#[tokio::test]
+async fn a_session_that_ends_after_the_next_attaches_leaves_the_next_ones_socket() {
+    let server = Server::start().await;
+    let worker = server.talk().await;
+    let answering = tokio::spawn(answer_everything(worker, 1 << 20));
+    let volume = "disk-next";
+    virtax_storage::socket_removed_after(volume, Duration::from_millis(600));
+    let socket = virtax_storage::vhost_socket(&server.blocks(), &volume.into());
+    let mut first = helper("helper_attach_then_exec")
+        .env(ATTACH_BLOCKS, server.blocks())
+        .env(ATTACH_VOLUME, volume)
+        .env(ATTACH_EXEC, "sleep\u{1f}60")
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .expect("the first vmm starts");
+    let started = tokio::time::Instant::now();
+    while !socket.exists() {
+        assert!(started.elapsed() < PATIENCE, "the first vmm attaches");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The first vmm dies; its session ends, and waits before it removes its
+    // socket. The next attaches meanwhile, at the same path.
+    first.kill().expect("the first vmm is killed");
+    let _ = first.wait();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    server
+        .storage()
+        .attach(AttachRequest {
+            volume: volume.to_owned(),
+            r#as: "data".to_owned(),
+            machine: String::new(),
+        })
+        .await
+        .expect("the next vmm attaches");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(
+        socket.exists(),
+        "the next vmm's socket is where it connects"
+    );
+    let connected = tokio::task::spawn_blocking({
+        let socket = socket.clone();
+        move || std::os::unix::net::UnixStream::connect(socket).is_ok()
+    })
+    .await
+    .expect("the connect is tried");
+    assert!(connected, "the next vmm can connect to it");
+    answering.abort();
+    server.stop().await;
+}
+
+/// An attach whose warm has ended when its volume is let go (dropped or
+/// given up here) is refused, and nothing is served for the volume: an
+/// attachment is registered only while nothing let the volume go since the
+/// attach began.
+#[tokio::test]
+async fn an_attach_whose_volume_is_let_go_after_its_warm_is_refused_and_serves_nothing() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    let pause = virtax_storage::attach_paused::after_warm("disk-let-go");
+    let attaching = tokio::spawn({
+        let mut storage = server.storage();
+        async move {
+            storage
+                .attach(AttachRequest {
+                    volume: "disk-let-go".to_owned(),
+                    r#as: "data".to_owned(),
+                    machine: String::new(),
+                })
+                .await
+        }
+    });
+    worker.answer_volume("disk-let-go", 1 << 20).await;
+    tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
+        .await
+        .expect("the attach's warm ends");
+    worker.order(ordered::Order::Drop(virtax_storage::OrderDrop {
+        volume: "disk-let-go".to_owned(),
+        removed: false,
+    }));
+    assert!(matches!(worker.told().await, told::Told::Dropped(_)));
+    pause.go.notify_one();
+    let attached = tokio::time::timeout(Duration::from_secs(10), attaching)
+        .await
+        .expect("the attach is answered")
+        .unwrap();
+    let socket = virtax_storage::vhost_socket(&server.blocks(), &"disk-let-go".into());
+    assert!(
+        attached.is_err(),
+        "an attach of a volume let go since it began is refused: {attached:?}"
+    );
+    assert!(!socket.exists(), "nothing is served for it");
+    drop(worker);
+    server.stop().await;
+}

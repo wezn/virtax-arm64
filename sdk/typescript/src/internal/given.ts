@@ -1,5 +1,21 @@
 import { inspect } from "node:util";
-import protobuf from "protobufjs";
+/** As much of a message's definition as asGiven reads: its fields, each with its name, its kind and the type it names. */
+interface Fielded {
+  readonly fieldsArray: readonly { readonly name: string; readonly type: string; readonly map: boolean; readonly repeated: boolean; readonly resolvedType: unknown }[];
+}
+
+/** As much of a set of definitions as asGiven reads: a method's request, by its service and name. */
+interface Methods {
+  lookupService(name: string): { readonly methods: Record<string, { readonly resolvedRequestType: unknown } | undefined> };
+}
+
+function fielded(resolved: unknown): resolved is Fielded {
+  return typeof resolved === "object" && resolved !== null && "fieldsArray" in resolved;
+}
+
+function enumerated(resolved: unknown): boolean {
+  return typeof resolved === "object" && resolved !== null && "valuesById" in resolved;
+}
 
 const widths: Record<string, readonly [least: number, beyond: number]> = {
   uint32: [0, 2 ** 32],
@@ -82,15 +98,15 @@ function number(field: string, name: string, type: string, value: unknown): void
   if (value < least || value >= beyond) throw refused("range", field, value, `>= ${least} && <= ${largest[type]}`);
 }
 
-function walk(type: protobuf.Type, message: Record<string, unknown>, path: string): void {
+function walk(type: Fielded, message: Record<string, unknown>, path: string): void {
   for (const field of type.fieldsArray) {
     const value = message[field.name];
     if (value === undefined || value === null) continue;
     const named = path === "" ? field.name : `${path}.${field.name}`;
     const each = (one: unknown, at: string) => {
-      if (field.resolvedType instanceof protobuf.Type) {
+      if (fielded(field.resolvedType)) {
         if (typeof one === "object" && one !== null && !(one instanceof Uint8Array)) walk(field.resolvedType, one as Record<string, unknown>, at);
-      } else if (!(field.resolvedType instanceof protobuf.Enum)) {
+      } else if (!enumerated(field.resolvedType)) {
         number(at, field.name, field.type, one);
       }
     };
@@ -101,8 +117,8 @@ function walk(type: protobuf.Type, message: Record<string, unknown>, path: strin
 }
 
 /** Refuses, before anything is sent, a request with a number its field cannot carry as it was given. */
-export function asGiven(root: protobuf.Root, path: string, request: object): void {
+export function asGiven(root: Methods, path: string, request: object): void {
   const [service, name] = path.slice(1).split("/") as [string, string];
   const type = root.lookupService(service).methods[name]?.resolvedRequestType;
-  if (type) walk(type, request as Record<string, unknown>, "");
+  if (fielded(type)) walk(type, request as Record<string, unknown>, "");
 }

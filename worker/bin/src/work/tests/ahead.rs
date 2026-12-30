@@ -100,7 +100,7 @@ async fn the_state_of_a_machine_handed_over_here_is_brought_before_the_move_is_a
     .unwrap()
     .answering(asked);
     let working = tokio::spawn(worker.work(stop.clone()));
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    let tap = crate::taps::first("vx", "m", "eth0");
     use crate::proto::workers_server::Workers;
 
     local
@@ -116,6 +116,7 @@ async fn the_state_of_a_machine_handed_over_here_is_brought_before_the_move_is_a
                     shape: state.machines[&MachineId::from("m")].shape.clone(),
                     boot: state.machines[&MachineId::from("m")].boot.clone(),
                     taken: Some(crate::state::Taken {
+                        of: None,
                         on: "worker-0".into(),
                         state: Saved(Vec::new()),
                         memory: Vec::new(),

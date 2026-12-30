@@ -1,0 +1,171 @@
+#!/bin/bash
+# Tests worker/try/nightly/depth on this computer, against no cluster: a stand-in ssh runs the stage's own commands
+# here, with a stand-in vx that answers as the control does for a machine whose capture sticks at 64 layers. Checked:
+# why() says what the machine waits for, what its point's disks wait on, its phase and worker, and the worker's last
+# line about it, read from a log written here as a real worker's is (its colours included); the figures are named
+# depth_WAY_STEP_s_gN at the generations figured, and none at the others; a way that ends on an error of any kind
+# fails its own check, and a way that makes no check at all is said failed after the ways end; a machine removed
+# with its disks takes them off the stage's list; and a step is not begun without the time its worst case takes.
+#
+#   worker/try/nightly/depth-test
+set -uo pipefail
+stage=$(cd "$(dirname "$0")" && pwd)
+here=$(mktemp -d)
+trap '[ -n "${KEEP:-}" ] || rm -rf "$here"' EXIT
+
+mkdir -p "$here/bin" "$here/home"
+: >"$here/home/virtax-env"
+cat >"$here/bin/ssh" <<'SSH'
+#!/bin/bash
+for command; do :; done
+exec bash -c "$command"
+SSH
+cat >"$here/bin/sudo" <<'SUDO'
+#!/bin/bash
+[ "$1" = -n ] && shift
+exec "$@"
+SUDO
+cat >"$here/bin/vx" <<'VX'
+#!/bin/bash
+[ "$1" = --json ] && shift
+case "$1 $2" in
+"machine get") echo '{"id":"'"$3"'","on":"worker-1","phase":"running","waiting":"its capture as point pnt_1 has not gone through yet, and is tried again: its memory on this worker has 64 layers, as many as a region may have, and cannot be frozen once more"}' ;;
+"point get") echo '{"id":"'"$3"'","disks":[{"name":"boot","disk":"dsk_b","waiting":"the worker that holds its machine has not frozen it yet"},{"name":"data","disk":"dsk_d"}]}' ;;
+"machine stop") echo stopped ;;
+"machine remove") echo removed ;;
+*) echo "no such call: $*" >&2; exit 2 ;;
+esac
+VX
+chmod +x "$here/bin/ssh" "$here/bin/sudo" "$here/bin/vx"
+
+HOME="$here/home" PATH="$here/bin:$PATH" python3 - "$stage" "$here" <<'PY'
+import importlib.machinery
+import importlib.util
+import sys
+import threading
+import time
+
+stage_dir, here = sys.argv[1], sys.argv[2]
+sys.path.insert(0, stage_dir)
+loader = importlib.machinery.SourceFileLoader("depth", f"{stage_dir}/depth")
+spec = importlib.util.spec_from_loader("depth", loader)
+depth = importlib.util.module_from_spec(spec)
+loader.exec_module(depth)
+nightly = depth.nightly
+nightly.SSH = ["ssh"]
+failed = []
+
+
+def expect(what, ok, detail=""):
+    print(f"{'ok' if ok else 'FAILED'}: {what}{': ' + detail if detail and not ok else ''}")
+    if not ok:
+        failed.append(what)
+
+
+def a_stage(budget=3600):
+    stage = object.__new__(nightly.Stage)
+    stage.name, stage.out, stage.label, stage.run = "depth", None, "virtax.test=nightly-1", "1"
+    stage.vx_path = f"{here}/bin/vx"
+    stage.lock = threading.Lock()
+    stage.logged, stage.checks, stage.figures, stage.notes = 0, [], {}, []
+    stage.left_behind, stage.inherited, stage.made, stage.removed = [], [], [], set()
+    stage.began, stage.budget, stage.reserve = time.monotonic(), budget, 0
+    stage.say = lambda line: None
+    return stage
+
+
+def a_depth(stage):
+    found = object.__new__(depth.Depth)
+    found.stage, found.counter, found.lock, found.disks = stage, 0, threading.Lock(), {}
+    found.logs = {"worker-1": f"{here}/worker.log", "worker-0": None}
+    return found
+
+
+machine = "mch_aa9e2f54adf627a59cb7"
+D, O = "\x1b[2m", "\x1b[0m"
+with open(f"{here}/worker.log", "w") as log:
+    log.write(f"{D}2026-12-26T20:01:00.1Z{O} INFO virtax_worker::work: another machine waits id=mch_other\n")
+    log.write(f"{D}2026-12-26T20:02:00.4Z{O} \x1b[32m INFO{O} virtax_worker::work: the machine's move waits until "
+              f"its capture is taken here id={machine} to=worker-0\n")
+    log.write(f"{D}2026-12-26T20:02:01.0Z{O} INFO virtax_worker::work: a line that says nothing of it id={machine}\n")
+
+# why(): the machine's own waiting first, its point's disks, its phase and worker, and the worker's last line.
+stage = a_stage()
+found = a_depth(stage)
+said = found.why(machine, "pnt_1")
+expect("why says what the machine waits for, first",
+       said.startswith("waiting for: its capture as point pnt_1 has not gone through yet") and "64 layers" in said,
+       said)
+expect("why says what the point's disks wait on", "boot: the worker that holds its machine has not frozen it yet"
+       in said and "data:" not in said, said)
+expect("why says its phase and worker", "phase running on worker-1" in said, said)
+expect("why says the worker's last line about what it waits for, its colours taken away",
+       said.endswith("worker-1 says: 2026-12-26T20:02:00.4Z  INFO virtax_worker::work: the machine's move waits "
+                     f"until its capture is taken here id={machine} to=worker-0"), said)
+
+# The figures: depth_WAY_STEP_s_gN at the generations figured, none at the others.
+for generation in range(1, 81):
+    found.figure("points", "capture", generation, 0.1234)
+named = sorted(name for name in stage.figures if name.startswith("depth_points_capture"))
+expect("a step's figures are named for its way, its step and the generation",
+       named == sorted(f"depth_points_capture_s_g{n}" for n in (1, 16, 32, 48, 64, 80)), str(named))
+expect("a figure is in seconds, rounded", stage.figures["depth_points_capture_s_g64"] ==
+       {"value": 0.123, "unit": "s", "better": "lower"}, str(stage.figures["depth_points_capture_s_g64"]))
+
+# gone: the machine and the disks it was removed with are off the stage's list.
+stage = a_stage()
+found = a_depth(stage)
+for kind, ident in (("machine", machine), ("disk", "dsk_b"), ("disk", "dsk_d"), ("disk", "dsk_other")):
+    stage.keep(kind, ident)
+found.disks[machine] = ["dsk_b", "dsk_d"]
+found.gone(machine)
+left = [(kind, ident) for kind, ident in stage.made if (kind, ident) not in stage.removed]
+expect("a machine removed with its disks takes them off the stage's list", left == [("disk", "dsk_other")],
+       str(left))
+
+# A step is not begun without the time its worst case takes.
+stage = a_stage(budget=100)
+found = a_depth(stage)
+try:
+    found.gone(machine)
+    expect("a removal is not begun with less time left than it may take", False, "it was begun")
+except depth.Stuck as stuck:
+    expect("a removal is not begun with less time left than it may take", "has not the 300 s" in str(stuck),
+           str(stuck))
+
+# A way that ends on an error of any kind fails its check; one that makes no check is said failed after the ways.
+stage = a_stage()
+
+
+def made_as(self, given):
+    self.stage, self.counter, self.lock, self.disks, self.logs = given, 0, threading.Lock(), {}, {}
+
+
+depth.Depth.__init__ = made_as
+nightly.WORKERS = ["worker-0", "worker-1"]
+depth.Depth.way_points = lambda self: {}["id"]
+depth.Depth.way_disk = lambda self: (None, 0, None)
+depth.Depth.way_captures = lambda self: (None, 80, None)
+depth.Depth.way_hibernate = lambda self: (None, 80, None)
+depth.Depth.way_moves = lambda self: (_ for _ in ()).throw(AttributeError("'str' object has no attribute 'get'"))
+depth.Depth.after = lambda self, way, machine, reached: (
+    None if way == "disk" else self.stage.check(depth.after_check(way), True, ""))
+depth.body(stage)
+checks = {check["name"]: check for check in stage.checks}
+points = checks.get(depth.WAYS["points"].format(n=depth.GENERATIONS, step=depth.STEP, kept=depth.KEPT_POINTS))
+expect("a way that ends on a KeyError fails its own check, saying it",
+       points is not None and not points["ok"] and "KeyError" in points["detail"], str(points))
+moves = checks.get(depth.WAYS["moves"].format(n=depth.GENERATIONS, step=depth.STEP, kept=depth.KEPT_POINTS))
+expect("a way that ends on an AttributeError fails its own check, saying it",
+       moves is not None and not moves["ok"] and "AttributeError" in moves["detail"], str(moves))
+after_disk = checks.get(depth.after_check("disk"))
+expect("a way whose after-check is never made is said failed after the ways end",
+       after_disk is not None and not after_disk["ok"] and "made no check" in after_disk["detail"], str(after_disk))
+captures = checks.get(depth.WAYS["captures"].format(n=depth.GENERATIONS, step=depth.STEP, kept=depth.KEPT_POINTS))
+expect("a way that went through passes", captures is not None and captures["ok"], str(captures))
+expect("every way has its check and its after-check", len(checks) == 2 * len(depth.WAYS), str(sorted(checks)))
+expect("the stage does not pass", not all(check["ok"] for check in stage.checks))
+
+print("depth-test:", "FAILED: " + "; ".join(failed) if failed else "PASSED")
+sys.exit(1 if failed else 0)
+PY

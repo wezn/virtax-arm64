@@ -544,6 +544,7 @@ pub(crate) fn place(spec: &mut ClusterSpec, one: OneHost) -> Result<()> {
         node.edge = vec![FAR_END.to_owned()];
         node.set_apart = true;
     }
+    crate::spec::check_carried(&card, "the single node's host card")?;
     spec.single_node = Some(SingleNode { one, card, spans });
     Ok(())
 }
@@ -578,9 +579,44 @@ pub(crate) fn cluster_blocks(spec: &ClusterSpec) -> Result<Vec<(Prefix, String)>
     Ok(blocks)
 }
 
-/// What the host is asked of the firewalls already on it: ufw's state, the policy of iptables' FORWARD chain, and
-/// whether Docker's own chain for rules of the host's is there.
-pub(crate) const FIREWALL_LOOK: &str = "echo \"ufw $(sudo -n ufw status 2>/dev/null | head -n 1)\"; echo \"forward $(sudo -n iptables -S FORWARD 2>/dev/null | head -n 1)\"; echo \"docker-user $(sudo -n iptables -S DOCKER-USER 2>/dev/null | head -n 1)\"; echo \"firewalld $(sudo -n firewall-cmd --state 2>/dev/null)\"";
+/// What the host is asked of the firewalls already on it: ufw's state, iptables' FORWARD chain whole (its policy
+/// first, then its rules), Docker's own chain for rules of the host's whole when it is there, and firewalld's state.
+pub(crate) const FIREWALL_LOOK: &str = "echo \"ufw $(sudo -n ufw status 2>/dev/null | head -n 1)\"; sudo -n iptables -S FORWARD 2>/dev/null | sed 's/^/forward /'; sudo -n iptables -S DOCKER-USER 2>/dev/null | sed 's/^/docker-user /'; echo \"firewalld $(sudo -n firewall-cmd --state 2>/dev/null)\"";
+
+/// Whether iptables' FORWARD chain, as [`FIREWALL_LOOK`] said it, drops what machines of `machines` send out, as
+/// virtax_forward_path judges it for the worker too: its policy is DROP, and no rule of the shapes the warning gives,
+/// reached in FORWARD or in the DOCKER-USER it jumps to before anything that may drop them, lets them out and back.
+/// The chain to give the lines in when it does: Docker's, when the host has it, since Docker keeps what is put there.
+pub(crate) fn forward_dropping(said: &str, machines: &str) -> Option<(&'static str, &'static str)> {
+    let rules: Vec<&str> = said
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("forward ")
+                .or_else(|| line.strip_prefix("docker-user "))
+        })
+        .map(str::trim)
+        .collect();
+    let rules = rules.join("\n");
+    let into = match virtax_forward_path::Block::parse(machines) {
+        Some(block) => virtax_forward_path::in_iptables(&rules, block)?.into,
+        None => rules
+            .lines()
+            .any(|line| line == "-P FORWARD DROP")
+            .then(
+                || match rules.lines().any(|line| line == "-N DOCKER-USER") {
+                    true => virtax_forward_path::Into::DockerUser,
+                    false => virtax_forward_path::Into::Forward,
+                },
+            )?,
+    };
+    Some((
+        into.chain(),
+        match into {
+            virtax_forward_path::Into::DockerUser => "Docker's chain for the host's own rules",
+            virtax_forward_path::Into::Forward => "the FORWARD chain",
+        },
+    ))
+}
 
 /// What a single node's host's firewalls would do to it, in words, from what [`FIREWALL_LOOK`] said: each a warning
 /// with what to add. Nothing of the firewalls is changed.
@@ -642,13 +678,9 @@ pub(crate) fn firewall_warnings(said: &str, spans: &[(u16, u16)], machines: &str
             ports.join(" ")
         ));
     }
-    if line("forward") == "-P FORWARD DROP" {
-        let (chain, whose) = match line("docker-user").is_empty() {
-            false => ("DOCKER-USER", "Docker's chain for the host's own rules"),
-            true => ("FORWARD", "the FORWARD chain"),
-        };
+    if let Some((chain, whose)) = forward_dropping(said, machines) {
         warnings.push(format!(
-            "the host forwards nothing unless a rule lets it (iptables' FORWARD policy is DROP, as Docker or ufw sets it), so machines reach nothing outside; let them, in {whose}: iptables -I {chain} -s {machines} -j ACCEPT; iptables -I {chain} -d {machines} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT. Rules added so are gone at the host's next start unless kept (iptables-persistent, or the firewall's own files)"
+            "the host forwards nothing unless a rule lets it (iptables' FORWARD policy is DROP, as Docker or ufw sets it, and FORWARD, or the DOCKER-USER it jumps to, has no rule of the two below's shapes letting {machines} out and back before anything that may drop them), so machines reach nothing outside; let them, in {whose}: iptables -I {chain} -s {machines} -j ACCEPT; iptables -I {chain} -d {machines} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT. Rules added so are gone at the host's next start unless kept (iptables-persistent, or the firewall's own files)"
         ));
     }
     warnings

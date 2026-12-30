@@ -351,7 +351,8 @@ fn a_first_touch_waits_little_while_a_fault_of_the_same_process_waits_for_room_b
         stop.store(true, Ordering::Release);
         control
             .put_away(Some(&host), None)
-            .expect("the test machine can do this");
+            .expect("the test machine can do this")
+            .expect("the file is on a disk");
         let touches = toucher.join().expect("the toucher did not fail");
         let protects = writer.join().expect("the writer did not fail");
         filler.join().expect("the filler did not fail");
@@ -509,7 +510,8 @@ fn a_read_through_get_user_pages_that_waits_for_room_holds_up_no_mmap_writer_of_
         stop.store(true, Ordering::Release);
         control
             .put_away(Some(&host), None)
-            .expect("the test machine can do this");
+            .expect("the test machine can do this")
+            .expect("the file is on a disk");
         let read_took = reader.join().expect("the reader did not fail");
         let protects = writer.join().expect("the writer did not fail");
         filler.join().expect("the filler did not fail");

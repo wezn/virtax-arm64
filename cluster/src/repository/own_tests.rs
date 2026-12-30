@@ -78,6 +78,7 @@ fn agreed() -> State {
         ]),
         vec![
             proto::Volume {
+                lost: None,
                 captures: Vec::new(),
                 name: String::from("d1"),
                 size: 1 << 30,
@@ -87,6 +88,7 @@ fn agreed() -> State {
                 left: None,
             },
             proto::Volume {
+                lost: None,
                 captures: Vec::new(),
                 name: String::from("c1"),
                 size: 1 << 30,

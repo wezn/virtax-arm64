@@ -404,6 +404,10 @@ fn side(kind: &str, plan: &str, _packages: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn what_a_run_would_install_is_refused_when_it_brings_a_kernel_or_a_newer_c_library() {
     let dnf_kernel = "Updating and loading repositories:\nRepositories loaded.\nPackage Arch Version Repository Size\nInstalling:\n dkms noarch 0:3.5.1-1.fc44 updates 1 MiB\nInstalling dependencies:\n kernel-core x86_64 0:7.3.9-200.fc44 updates 70 MiB\n kernel-devel-matched x86_64 0:7.3.9-200.fc44 updates 0 B\n kernel-modules x86_64 0:7.3.9-200.fc44 updates 60 MiB\nUpgrading:\n glibc x86_64 0:2.43-3.fc44 updates 6 MiB\n   replacing glibc x86_64 0:2.43-2.fc44 fedora 6 MiB\n\nTransaction Summary:\n Installing: 4 packages\nOperation aborted by the user.\n";

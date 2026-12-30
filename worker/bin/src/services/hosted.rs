@@ -86,6 +86,7 @@ impl Hosted for Answering {
         let socket = self
             .socket(&machine)
             .ok_or_else(|| no_such_caller(&machine))?;
+        crate::services::library::passed(&socket).await;
         let first = vmm::CallRequest {
             method: CALL.to_owned(),
             said: Some(vmm::Characters {
@@ -113,6 +114,7 @@ impl Hosted for Answering {
                             said: Some(init::Chunk {
                                 bytes: chunk.bytes,
                                 ended: false,
+                                cut: false,
                             }),
                             ..Default::default()
                         }
@@ -158,8 +160,10 @@ impl Hosted for Answering {
     }
 }
 
-/// Answers on the socket `at` until `stop`. Only the owner of the directory it
-/// is in reaches it: the directory is the host service's own.
+/// Answers on the socket `at` until `stop`. Only the worker and the service's
+/// group reach it: the directory it is in is the worker's own, 0750, of the
+/// service's group, and no one else can change a name in it, so the socket is
+/// opened to that group by its name there.
 pub async fn serve(answering: Answering, at: PathBuf, stop: CancellationToken) {
     let opened = {
         let at = at.clone();
@@ -240,6 +244,7 @@ mod tests {
                     bytes: init::Chunk {
                         bytes: answer.into_bytes(),
                         ended: false,
+                        cut: false,
                     }
                     .encode_to_vec(),
                 },

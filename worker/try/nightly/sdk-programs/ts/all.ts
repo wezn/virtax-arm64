@@ -637,6 +637,35 @@ await section("a machine and everything inside it", async () => {
     (e) => (e.size === big.length ? undefined : `${e.size}`),
   );
   await step("machine.fs.read of those 6 MiB, whole", () => fs.read(id, "/tmp/nightly/big"), (b) => (Buffer.from(b).equals(big) ? undefined : `${b.byteLength} bytes`));
+  // A write whose input fails is never taken for the file's end: the call is cut, and the machine's file is as it was,
+  // or not there if it was not; the write fails with the input's own failure.
+  const broke = new Error("the input broke");
+  async function* failing(): AsyncIterable<Uint8Array> {
+    yield Buffer.from("half of it");
+    throw broke;
+  }
+  const failsWith = async (name: string, work: () => Promise<unknown>) => {
+    const start = Date.now();
+    const given = await within(name, 60, work).then(() => "answered", (error: unknown) => error);
+    check(name, given === broke, given === broke ? "" : describe(given), start);
+  };
+  await step(
+    "machine.fs.write from pieces that all come",
+    () =>
+      fs.write(
+        id,
+        "/tmp/nightly/tried",
+        (async function* () {
+          yield Buffer.from("tried ");
+          yield Buffer.from("whole\n");
+        })(),
+      ),
+    (e) => (e.size === 12 ? undefined : `${e.size}`),
+  );
+  await failsWith("machine.fs.write whose input fails fails with the input's failure", () => fs.write(id, "/tmp/nightly/tried", failing()));
+  await step("machine.fs.write whose input fails leaves the file as it was", () => fs.readText(id, "/tmp/nightly/tried"), (t) => (t === "tried whole\n" ? undefined : JSON.stringify(t)));
+  await failsWith("machine.fs.write whose input fails, where there was no file, fails with the input's failure", () => fs.write(id, "/tmp/nightly/never", failing()));
+  await step("machine.fs.write whose input fails leaves no file where there was none", () => fs.exists(id, "/tmp/nightly/never"), (yes) => (yes ? "a file is there" : undefined));
   await step("machine.fs.remove", () => fs.remove(id, "/tmp/nightly", { recursive: true }));
   await step("machine.fs.read of a secret's file", () => fs.readText(id, "/run/nightly-secret"), (t) => (t === "two" ? undefined : `${t.length} bytes`));
 

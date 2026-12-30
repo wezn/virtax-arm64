@@ -192,6 +192,7 @@ impl Alone {
             why_ended: None,
             faulted: false,
             ended: None,
+            forget_again: None,
         }
     }
 
@@ -273,7 +274,8 @@ async fn an_expected_machine_forgotten_gives_up_the_layers_brought_for_it() {
     alone
         .hand()
         .forget_coming(&id, &NodeName::from("worker-1"))
-        .await;
+        .await
+        .expect("forgotten");
     assert_eq!(
         alone.left_in_module(),
         (0, BTreeSet::new()),
@@ -466,7 +468,7 @@ async fn a_machine_kept_for_that_runs_here_and_stops_leaves_nothing_held() {
     alone.place(&id, Some("worker-0"), Phase::Stopped);
     alone
         .hand()
-        .give_up_machine(&id, Leaving::Stays)
+        .give_up_machine(&id, Leaving::Stays, VmmLog::Kept)
         .await
         .expect("the machine is given up");
     assert!(alone.kept(&id).is_empty());
@@ -635,7 +637,8 @@ async fn the_reason_is_said_anew_and_a_machine_has_one_kept_entry() {
 }
 
 /// A region left over that is found gone already (removed by another path)
-/// still gives up the layers it lay on.
+/// still gives up the layers it lay on: once two listings in a row leave it
+/// out, as a paged listing may miss a region once.
 #[tokio::test]
 async fn a_left_over_region_found_gone_gives_up_what_it_lay_on() {
     let alone = Alone::start();
@@ -648,8 +651,194 @@ async fn a_left_over_region_found_gone_gives_up_what_it_lay_on() {
         .leave_over(&id, &region, durable::Keeping::Synced);
     alone.memory.remove(&region.name).unwrap();
     alone.worker.shared.sweep_left_over();
+    assert!(
+        !alone.kept(&id).is_empty(),
+        "left out once, it is looked for again"
+    );
+    alone.worker.shared.sweep_left_over();
     assert_eq!(alone.left_in_module(), (0, BTreeSet::new()));
     assert!(alone.kept(&id).is_empty());
+}
+
+/// A region left over whose name the host module, loaded anew, has given to
+/// another machine's region is not removed for the entry: that region stays,
+/// and the entry goes as one whose region is gone.
+#[tokio::test]
+async fn a_left_over_whose_name_is_another_machine_s_region_now_removes_nothing_of_it() {
+    left_over_named_another_s(false).await;
+}
+
+/// As above, before the machine's next attempt: it removes nothing of the
+/// other machine's region and is not held up by it, mapped or not.
+#[tokio::test]
+async fn a_next_attempt_removes_nothing_of_another_machine_s_region_its_left_over_names() {
+    left_over_named_another_s(true).await;
+}
+
+/// As above with the other machine's region not mapped yet, as one being
+/// received or just made is: the next attempt removes nothing of it.
+#[tokio::test]
+async fn a_next_attempt_removes_nothing_of_another_machine_s_region_not_mapped_yet() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_p");
+    let under = alone.brought("mch_p.18ed0001");
+    let region = alone.made_over(&under, "mch_p.18ed0002");
+    alone
+        .worker
+        .shared
+        .leave_over(&id, &region, durable::Keeping::Synced);
+    {
+        let mut module = alone.memory.0.lock().unwrap();
+        module.regions.remove(&region.name);
+        module.mapped.remove(&region.name);
+        module.regions.insert(
+            region.name.clone(),
+            (Vec::new(), MemoryLayerName::from("mch_x.18ed0001")),
+        );
+    }
+    alone
+        .worker
+        .shared
+        .remove_left_over(&id, durable::Keeping::Synced)
+        .expect("not held up by another machine's region");
+    assert!(
+        alone
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .regions
+            .contains_key(&region.name),
+        "the other machine's region is not removed"
+    );
+    assert!(alone.kept(&id).is_empty(), "the entry goes");
+}
+
+/// A listing that fails removes nothing of a region left over: whose it is
+/// cannot be told, and it is tried again at a later sweep.
+#[tokio::test]
+async fn a_left_over_is_not_removed_while_the_listing_fails() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_p");
+    let under = alone.brought("mch_p.18ed0001");
+    let region = alone.made_over(&under, "mch_p.18ed0002");
+    alone
+        .worker
+        .shared
+        .leave_over(&id, &region, durable::Keeping::Synced);
+    alone.memory.0.lock().unwrap().listing = super::Listing::Fails;
+    alone.worker.shared.sweep_left_over();
+    assert!(
+        alone
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .regions
+            .contains_key(&region.name),
+        "nothing is removed while the listing fails"
+    );
+    assert!(
+        !alone.kept(&id).is_empty(),
+        "the entry stays, to be tried again"
+    );
+    alone.memory.0.lock().unwrap().listing = super::Listing::Lists;
+    alone.worker.shared.sweep_left_over();
+    assert!(
+        !alone
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .regions
+            .contains_key(&region.name),
+        "once the module lists it as the one kept, it is removed"
+    );
+}
+
+/// A left-over whose region a listing leaves out, while another machine has
+/// that name, is never removed by the name: the sweep removes only what the
+/// listing shows as the one kept.
+#[tokio::test]
+async fn a_left_over_whose_region_a_listing_leaves_out_removes_nothing_by_its_name() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_p");
+    let under = alone.brought("mch_p.18ed0001");
+    let region = alone.made_over(&under, "mch_p.18ed0002");
+    alone
+        .worker
+        .shared
+        .leave_over(&id, &region, durable::Keeping::Synced);
+    {
+        // The listing leaves the name out (as a paged one may), while the
+        // module has a region of that name, another machine's.
+        let mut module = alone.memory.0.lock().unwrap();
+        module.regions.remove(&region.name);
+        module.mapped.remove(&region.name);
+        module.unlisted.insert(region.name.clone());
+        module.regions.insert(
+            region.name.clone(),
+            (Vec::new(), MemoryLayerName::from("mch_x.18ed0001")),
+        );
+    }
+    alone.worker.shared.sweep_left_over();
+    alone.worker.shared.sweep_left_over();
+    assert!(
+        alone
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .regions
+            .contains_key(&region.name),
+        "nothing is removed by a name the listing does not show"
+    );
+    assert!(alone.kept(&id).is_empty(), "left out twice, the entry goes");
+}
+
+async fn left_over_named_another_s(by_next_attempt: bool) {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_p");
+    let under = alone.brought("mch_p.18ed0001");
+    let region = alone.made_over(&under, "mch_p.18ed0002");
+    alone
+        .worker
+        .shared
+        .leave_over(&id, &region, durable::Keeping::Synced);
+    {
+        let mut module = alone.memory.0.lock().unwrap();
+        module.regions.remove(&region.name);
+        module.mapped.remove(&region.name);
+        module.regions.insert(
+            region.name.clone(),
+            (Vec::new(), MemoryLayerName::from("mch_x.18ed0001")),
+        );
+        module.mapped.insert(
+            region.name.clone(),
+            crate::work::memory_name(&MachineId::from("mch_x")),
+        );
+    }
+    match by_next_attempt {
+        true => alone
+            .worker
+            .shared
+            .remove_left_over(&id, durable::Keeping::Synced)
+            .expect("the machine's next attempt is not held up by another machine's region"),
+        false => alone.worker.shared.sweep_left_over(),
+    }
+    assert_eq!(
+        alone
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .regions
+            .get(&region.name)
+            .map(|(_, own)| own.clone()),
+        Some(MemoryLayerName::from("mch_x.18ed0001")),
+        "the other machine's region is not removed"
+    );
+    assert!(alone.kept(&id).is_empty(), "the entry goes");
 }
 
 /// While a machine's regions left over are being removed, the file still
@@ -739,7 +928,8 @@ async fn a_pass_while_an_expected_machine_is_let_go_of_leaves_what_was_brought_f
     let machine = id.clone();
     let forgetting = tokio::spawn(async move {
         hand.forget_coming(&machine, &NodeName::from("worker-1"))
-            .await;
+            .await
+            .expect("forgotten");
     });
     while lock(&alone.worker.shared.expecting).contains_key(&id) {
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1111,4 +1301,118 @@ async fn a_disk_given_up_then_ordered_warm_and_let_go_again_is_given_up_again_at
     .await
     .expect("let go again at once, not after the drop's minute")
     .expect("its disk is let go");
+}
+
+/// A forget whose vmm does not end keeps what was expected, fails, and is
+/// asked again of that attempt alone; asked again once a later attempt is
+/// expected, it leaves that one as it is.
+#[tokio::test]
+async fn a_forget_whose_vmm_does_not_end_is_asked_again_of_its_own_attempt() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_f");
+    let expected = |attempt: &str, vmm: &str| Expected {
+        from: NodeName::from("worker-1"),
+        attempt: String::from(attempt),
+        built: None,
+        nets: Vec::new(),
+        tap_indexes: BTreeMap::new(),
+        vmm: Some(alone.directory.path().join(vmm)),
+        layers: BTreeSet::new(),
+        carried: None,
+        shows: false,
+    };
+    lock(&alone.worker.shared.expecting).insert(id.clone(), expected("first", "vmm.first.sock"));
+    let processes = Arc::clone(&alone.worker.shared.parts.processes);
+    processes
+        .ends_fail
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut hand = alone.hand();
+    hand.forget_coming(&id, &NodeName::from("worker-1"))
+        .await
+        .expect_err("its vmm does not end: the forget fails");
+    assert_eq!(
+        hand.forget_again,
+        Some((NodeName::from("worker-1"), String::from("first"))),
+        "asked again of the attempt it was of"
+    );
+    assert_eq!(
+        lock(&alone.worker.shared.expecting)
+            .get(&id)
+            .map(|kept| kept.attempt.clone()),
+        Some(String::from("first")),
+        "still expected, with its vmm"
+    );
+    processes
+        .ends_fail
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // A later attempt is expected in its place (as expect() makes it once
+    // the earlier is gone); then the forget is asked again, as the worker's
+    // reap queues it.
+    lock(&alone.worker.shared.expecting).insert(id.clone(), expected("second", "vmm.second.sock"));
+    let mut again = alone.hand();
+    again
+        .answer(crate::peers::Asked::Forget {
+            machine: id.clone(),
+            from: NodeName::from("worker-1"),
+            attempt: Some(String::from("first")),
+        })
+        .await
+        .expect("answered");
+    assert_eq!(
+        lock(&alone.worker.shared.expecting)
+            .get(&id)
+            .map(|kept| (kept.attempt.clone(), kept.vmm.clone())),
+        Some((
+            String::from("second"),
+            Some(alone.directory.path().join("vmm.second.sock"))
+        )),
+        "the later attempt and its vmm are left as they are"
+    );
+}
+
+/// A machine expected here that this worker's view no longer has moving
+/// here is forgotten of the attempt expected when the view showed so: an
+/// Expect of a later attempt that came first, by a peer's call, before the
+/// view showed its move, is left as it is.
+#[tokio::test]
+async fn a_called_off_move_is_forgotten_of_the_attempt_expected_then() {
+    let mut alone = Alone::start();
+    let id = MachineId::from("mch_lag");
+    let expected = |attempt: &str| Expected {
+        from: NodeName::from("worker-1"),
+        attempt: String::from(attempt),
+        built: None,
+        nets: Vec::new(),
+        tap_indexes: BTreeMap::new(),
+        vmm: None,
+        layers: BTreeSet::new(),
+        carried: None,
+        shows: false,
+    };
+    lock(&alone.worker.shared.expecting).insert(id.clone(), expected("first"));
+    alone.worker.forget_called_off();
+    let queued = alone
+        .worker
+        .asks
+        .get_mut(&id)
+        .and_then(VecDeque::pop_front)
+        .expect("a forget is queued for it");
+    let crate::peers::Asked::Forget { attempt, .. } = &queued.asked else {
+        panic!("a forget: {:?}", queued.asked);
+    };
+    assert_eq!(
+        attempt.as_deref(),
+        Some("first"),
+        "of the attempt expected then"
+    );
+    // A later attempt is expected before the queued forget runs.
+    lock(&alone.worker.shared.expecting).insert(id.clone(), expected("second"));
+    alone.hand().answer(queued.asked).await.expect("answered");
+    assert_eq!(
+        lock(&alone.worker.shared.expecting)
+            .get(&id)
+            .map(|kept| kept.attempt.clone()),
+        Some(String::from("second")),
+        "the later attempt is left as it is"
+    );
 }

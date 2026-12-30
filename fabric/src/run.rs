@@ -162,6 +162,22 @@ pub async fn run(
         router: RouterAddress::new(virtax_fabric_maps::router_address(endpoint.get().octets())),
     };
     let table = KernelTable::open(endpoint).map_err(Begin::Host)?;
+    // The learned map of the builds before has ways with no number of their
+    // own: what it holds is carried over into this build's, before what the
+    // host held is read back, so that it is held as at any start.
+    match crate::host::carry_over_the_learned_map_before(pins) {
+        Ok(Some(carried)) => tracing::info!(
+            map = virtax_fabric_maps::LEARNED_BEFORE,
+            carried,
+            "what the learned map of the build before held is carried over, under each network's own number, and its pin let go"
+        ),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(
+            map = virtax_fabric_maps::LEARNED_BEFORE,
+            %error,
+            "what the learned map of the build before held is not carried over: the routes it held come back as the switches tell them again"
+        ),
+    }
     let reconciler = Reconciler::new(
         table,
         LazyLearned::new(pins.to_owned()),

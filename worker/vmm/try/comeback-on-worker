@@ -32,6 +32,7 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 tar -xzf "$cache/alpine.tar.gz" -C "$root"
 cp "$module" "$root/virtax_guest.ko"
+gcc -O2 -static -o "$root/draw" "$here/draw.c"
 cat >"$root/init" <<'INIT'
 #!/bin/sh
 mount -t proc proc /proc

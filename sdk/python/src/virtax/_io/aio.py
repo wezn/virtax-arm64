@@ -33,19 +33,38 @@ Answer = TypeVar("Answer")
 RpcError = grpc.aio.AioRpcError
 Metadata = tuple[tuple[str, str | bytes], ...]
 
-OPTIONS = [("grpc.max_receive_message_length", 64 << 20), ("grpc.http2.lookahead_bytes", 32 << 20)]
+# The most one answer of the control API may be, as in every client: a list of every machine is one message.
+MOST_ANSWER = 1 << 30
+OPTIONS = [("grpc.max_receive_message_length", MOST_ANSWER), ("grpc.http2.lookahead_bytes", 32 << 20)]
+
+# A control node that goes silent is called no more within about six seconds: each connection to a control node is
+# asked every 3 s whether its node is still there, idle or not, and one whose answer takes more than 3 s is ended, so
+# that its calls fail and the next goes to another node. Every ping core sends waits 3 s at most for its answer (its
+# own default is 60 s, and a ping of core's own left unanswered holds the keepalive's back that long). A ping is a few
+# bytes on a connection that carries calls anyway, never a call's cost. The API as the outside reaches it is never
+# pinged: what answers there is the operator's own balancer, which may count pings and end the connection for them,
+# and there is no other node to move to.
+PINGED = [
+    *OPTIONS,
+    ("grpc.keepalive_time_ms", 3_000),
+    ("grpc.keepalive_timeout_ms", 3_000),
+    ("grpc.keepalive_permit_without_calls", 1),
+    ("grpc.http2.max_pings_without_data", 0),
+    ("grpc.http2.ping_timeout_ms", 3_000),
+]
 
 
 class Channel:
     """One connection to one place: a control node, or the API as the outside reaches it."""
 
-    def __init__(self, target: str, credentials: grpc.ChannelCredentials | None) -> None:
+    def __init__(self, target: str, credentials: grpc.ChannelCredentials | None, *, pinged: bool) -> None:
         self.target = target
         self._loop = asyncio.get_running_loop()
+        options = PINGED if pinged else OPTIONS
         if credentials is None:
-            self._channel = grpc.aio.insecure_channel(target, options=OPTIONS)
+            self._channel = grpc.aio.insecure_channel(target, options=options)
         else:
-            self._channel = grpc.aio.secure_channel(target, credentials, options=OPTIONS)
+            self._channel = grpc.aio.secure_channel(target, credentials, options=options)
 
     async def ready(self, within: float) -> bool:
         """Whether the channel can carry a call, waiting for it at most WITHIN seconds."""

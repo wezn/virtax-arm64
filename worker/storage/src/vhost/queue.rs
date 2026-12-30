@@ -23,6 +23,8 @@ pub struct Serving<B> {
     pub workers: Arc<Workers>,
     pub gate: Arc<Gate>,
     pub mapped: Arc<super::Mapped>,
+    /// The volume served, for what is said of its requests.
+    pub volume: Arc<str>,
 }
 
 struct Shared<B> {
@@ -48,39 +50,58 @@ pub struct Tracking {
 }
 
 /// The descriptors of the chain at `head` of a ring of `size` whose table is
-/// at `table`, an indirect table followed as the ring's own: for a request
-/// taken again from what the region marks, as the ring's iterator would
-/// give them. None for a chain the ring could not have given.
+/// at `table`, taken again from what the region marks: as the ring's own
+/// iterator (virtio-queue's `DescriptorChain`) gives them when it is first
+/// taken, step for step, so that a request is served the same both times.
+/// An indirect table is followed once, its head's next not looked at; one
+/// of no entries, of a length not of whole entries, or of more than a ring
+/// can have gives no more descriptors; a chain ends at a descriptor that
+/// cannot be read, a next past its table, a second indirect table, its
+/// table's count of steps, or 2^32 bytes. None only for a chain longer
+/// than the device takes, which a first take refuses (see [`pass`]).
 fn chain_at(memory: &GuestMemoryMmap, table: u64, size: u16, head: u16) -> Option<Vec<Descriptor>> {
-    let read = |table: u64, index: u16| -> Option<Descriptor> {
-        memory
-            .read_obj(GuestAddress(table.checked_add(u64::from(index) * 16)?))
-            .ok()
-    };
-    let first = read(table, head).filter(|_| head < size)?;
-    // A chain in the ring is no longer than the ring, one through an
-    // indirect table no longer than the device takes.
-    let (table, entries, most, mut at) = match first.refers_to_indirect_table() {
-        true => {
-            let entries = u16::try_from(first.len() / 16).ok()?;
-            (first.addr().0, entries, CHAIN_MOST, 0)
-        }
-        false => (table, size, usize::from(size), head),
-    };
+    let mut table = table;
+    let mut entries = size;
+    let mut at = head;
+    let mut steps = size;
+    let mut bytes = 0u32;
+    let mut indirect = false;
     let mut chain = Vec::new();
-    loop {
-        let descriptor = read(table, at)?;
-        if chain.len() >= most || descriptor.refers_to_indirect_table() {
+    while steps > 0 && at < entries {
+        let Some(address) = table.checked_add(u64::from(at) * 16) else {
+            break;
+        };
+        let Ok(descriptor) = memory.read_obj::<Descriptor>(GuestAddress(address)) else {
+            break;
+        };
+        if descriptor.refers_to_indirect_table() {
+            let length = descriptor.len();
+            if indirect || !length.is_multiple_of(16) {
+                break;
+            }
+            let Ok(count) = u16::try_from(length / 16) else {
+                break;
+            };
+            (table, entries, at, steps, indirect) = (descriptor.addr().0, count, 0, count, true);
+            continue;
+        }
+        let Some(more) = bytes.checked_add(descriptor.len()) else {
+            break;
+        };
+        bytes = more;
+        match descriptor.has_next() {
+            true => {
+                at = descriptor.next();
+                steps -= 1;
+            }
+            false => steps = 0,
+        }
+        chain.push(descriptor);
+        if chain.len() > CHAIN_MOST {
             return None;
         }
-        let next = descriptor.has_next().then(|| descriptor.next());
-        chain.push(descriptor);
-        match next {
-            Some(next) if next < entries => at = next,
-            Some(_) => return None,
-            None => return Some(chain),
-        }
     }
+    Some(chain)
 }
 
 #[cfg(test)]
@@ -265,10 +286,11 @@ impl<B: Block> Shared<B> {
             match chain_at(memory, table, size, *head) {
                 Some(descriptors) => again.push((*head, descriptors)),
                 None => {
-                    tracing::error!(
+                    tracing::warn!(
+                        volume = %self.serving.volume,
                         queue = self.index,
                         head,
-                        "a request marked in flight is not a chain the ring could have given; it is not taken again"
+                        "a request marked in flight is not a chain the ring could have given (its guest changed it while the device held it): it is not taken again, and stays unanswered, so the guest waits for it until the machine is started again"
                     );
                 }
             }

@@ -230,6 +230,7 @@ async fn a_leader_that_answers_slowly_but_is_heard_is_waited_for() {
     let leader = leading(&controls.iter().collect::<Vec<_>>()).await;
     let worker = learner(&common, at(28), keep.path(), &stop).await;
     tokio::time::timeout(PATIENCE, async {
+        agreed_on(&leader, worker_joined_at(at(28))).await;
         while leader.learns(&worker_at(at(28))).await.is_err() || worker.leader().is_none() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -660,4 +661,184 @@ async fn a_change_put_to_the_others_as_they_go_is_answered_unknown_and_made_at_m
         again[n].cancel();
         control.stop().await;
     }
+}
+
+/// The control node's own Nodes service, holding the first change put to it
+/// once `hold` is set, for ever: a handler that never answers, its
+/// connection alive and answering pings, as a control node stopped in a
+/// process that goes on leaves it.
+#[derive(Clone)]
+struct Holding<S> {
+    inner: S,
+    hold: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<S: tonic::server::NamedService> tonic::server::NamedService for Holding<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+impl<S> tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> for Holding<S>
+where
+    S: tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> + Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = tonic::codegen::BoxFuture<S::Response, S::Error>;
+
+    fn poll_ready(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), S::Error>> {
+        self.inner.poll_ready(context)
+    }
+
+    fn call(&mut self, request: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+        let held = request.uri().path().ends_with("/Propose")
+            && self.hold.swap(false, std::sync::atomic::Ordering::SeqCst);
+        let answered = self.inner.call(request);
+        Box::pin(async move {
+            if held {
+                std::future::pending::<()>().await;
+            }
+            answered.await
+        })
+    }
+}
+
+/// A worker's report whose call the leader's program never answers, its
+/// connection left open, is proposed again once the leader is started anew
+/// under the same name: it reaches the record within a second of the new
+/// leader leading, where it waited before for as long as the old program
+/// lived.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_caught_across_a_restart_of_the_one_control_node_is_proposed_again_at_once() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let common = one_control(38);
+    let address: IpAddr = at(38).into();
+    let stop = CancellationToken::new();
+    let control = Arc::new(
+        Cluster::start(
+            Node::Control(common.controls[0].clone()),
+            common.clone(),
+            &keep.path().join("ctl-0"),
+        )
+        .await
+        .expect("the control node starts"),
+    );
+    let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tokio::spawn(virtax_program::serve_tcp(
+        Server::builder().add_service(control.replica()),
+        SocketAddr::new(address, ports::REPLICA),
+        stop.clone(),
+    ));
+    tokio::spawn(virtax_program::serve_tcp(
+        Server::builder().add_service(Holding {
+            inner: control.nodes(),
+            hold: Arc::clone(&hold),
+        }),
+        SocketAddr::new(address, ports::NODES),
+        stop.clone(),
+    ));
+    leading(&[&control]).await;
+    let worker_stop = CancellationToken::new();
+    let worker = learner(&common, at(39), keep.path(), &worker_stop).await;
+    tokio::time::timeout(PATIENCE, async {
+        agreed_on(&control, worker_joined_at(at(39))).await;
+        while control.learns(&worker_at(at(39))).await.is_err() || worker.leader().is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the learner learns from the leader");
+    worker
+        .proposer()
+        .propose(unknown_machine_waits(1))
+        .await
+        .expect("answered");
+
+    hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    let report = unknown_machine_waits(2);
+    let proposing = {
+        let worker = Arc::clone(&worker);
+        let report = report.clone();
+        tokio::spawn(async move {
+            loop {
+                match worker.proposer().propose(report.clone()).await {
+                    Ok(answered) => return answered,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        })
+    };
+    tokio::time::timeout(PATIENCE, async {
+        while hold.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the report reaches the leader's program, which holds it");
+
+    stop.cancel();
+    control.stop().await;
+    drop(control);
+    let again_stop = CancellationToken::new();
+    let control = up(&common, 0, address, keep.path(), &again_stop).await;
+    leading(&[&control]).await;
+    let led = Instant::now();
+
+    let (at, _) = tokio::time::timeout(PATIENCE, proposing)
+        .await
+        .expect("the report is answered once the leader is started anew")
+        .expect("the proposing ends");
+    assert!(
+        led.elapsed() < Duration::from_secs(1),
+        "answered {:?} after the new leader led",
+        led.elapsed()
+    );
+    let (agreed, state) = control.repository().agreed();
+    assert!(agreed >= at);
+    assert!(
+        state
+            .table::<virtax_cluster::state::ReportedUpTo>()
+            .in_order()
+            .any(|row| row.node == "worker-0" && row.sequence >= 2),
+        "the report is in the record"
+    );
+
+    again_stop.cancel();
+    worker_stop.cancel();
+    worker.stop().await;
+    control.stop().await;
+}
+
+/// worker-0's join at `at`, as control's join puts it in the record before
+/// it makes it a learner of the raft: the leader keeps its raft's learners
+/// to the record's members, so a learner no member names is taken out.
+fn worker_joined_at(at: std::net::Ipv4Addr) -> virtax_cluster::proto::Change {
+    virtax_cluster::proto::Change {
+        change: Some(virtax_cluster::proto::change::Change::Join(
+            virtax_cluster::proto::JoinNode {
+                name: String::from("worker-0"),
+                at: at.to_string(),
+                kind: virtax_cluster::proto::NodeKind::Worker as i32,
+                applies: Some(virtax_cluster::APPLIES),
+                has: Some(virtax_machine::proto::Has {
+                    architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                    interrupt_controllers: Vec::new(),
+                }),
+            },
+        )),
+    }
+}
+
+/// Proposes `change` on `cluster` until it is agreed.
+async fn agreed_on(cluster: &virtax_cluster::Cluster, change: virtax_cluster::proto::Change) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while cluster.proposer().propose(change.clone()).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the join is agreed in time");
 }

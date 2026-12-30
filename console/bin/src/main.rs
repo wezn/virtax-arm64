@@ -161,8 +161,11 @@ async fn run(flags: Flags, tried: Option<std::ffi::OsString>, read: Read) -> any
     let stop = virtax_program::stop_on_signals()?;
     let listener = tokio::net::TcpListener::bind(flags.listen).await?;
     tracing::info!(at = %flags.listen, "listening");
-    axum::serve(listener, console)
-        .with_graceful_shutdown(stop.cancelled_owned())
-        .await?;
+    axum::serve(
+        listener,
+        console.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(stop.cancelled_owned())
+    .await?;
     Ok(())
 }

@@ -101,12 +101,30 @@ impl Machine {
         size: Option<u64>,
         bytes: &[u8],
     ) -> Result<Entry, tonic::Status> {
+        self.write_as(path, mode, size, None, bytes).await
+    }
+
+    /// A write that asks for a new file: put only where nothing is.
+    async fn write_new(&self, path: &[u8], bytes: &[u8]) -> Result<Entry, tonic::Status> {
+        self.write_as(path, None, Some(bytes.len() as u64), Some(true), bytes)
+            .await
+    }
+
+    async fn write_as(
+        &self,
+        path: &[u8],
+        mode: Option<u32>,
+        size: Option<u64>,
+        new: Option<bool>,
+        bytes: &[u8],
+    ) -> Result<Entry, tonic::Status> {
         let mut messages = vec![WriteRequest {
             path: path.to_vec(),
             mode,
             size,
             bytes: None,
             user: self.user.clone(),
+            new,
         }];
         for chunk in bytes.chunks(1000) {
             messages.push(WriteRequest {
@@ -812,6 +830,93 @@ async fn set_makes_the_size_before_the_mode() {
     assert_eq!(fs::read(machine.at("f")).unwrap(), b"01");
 }
 
+/// An owner and a mode asked in one set are both had: a set-user-id mode and
+/// a set-group-id mode each survive a set that gives an owner too.
+#[tokio::test]
+async fn set_keeps_a_set_user_id_and_a_set_group_id_mode_asked_with_an_owner() {
+    let machine = Machine::start().await;
+    machine.write(b"/f", b"x").await.unwrap();
+    let me = fs::metadata(machine.at("f")).unwrap();
+    for mode in [0o4755, 0o2755, 0o6755] {
+        fs::set_permissions(machine.at("f"), fs::Permissions::from_mode(0o755)).unwrap();
+        let set = machine
+            .set(SetRequest {
+                mode: Some(mode),
+                uid: Some(me.uid()),
+                gid: Some(me.gid()),
+                ..set_of(b"/f")
+            })
+            .await
+            .unwrap();
+        assert_eq!(set.mode, mode, "{mode:o} as answered");
+        assert_eq!(
+            fs::metadata(machine.at("f")).unwrap().mode() & 0o7777,
+            mode,
+            "{mode:o} on the file"
+        );
+    }
+}
+
+/// An owner and a mode asked together: the file first keeps only the bits it
+/// has and is asked too (no set-id bit), then takes its owner, then the mode
+/// asked; so no moment is more open than both the old and the new.
+#[test]
+fn set_narrows_the_mode_before_the_owner_and_gives_the_mode_asked_after() {
+    use super::ops::{Step, steps};
+    let file = libc::S_IFREG;
+    let directory = libc::S_IFDIR;
+    assert_eq!(
+        steps(true, Some(0o600), Some(file | 0o640)),
+        vec![Step::Mode(0o600), Step::Owner, Step::Mode(0o600)]
+    );
+    assert_eq!(
+        steps(true, Some(0o6750), Some(file | 0o644)),
+        vec![Step::Mode(0o640), Step::Owner, Step::Mode(0o6750)]
+    );
+    // What holds something back is kept at every step: the sticky bit of a
+    // directory like /tmp, and a directory's set-group-id.
+    assert_eq!(
+        steps(true, Some(0o1777), Some(directory | 0o1777)),
+        vec![Step::Mode(0o1777), Step::Owner, Step::Mode(0o1777)]
+    );
+    assert_eq!(
+        steps(true, Some(0o2775), Some(directory | 0o2775)),
+        vec![Step::Mode(0o2775), Step::Owner, Step::Mode(0o2775)]
+    );
+    assert_eq!(
+        steps(true, Some(0o1755), Some(file | 0o1644)),
+        vec![Step::Mode(0o1644), Step::Owner, Step::Mode(0o1755)]
+    );
+    assert_eq!(steps(true, None, None), vec![Step::Owner]);
+    assert_eq!(steps(false, Some(0o4755), None), vec![Step::Mode(0o4755)]);
+    assert_eq!(steps(false, None, None), vec![]);
+}
+
+/// A set whose owner is refused leaves the file's mode as it was.
+#[tokio::test]
+async fn set_refused_its_owner_leaves_the_mode_as_it_was() {
+    // SAFETY: getuid cannot fail.
+    if unsafe { libc::getuid() } == 0 {
+        return;
+    }
+    let machine = Machine::start().await;
+    machine.write(b"/f", b"x").await.unwrap();
+    fs::set_permissions(machine.at("f"), fs::Permissions::from_mode(0o644)).unwrap();
+    let refused = machine
+        .set(SetRequest {
+            mode: Some(0o600),
+            uid: Some(0),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
+    assert_eq!(
+        fs::metadata(machine.at("f")).unwrap().mode() & 0o7777,
+        0o644
+    );
+}
+
 #[tokio::test]
 async fn set_follows_a_symlink_and_a_size_is_for_a_regular_file_only() {
     let machine = Machine::start().await;
@@ -913,7 +1018,7 @@ async fn mkdir_makes_every_directory_on_the_way() {
 }
 
 #[tokio::test]
-async fn remove_takes_files_and_symlinks_and_directories_only_when_recursive() {
+async fn remove_takes_files_symlinks_and_empty_directories_and_a_full_one_only_when_recursive() {
     let machine = Machine::start().await;
     fs::write(machine.at("file"), b"x").unwrap();
     fs::create_dir_all(machine.at("tree/deep/deeper")).unwrap();
@@ -931,10 +1036,8 @@ async fn remove_takes_files_and_symlinks_and_directories_only_when_recursive() {
         machine.remove(b"/tree", None).await,
         Code::FailedPrecondition,
     );
-    assert_eq!(
-        path_of::<proto::IsDirectory>(&status, "IsDirectory"),
-        b"/tree"
-    );
+    assert_eq!(path_of::<proto::NotEmpty>(&status, "NotEmpty"), b"/tree");
+    assert!(machine.at("tree/deep/deeper/leaf").exists());
     machine.remove(b"/tree", Some(true)).await.unwrap();
     assert!(!machine.at("tree").exists());
     assert!(machine.at("file").exists());
@@ -2358,5 +2461,488 @@ async fn mkdir_leaves_a_directory_put_at_its_name_as_it_is() {
     assert!(
         changed.is_empty(),
         "the other directories keep 0700: {changed:?}"
+    );
+}
+
+/// A directory browsed by a symlink's path is said as Stat says that path:
+/// the link's own mode, owner and times, the directory's size and type.
+#[tokio::test]
+async fn a_directory_browsed_by_a_symlink_is_said_as_stat_says_it() {
+    let machine = Machine::start().await;
+    let directory = machine.at("/home/me/d");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let long_ago = std::fs::FileTimes::new()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000));
+    fs::File::open(&directory)
+        .unwrap()
+        .set_times(long_ago)
+        .unwrap();
+    symlink("d", machine.at("/home/me/l")).unwrap();
+    let (ask, asked) = mpsc::channel(2);
+    ask.send(browsing(b"l", machine.user.clone()))
+        .await
+        .unwrap();
+    let mut answers = machine
+        .client
+        .clone()
+        .browse(ReceiverStream::new(asked))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = answers.message().await.unwrap().unwrap();
+    let Some(proto::browsed::Browsed::Directory(entry)) = first.browsed else {
+        panic!("not its entry: {first:?}");
+    };
+    let stat = machine.stat(b"l").await.unwrap();
+    assert_eq!(stat.r#type(), EntryType::Symlink, "{stat:?}");
+    assert_eq!(stat.target(), EntryType::Directory, "{stat:?}");
+    assert_eq!(entry, stat, "as Stat says");
+}
+
+/// A write that asks for a new file puts it only where nothing is: a path
+/// that holds something is refused as Exists and keeps what it held, and a
+/// path that holds nothing gets the file.
+#[tokio::test]
+async fn a_new_file_is_written_only_where_nothing_is() {
+    let machine = Machine::start().await;
+    fs::write(machine.at("held"), b"first").unwrap();
+    let status = refused(
+        machine.write_new(b"/held", b"second").await,
+        Code::FailedPrecondition,
+    );
+    assert_eq!(path_of::<proto::Exists>(&status, "Exists"), b"/held");
+    assert_eq!(fs::read(machine.at("held")).unwrap(), b"first");
+    machine.write_new(b"/fresh", b"only").await.unwrap();
+    assert_eq!(fs::read(machine.at("fresh")).unwrap(), b"only");
+    let left: Vec<_> = fs::read_dir(machine.at(""))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with('.'))
+        .collect();
+    assert_eq!(
+        left,
+        Vec::<std::ffi::OsString>::new(),
+        "no temporary file is left"
+    );
+}
+
+/// A write that asks for a new file looks at the path's own name, never
+/// through a link: a link there, dangling or not, is something at the path,
+/// and nothing is written to where it points.
+#[tokio::test]
+async fn a_new_file_is_not_written_through_a_link() {
+    let machine = Machine::start().await;
+    symlink("/elsewhere", machine.at("dangling")).unwrap();
+    fs::write(machine.at("target"), b"kept").unwrap();
+    symlink("/target", machine.at("pointing")).unwrap();
+    for (link, path) in [
+        ("dangling", b"/dangling".as_slice()),
+        ("pointing", b"/pointing".as_slice()),
+    ] {
+        let status = refused(
+            machine.write_new(path, b"through").await,
+            Code::FailedPrecondition,
+        );
+        assert_eq!(path_of::<proto::Exists>(&status, "Exists"), path);
+        assert!(
+            machine
+                .at(link)
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+    assert!(
+        machine.at("elsewhere").symlink_metadata().is_err(),
+        "nothing made through the link"
+    );
+    assert_eq!(fs::read(machine.at("target")).unwrap(), b"kept");
+}
+
+/// A new file is put only where nothing is at the rename itself: what is put
+/// at the path after the write began, while its bytes still arrive, refuses
+/// it, and stays as it is.
+#[tokio::test]
+async fn a_new_file_is_refused_where_something_came_while_it_was_written() {
+    let machine = Machine::start().await;
+    let (send, sent) = tokio::sync::mpsc::channel(4);
+    send.send(WriteRequest {
+        path: b"/raced".to_vec(),
+        size: Some(5),
+        user: machine.user.clone(),
+        new: Some(true),
+        ..WriteRequest::default()
+    })
+    .await
+    .unwrap();
+    let mut client = machine.client.clone();
+    let writing = tokio::spawn(async move {
+        client
+            .write(tokio_stream::wrappers::ReceiverStream::new(sent))
+            .await
+            .map(tonic::Response::into_inner)
+    });
+    // Past the early look once init has made its temporary file beside it.
+    let started = std::time::Instant::now();
+    while !fs::read_dir(machine.at("")).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with('.')
+    }) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "init never began the write"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    fs::write(machine.at("raced"), b"first").unwrap();
+    send.send(WriteRequest {
+        bytes: Some(Chunk {
+            bytes: b"after".to_vec(),
+        }),
+        ..WriteRequest::default()
+    })
+    .await
+    .unwrap();
+    drop(send);
+    let status = refused(writing.await.unwrap(), Code::FailedPrecondition);
+    assert_eq!(path_of::<proto::Exists>(&status, "Exists"), b"/raced");
+    assert_eq!(fs::read(machine.at("raced")).unwrap(), b"first");
+    let left: Vec<_> = fs::read_dir(machine.at(""))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with('.'))
+        .collect();
+    assert_eq!(
+        left,
+        Vec::<std::ffi::OsString>::new(),
+        "no temporary file is left"
+    );
+}
+
+/// Remove answers each of the files API's own cases as the API says, and so
+/// does what stands in for init where the gateway is tried: both are held
+/// to the same cases (virtax_init_proto::remove_cases).
+#[tokio::test]
+async fn remove_answers_each_case_of_the_files_api() {
+    use virtax_init_proto::remove_cases::{Answer, CASES, lay};
+    let machine = Machine::start().await;
+    for (n, case) in CASES.iter().enumerate() {
+        let name = format!("case-{n}");
+        lay(case.laid, &machine.at(&name));
+        let path = format!("/{name}");
+        let answer = machine.remove(path.as_bytes(), Some(case.recursive)).await;
+        match case.answer {
+            Answer::Removed => {
+                answer.unwrap_or_else(|status| panic!("{case:?}: {status:?}"));
+                assert!(machine.at(&name).symlink_metadata().is_err(), "{case:?}");
+            }
+            Answer::NotEmpty => {
+                let status = refused(answer, Code::FailedPrecondition);
+                assert_eq!(
+                    path_of::<proto::NotEmpty>(&status, "NotEmpty"),
+                    path.as_bytes(),
+                    "{case:?}"
+                );
+                assert!(machine.at(&name).exists(), "{case:?}");
+            }
+            Answer::NotFound => {
+                refused(answer, Code::NotFound);
+            }
+        }
+    }
+}
+
+/// An rmdir refused as EEXIST, as POSIX lets a file system answer for a
+/// directory that is not empty, is NotEmpty, as ENOTEMPTY is; other
+/// refusals are as they are.
+#[test]
+fn a_directory_not_removed_as_eexist_is_not_empty() {
+    use super::failure::Kind;
+    use nix::errno::Errno;
+    assert!(matches!(
+        super::ops::not_removed(Errno::EEXIST),
+        Kind::NotEmpty
+    ));
+    assert!(matches!(
+        super::ops::not_removed(Errno::ENOTEMPTY),
+        Kind::NotEmpty
+    ));
+    assert!(matches!(
+        super::ops::not_removed(Errno::EACCES),
+        Kind::Denied
+    ));
+}
+
+/// A file being read and a file being written are held as an opened file
+/// is: counted with them, so that one more read, write, listing or Open is
+/// refused RESOURCE_EXHAUSTED past the most; and one whose caller takes or
+/// sends nothing for so long is let go: the read fails, the write fails and
+/// is written nowhere, and the file is closed.
+#[tokio::test]
+async fn reads_and_writes_are_counted_as_opened_files_are_and_let_go_when_idle() {
+    let machine = Machine::start().await;
+    let big = machine.at("/home/me/big");
+    fs::File::create(&big).unwrap().set_len(64 << 20).unwrap();
+    let read = || ReadRequest {
+        path: b"big".to_vec(),
+        offset: None,
+        length: None,
+        user: machine.user.clone(),
+    };
+    let mut reads = Vec::new();
+    for _ in 0..super::MOST_HELD / 2 {
+        let mut answers = machine
+            .client
+            .clone()
+            .read(read())
+            .await
+            .unwrap()
+            .into_inner();
+        answers.next().await.unwrap().unwrap();
+        reads.push(answers);
+    }
+    let mut writes = Vec::new();
+    for n in 0..super::MOST_HELD - super::MOST_HELD / 2 {
+        let first = WriteRequest {
+            path: format!("written-{n}").into_bytes(),
+            size: Some(5),
+            user: machine.user.clone(),
+            ..WriteRequest::default()
+        };
+        let mut client = machine.client.clone();
+        writes.push(tokio::spawn(async move {
+            client
+                .write(tokio_stream::iter([first]).chain(tokio_stream::pending()))
+                .await
+        }));
+    }
+    // Every write is counted once init has made its temporary file.
+    let started = std::time::Instant::now();
+    let temporaries = || {
+        fs::read_dir(machine.at("/home/me"))
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".virtax-write-")
+            })
+            .count()
+    };
+    while temporaries() < writes.len() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "init never began the writes"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let refused = machine
+        .client
+        .clone()
+        .read(read())
+        .await
+        .map(|_| ())
+        .expect_err("one read more is refused");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+    let refused = machine
+        .client
+        .clone()
+        .open(tokio_stream::iter([opening(b"big")]).chain(tokio_stream::pending()))
+        .await
+        .map(|_| ())
+        .expect_err("and so is an Open");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+    let refused = machine
+        .write(b"/home/me/one-more", b"x")
+        .await
+        .expect_err("and so is one more write");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+    drop(reads.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let another = machine
+        .client
+        .clone()
+        .read(read())
+        .await
+        .expect("one let go, another read")
+        .into_inner();
+    // Its bytes are not asked: the reads held unread above hold the
+    // connection's window, which h2 shares between them.
+    reads.push(another);
+
+    tokio::time::sleep(super::IDLE + Duration::from_millis(300)).await;
+    for write in writes {
+        let failed = write.await.unwrap().expect_err("a write let go fails");
+        assert_eq!(failed.code(), Code::Aborted, "{failed:?}");
+    }
+    assert!(let_go_soon(&big).await, "the file read is closed");
+    for mut answers in reads {
+        let ended = loop {
+            match answers.next().await {
+                Some(Ok(_)) => {}
+                Some(Err(status)) => break Some(status),
+                None => break None,
+            }
+        };
+        let failed = ended.expect("a read let go fails, never ends as if whole");
+        assert_eq!(failed.code(), Code::Aborted, "{failed:?}");
+    }
+    let left: Vec<_> = fs::read_dir(machine.at("/home/me"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != "big")
+        .collect();
+    assert_eq!(left, Vec::<std::ffi::OsString>::new(), "nothing is written");
+}
+
+/// A write whose bytes keep arriving is never idle, however long it takes.
+#[tokio::test]
+async fn a_slow_write_is_not_idle_while_its_bytes_arrive() {
+    let machine = Machine::start().await;
+    let (send, sent) = mpsc::channel(4);
+    send.send(WriteRequest {
+        path: b"slow".to_vec(),
+        size: Some(4),
+        user: machine.user.clone(),
+        ..WriteRequest::default()
+    })
+    .await
+    .unwrap();
+    let mut client = machine.client.clone();
+    let writing = tokio::spawn(async move { client.write(ReceiverStream::new(sent)).await });
+    for byte in *b"slow" {
+        tokio::time::sleep(super::IDLE / 2).await;
+        send.send(WriteRequest {
+            bytes: Some(Chunk { bytes: vec![byte] }),
+            ..WriteRequest::default()
+        })
+        .await
+        .unwrap();
+    }
+    drop(send);
+    writing.await.unwrap().expect("written");
+    assert_eq!(fs::read(machine.at("/home/me/slow")).unwrap(), b"slow");
+}
+
+/// A write replaces a file whole and keeps its owner: a user who cannot give
+/// a new file that owner is refused before anything is sent, not after.
+#[tokio::test]
+async fn a_write_that_cannot_keep_the_file_s_owner_is_refused_before_its_bytes() {
+    if !nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let machine = Machine::as_user(User {
+        name: "nobody".to_owned(),
+        uid: 65534,
+        gid: 65534,
+        groups: vec![65534],
+        home: HOME.to_vec(),
+    })
+    .await;
+    fs::create_dir(machine.at("shared")).unwrap();
+    fs::set_permissions(machine.at("shared"), fs::Permissions::from_mode(0o777)).unwrap();
+    fs::write(machine.at("shared/theirs"), b"theirs").unwrap();
+    std::os::unix::fs::chown(machine.at("shared/theirs"), Some(65533), Some(65534)).unwrap();
+    fs::set_permissions(
+        machine.at("shared/theirs"),
+        fs::Permissions::from_mode(0o664),
+    )
+    .unwrap();
+    let (send, receive) = mpsc::channel(4);
+    send.send(WriteRequest {
+        path: b"/shared/theirs".to_vec(),
+        ..WriteRequest::default()
+    })
+    .await
+    .unwrap();
+    let answered = tokio::time::timeout(
+        Duration::from_secs(10),
+        machine.client.clone().write(ReceiverStream::new(receive)),
+    )
+    .await
+    .expect("the write is answered while its bytes have not ended");
+    let refused = answered.unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied, "{refused:?}");
+    drop(send);
+    assert_eq!(fs::read(machine.at("shared/theirs")).unwrap(), b"theirs");
+    let left: Vec<_> = fs::read_dir(machine.at("shared")).unwrap().collect();
+    assert_eq!(left.len(), 1, "nothing staged is left beside it");
+}
+
+/// A writer who may give any owner (root) gives the old file's owner to the
+/// new one only once all its bytes have come: while they arrive, the staged
+/// file is the writer's, so the old owner cannot open or link the part that
+/// has come.
+#[tokio::test]
+async fn a_write_by_root_gives_the_staged_file_its_owner_only_after_its_bytes() {
+    if !nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let machine = Machine::start().await;
+    fs::write(machine.at("theirs"), b"theirs").unwrap();
+    std::os::unix::fs::chown(machine.at("theirs"), Some(65533), Some(65533)).unwrap();
+    let (send, receive) = mpsc::channel(4);
+    send.send(WriteRequest {
+        path: b"/theirs".to_vec(),
+        ..WriteRequest::default()
+    })
+    .await
+    .unwrap();
+    send.send(WriteRequest {
+        bytes: Some(Chunk {
+            bytes: b"half".to_vec(),
+        }),
+        ..WriteRequest::default()
+    })
+    .await
+    .unwrap();
+    let mut client = machine.client.clone();
+    let writing = tokio::spawn(async move { client.write(ReceiverStream::new(receive)).await });
+    let staged = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let found = fs::read_dir(&machine.root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name != "theirs" && name != "home")
+                });
+            if let Some(found) = found
+                && fs::metadata(&found).is_ok_and(|seen| seen.len() == 4)
+            {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the staged file holds what has come");
+    assert_ne!(
+        fs::metadata(&staged).unwrap().uid(),
+        65533,
+        "the old owner's while its bytes arrive"
+    );
+    send.send(WriteRequest {
+        bytes: Some(Chunk {
+            bytes: b" and the rest".to_vec(),
+        }),
+        ..WriteRequest::default()
+    })
+    .await
+    .unwrap();
+    drop(send);
+    let written = writing.await.unwrap().unwrap().into_inner();
+    assert_eq!((written.uid, written.gid), (65533, 65533));
+    assert_eq!(
+        fs::read(machine.at("theirs")).unwrap(),
+        b"half and the rest"
     );
 }

@@ -80,7 +80,15 @@ fn alpine(size: u64) -> (tempfile::TempDir, std::path::PathBuf, Converted) {
     let mut file = File::create_new(&path).expect("a new file");
     let image = ImageName::new("docker.io/library/alpine:3.20");
     let digest = resolve(&image, None, &public()).expect("alpine resolves");
-    let converted = convert(&image, &digest, None, &public(), &mut file).expect("alpine converts");
+    let converted = convert(
+        &image,
+        &digest,
+        None,
+        &public(),
+        &std::env::temp_dir(),
+        &mut file,
+    )
+    .expect("alpine converts");
     drop(file);
     finish(&path, size).expect("finished");
     (directory, path, converted)
@@ -146,6 +154,7 @@ fn a_name_that_is_not_an_image_name_is_no_such_image() {
         &ImageDigest::new(SOME_DIGEST),
         None,
         &public(),
+        &std::env::temp_dir(),
         &mut file,
     );
     assert!(
@@ -169,6 +178,7 @@ fn a_digest_that_is_not_a_digest_is_no_such_image_and_nothing_is_fetched() {
             &ImageDigest::new(digest),
             None,
             &public(),
+            &std::env::temp_dir(),
             &mut file,
         );
         assert!(
@@ -209,6 +219,7 @@ fn a_digest_from_another_image_is_not_fetched_under_this_name() {
         &ImageDigest::new(SOME_DIGEST),
         None,
         &public(),
+        &std::env::temp_dir(),
         &mut file,
     );
     assert!(
@@ -383,9 +394,29 @@ fn a_url_is_shown_by_its_scheme_host_and_path_alone() {
         crate::shown_url(
             "https://user:pw@bucket.s3.example:443/disks/a.raw?X-Amz-Signature=SECRET#part"
         ),
-        "https://bucket.s3.example:443/disks/a.raw"
+        "https://bucket.s3.example/disks/a.raw"
     );
     assert_eq!(crate::shown_url("not a url?SECRET"), "the URL");
+}
+
+#[test]
+fn a_url_s_password_is_not_shown_whatever_it_holds() {
+    for url in [
+        "https://user:pa/SECRET@host.example/p?sig=SIG",
+        "https://user:pa?SECRET@host.example/p",
+        "https://user:pa#SECRET@host.example/p",
+        "https://user:pa SECRET@host.example/p",
+    ] {
+        assert_eq!(crate::shown_url(url), "https://host.example/p", "{url}");
+    }
+    for url in [
+        "https://[SECRET/p",
+        "https://user:123/SECRET@host.example/p",
+        "https://host.example/x?email=a@b.example",
+        "https://host.example/npm/@scope/x",
+    ] {
+        assert_eq!(crate::shown_url(url), "the URL", "{url}");
+    }
 }
 
 /// A query in a URL, as a presigned URL carries its signature.
@@ -1108,6 +1139,109 @@ mod made {
         }
     }
 
+    /// A pool volume that keeps every holder put on it, over a file pool.
+    struct Holders {
+        inner: Arc<dyn engine::PoolIo>,
+        put: Mutex<Vec<virtax_storage::bucket::Holds>>,
+    }
+
+    impl engine::PoolIo for Holders {
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+
+        fn refresh(&self) -> Result<u64, engine::PoolFailure> {
+            self.inner.refresh()
+        }
+
+        fn block(&self) -> u32 {
+            self.inner.block()
+        }
+
+        fn read(&self, at: u64, into: &mut [u8]) -> Result<(), engine::PoolFailure> {
+            self.inner.read(at, into)
+        }
+
+        fn write(&self, at: u64, data: &[u8]) -> Result<(), engine::PoolFailure> {
+            self.inner.write(at, data)
+        }
+
+        fn write_zeroes(&self, at: u64, len: u64) -> Result<(), engine::PoolFailure> {
+            self.inner.write_zeroes(at, len)
+        }
+
+        fn flush(&self) -> Result<(), engine::PoolFailure> {
+            self.inner.flush()
+        }
+
+        fn read_then(&self, at: u64, len: usize, done: engine::ReadDone) {
+            self.inner.read_then(at, len, done);
+        }
+
+        fn write_then(&self, at: u64, data: Arc<[u8]>, done: engine::WriteDone) {
+            self.inner.write_then(at, data, done);
+        }
+
+        fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+            self.put.lock().expect("not poisoned").push(holds);
+        }
+    }
+
+    /// The pools a node's makes share answer, at every moment of a make,
+    /// for each layer being made on the node: a holder put on them answers
+    /// a place another make holds as held, never as one this writer does
+    /// not write.
+    #[test]
+    fn every_holder_a_make_puts_on_the_shared_pools_answers_for_each_layer_made_on_the_node() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("a scratch directory");
+        let holders = Arc::new(Holders {
+            inner: file_pool(directory.path())
+                .remove(&PoolName::from(POOL))
+                .expect("the pool"),
+            put: Mutex::default(),
+        });
+        let pools: Pools = [(
+            PoolName::from(POOL),
+            Arc::clone(&holders) as Arc<dyn engine::PoolIo>,
+        )]
+        .into();
+        // Another make, of the layer the cluster says each place is held for,
+        // goes on on this node all the while.
+        let other = crate::disk::MadeHere::begin(&LayerName::from("made"));
+        let cluster = Arc::new(Cluster::default());
+        make(
+            &Source::Url {
+                url: serve("200 OK", vec![7u8; 4 * MIB as usize]),
+            },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: &scratch,
+                public: &here(),
+                room: &Plenty,
+            },
+            cluster.clone(),
+        )
+        .expect("the layer is made");
+        let at = cluster.granted.lock().expect("not poisoned")[0].at;
+        let answers: Vec<String> = holders
+            .put
+            .lock()
+            .expect("not poisoned")
+            .iter()
+            .map(|holds| format!("{:?}", holds(at)))
+            .collect();
+        drop(other);
+        assert!(!answers.is_empty(), "a make puts a holder");
+        assert!(
+            answers.iter().all(|answer| answer == "Holds"),
+            "each holder put answers the other make's place as held: {answers:?}"
+        );
+    }
+
     const SHORT_SAID: &str = "its disk waits for room on the worker worker-1's own disk, which has 1 GiB free, under the 20 GiB it keeps for itself; asked ";
 
     fn file_pool(directory: &Path) -> Pools {
@@ -1324,6 +1458,132 @@ mod made {
         assert!(cluster.waits.lock().expect("not poisoned").is_empty());
     }
 
+    /// What an image's layers unpack to in all, read, decompressed and held
+    /// to their diff ids, whether written or not (what lies past a tar's
+    /// end, files whited out after), is bounded by times its disk's size:
+    /// past it the disk fails, saying so.
+    #[test]
+    fn a_disk_from_an_image_whose_layers_unpack_past_times_its_size_fails_saying_so() {
+        let size = 4 * MIB;
+        let mut layer = crate::served_tests::a_tar();
+        layer.resize(layer.len() + 80 * MIB as usize, 0);
+        let (image, digest) = crate::served_tests::served(
+            serde_json::json!({}),
+            vec![crate::served_tests::Layer::tar(layer)],
+        );
+        let Reach::Public(public) = crate::served_tests::known(&image) else {
+            unreachable!("the registry is reached as public");
+        };
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let pools = file_pool(directory.path());
+        let cluster = Arc::new(Cluster::default());
+        let failed = make(
+            &Source::Image {
+                image,
+                digest,
+                credentials: None,
+                size,
+                architecture: Architecture::of_this_host(),
+            },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: directory.path(),
+                public: &public,
+                room: &Plenty,
+            },
+            cluster.clone(),
+        );
+        assert!(
+            matches!(&failed, Err(MakeError::Image(ImageError::NoSuchImage { reason, .. }))
+                if reason.contains("unpack to more than") && reason.contains(&format!("{}", crate::disk::UNPACKED_MOST_TIMES * size))),
+            "{failed:?}"
+        );
+    }
+
+    /// A disk whose size is still being found from its image (0) unpacks its
+    /// layers in full, and says the size it needs.
+    #[test]
+    fn a_disk_from_an_image_still_being_sized_is_unpacked_and_says_what_it_needs() {
+        let (image, digest) = crate::served_tests::served(
+            serde_json::json!({ "config": { "Cmd": ["/hello"] } }),
+            vec![crate::served_tests::Layer::tar(crate::served_tests::a_tar())],
+        );
+        let Reach::Public(public) = crate::served_tests::known(&image) else {
+            unreachable!("the registry is reached as public");
+        };
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let pools = file_pool(directory.path());
+        let made = make(
+            &Source::Image {
+                image,
+                digest,
+                credentials: None,
+                size: 0,
+                architecture: Architecture::of_this_host(),
+            },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: directory.path(),
+                public: &public,
+                room: &Plenty,
+            },
+            Arc::new(Cluster::default()),
+        );
+        assert!(
+            matches!(
+                made,
+                Err(MakeError::Finish(FinishError::TooSmall { size: 0, needs })) if needs > 0
+            ),
+            "{made:?}"
+        );
+    }
+
+    /// While a disk's size is still being found, its image's layers unpack to
+    /// at most sixteen times the least disk's size, and past it the disk
+    /// fails, saying so: here with a least of 4 MiB standing in for 10 GiB.
+    #[test]
+    fn a_disk_still_being_sized_whose_layers_unpack_past_times_the_least_size_fails_saying_so() {
+        let least = 4 * MIB;
+        let mut layer = crate::served_tests::a_tar();
+        layer.resize(layer.len() + 80 * MIB as usize, 0);
+        let (image, digest) = crate::served_tests::served(
+            serde_json::json!({}),
+            vec![crate::served_tests::Layer::tar(layer)],
+        );
+        let Reach::Public(public) = crate::served_tests::known(&image) else {
+            unreachable!("the registry is reached as public");
+        };
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let pools = file_pool(directory.path());
+        let failed = crate::disk::write(
+            &Source::Image {
+                image,
+                digest,
+                credentials: None,
+                size: 0,
+                architecture: Architecture::of_this_host(),
+            },
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: directory.path(),
+                public: &public,
+                room: &Plenty,
+            },
+            &directory.path().join("disk"),
+            least,
+        );
+        assert!(
+            matches!(&failed, Err(MakeError::Image(ImageError::NoSuchImage { reason, .. }))
+                if reason.contains("unpack to more than") && reason.contains(&format!("{} bytes", crate::disk::UNPACKED_MOST_TIMES * least))),
+            "{failed:?}"
+        );
+    }
+
     #[test]
     #[ignore = "fetches alpine from Docker Hub"]
     fn alpine_is_a_whole_frozen_layer_with_its_files_and_what_it_says_to_run() {
@@ -1405,4 +1665,54 @@ fn compressed_layers_are_read_by_klauspost_compress_v1_21_or_later() {
         .map(|number| number.parse().expect("a version of numbers"))
         .collect();
     assert!(numbers >= vec![1, 21, 0], "klauspost/compress v{version}");
+}
+
+/// What a fetch's reach tells the image code of where a registry's token
+/// endpoint may be: "own-domain" unless the cluster says "any".
+#[test]
+fn a_reach_tells_where_a_registry_s_token_endpoint_may_be() {
+    let told = |public: Public| -> serde_json::Value {
+        serde_json::from_str(&Reach::Public(public).told()).expect("json")
+    };
+    assert_eq!(told(Public::new([], []))["token_hosts"], "own-domain");
+    assert_eq!(
+        told(Public::new([], []).with_any_token_host(true))["token_hosts"],
+        "any"
+    );
+}
+
+/// A registry password or a URL that cannot be handed on, as it holds a NUL
+/// byte, is refused in words that name what it is and never what it holds.
+#[test]
+fn a_word_that_holds_a_nul_byte_is_named_by_what_it_is_never_by_its_value() {
+    let password = "hunter2\0secret-of-the-registry";
+    let credentials = Credentials {
+        username: String::from("someone"),
+        password: String::from(password),
+    };
+    let resolved = resolve_for(
+        &ImageName::new("registry.example/app:1"),
+        Some(&credentials),
+        &public(),
+        Architecture::X86_64,
+    );
+    let said = format!("{:?}", resolved.err());
+    assert!(
+        said.contains("the registry's password holds a NUL byte"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("secret-of-the-registry") && !said.contains("hunter2"),
+        "{said}"
+    );
+    let url = "https://bucket.example/disk.raw?X-Amz-Signature=signature-of-the-url\0";
+    let failed = from_url(url, &here(), &mut Memory(Vec::new()));
+    match failed {
+        Err(UrlError::Unreadable { reason, url: shown }) => {
+            assert!(reason.contains("the URL holds a NUL byte"), "{reason}");
+            assert!(!reason.contains("signature-of-the-url"), "{reason}");
+            assert!(!shown.contains("signature-of-the-url"), "{shown}");
+        }
+        other => panic!("{other:?}"),
+    }
 }

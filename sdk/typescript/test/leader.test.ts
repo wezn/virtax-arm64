@@ -36,7 +36,7 @@ const asked = (server: Fake, method: string) => server.calls.filter((call) => ca
 
 test("a call refused for want of a leader is made again until it is answered", async () => {
   const [c, server] = await client({ "Network.Get": refusing(3, () => network) });
-  expect(await c.network.get("net_n1")).toEqual({ id: "net_n1", name: "office" });
+  expect(await c.network.get("net_n1")).toEqual({ id: "net_n1", name: "office", made: expect.any(Date) });
   expect(asked(server, "Network.Get")).toBe(4);
 });
 

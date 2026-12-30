@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, watch};
@@ -374,12 +374,14 @@ async fn ask(at: SocketAddr, path: &str, asked: &'static str) -> Result<Bytes, N
         {
             return Err(NoGoogleToken::Unreadable("Google's metadata server's"));
         }
-        Ok(response
-            .into_body()
-            .collect()
+        crate::host::bounded(response.into_body())
             .await
-            .map_err(|error| NoGoogleToken::Reach(error.to_string()))?
-            .to_bytes())
+            .map_err(|error| match error {
+                crate::host::Bounded::Past => {
+                    NoGoogleToken::Unreadable("an answer of 64 KiB at most")
+                }
+                crate::host::Bounded::Read(why) => NoGoogleToken::Reach(why),
+            })
     })
     .await
     .map_err(|_| NoGoogleToken::Reach(String::from("no answer in time")))?
@@ -419,5 +421,22 @@ mod tests {
                 "{life}"
             );
         }
+    }
+
+    /// Google's metadata server's answer is read up to
+    /// [`crate::host::METADATA_MOST`] bytes; a longer one is not read on.
+    #[tokio::test]
+    async fn a_metadata_answer_is_read_up_to_its_most_and_no_further() {
+        let most = crate::host::METADATA_MOST;
+        let at = crate::host::answer_tests::answering(most, true).await;
+        let read = ask(at, TOKEN_PATH, "the token")
+            .await
+            .expect("an answer of the most");
+        assert_eq!(read.len(), most);
+        let at = crate::host::answer_tests::answering(most + 1, true).await;
+        let refused = ask(at, TOKEN_PATH, "the token")
+            .await
+            .expect_err("an answer past the most");
+        assert!(matches!(refused, NoGoogleToken::Unreadable(_)), "{refused}");
     }
 }

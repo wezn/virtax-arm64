@@ -764,7 +764,6 @@ async fn a_kept_state_is_told_kept_and_another_worker_fetches_it_from_the_pool_a
     let server = Server::start().await;
     let saved: Vec<u8> = (0..50_000).map(|byte| (byte % 253) as u8).collect();
     let mut worker = server.talk().await;
-    let assets = "5e".repeat(32);
     let file = server.directory.path().join("seen.assets");
     {
         use std::os::unix::fs::FileExt;
@@ -773,6 +772,13 @@ async fn a_kept_state_is_told_kept_and_another_worker_fetches_it_from_the_pool_a
         seen.write_all_at(&[2u8; 8192], 2 << 20).expect("written");
         seen.set_len(3 << 20).expect("sized");
     }
+    let assets: String = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(std::fs::read(&file).expect("the assets"))
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
     worker.order(ordered::Order::Keep(virtax_storage::OrderKeep {
         point: "p1".to_owned(),
         state: saved.clone(),

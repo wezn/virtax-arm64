@@ -65,6 +65,12 @@ pub struct MemoryObjects {
     /// How many reads and HEADs to come find no object, though it is there,
     /// as a store does while an object is moved onto its key.
     missing: AtomicU64,
+    /// Keys whose HEADs to come find no object, though it is there, and how
+    /// many each: as `missing`, for those keys' HEADs alone.
+    missing_at: Mutex<HashMap<String, u64>>,
+    /// One key's reads to come that find no object, though it is there, and
+    /// how many: as `missing`, for that key's reads alone.
+    missing_reads_at: Mutex<Option<(String, u64)>>,
     /// How far apart it would have two writings of one name, as a store
     /// that holds a name to a count of writings in a window says it.
     rewrites_apart: Mutex<Option<Duration>>,
@@ -257,6 +263,56 @@ impl MemoryObjects {
     /// an object is moved onto its key.
     pub fn missing_next(&self, count: u64) {
         self.missing.store(count, Ordering::SeqCst);
+    }
+
+    /// Answers the next `count` HEADs of `key` alone as of no object,
+    /// though it is there; its reads find it.
+    pub fn missing_heads_next_at(&self, key: &str, count: u64) {
+        self.missing_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.to_owned(), count);
+    }
+
+    /// Answers the next `count` reads (GETs) of `key` alone as of no
+    /// object, though it is there; its HEADs find it.
+    pub fn missing_reads_next_at(&self, key: &str, count: u64) {
+        *self
+            .missing_reads_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key.to_owned(), count));
+    }
+
+    /// Whether this read of `key` finds no object, as
+    /// [`Self::missing_reads_next_at`] asked.
+    fn missing_read_now_at(&self, key: &str) -> bool {
+        let mut at = self
+            .missing_reads_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match at.as_mut() {
+            Some((missing, left)) if missing == key && *left > 0 => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this HEAD of `key` finds no object, as
+    /// [`Self::missing_heads_next_at`] asked.
+    fn missing_now_at(&self, key: &str) -> bool {
+        let mut at = self
+            .missing_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match at.get_mut(key) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn missing_now(&self) -> bool {
@@ -487,7 +543,9 @@ impl Objects for MemoryObjects {
         if self.broken.load(Ordering::Relaxed) {
             return done(Err(Failure::Gone(String::from("broken on purpose"))));
         }
-        let found = self.get(key).filter(|_| !self.missing_now());
+        let found = self
+            .get(key)
+            .filter(|_| !self.missing_now() && !self.missing_read_now_at(key));
         if let Some(data) = &found {
             let from = usize::try_from(from).unwrap_or(usize::MAX).min(data.len());
             let got = (data.len() - from).min(into.len()) as u64;
@@ -696,7 +754,7 @@ impl Objects for MemoryObjects {
         if self.broken.load(Ordering::Relaxed) {
             return done(Err(Failure::Gone(String::from("broken on purpose"))));
         }
-        if self.missing_now() {
+        if self.missing_now() || self.missing_now_at(key) {
             return self.later(by, move |in_time| {
                 done(match in_time {
                     true => Ok(None),

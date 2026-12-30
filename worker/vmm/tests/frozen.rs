@@ -456,3 +456,164 @@ async fn a_second_vmm_carries_on_over_the_frozen_layer() {
     }
     println!("virtax-try: both regions are given up");
 }
+
+/// A machine started from a point as a move's target starts it: a second vmm
+/// prepared ahead over a region on the frozen layer, as the first was built,
+/// then given the state. A state it cannot read is refused and leaves what
+/// was built ahead as it was; the good state given after it, to the same
+/// vmm, runs the machine on with its memory as it was when it was saved.
+#[tokio::test]
+#[ignore = "needs root, KVM, the host module loaded, and the files that VIRTAX_TRY_* name"]
+async fn a_machine_prepared_over_the_frozen_layer_keeps_it_through_a_state_it_cannot_read() {
+    let program =
+        optional("VIRTAX_TRY_VMM").unwrap_or_else(|| env!("CARGO_BIN_EXE_virtax-vmm").into());
+    let kernel = wanted("VIRTAX_TRY_KERNEL");
+    let cpus: u32 = optional("VIRTAX_TRY_CPUS").map_or(2, |cpus| cpus.parse().unwrap());
+    let size: u64 =
+        optional("VIRTAX_TRY_MEMORY_MIB").map_or(1024, |mib| mib.parse().unwrap()) << 20;
+    let directory = tempfile::tempdir().unwrap();
+    let first_disk = directory.path().join("first.ext4");
+    let second_disk = directory.path().join("second.ext4");
+    std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &first_disk).unwrap();
+
+    let control = Control::open().expect("the host module is loaded");
+    let pid = std::process::id();
+    let (first_region, first_memory) =
+        region(&control, size, &[], &format!("virtax-try-{pid}-pointed"));
+    let mut first = Vmm::start(&program, directory.path(), "pointed").await;
+    first
+        .client
+        .take(take(
+            cpus,
+            size,
+            &kernel,
+            &first_disk,
+            Some(&first_memory),
+            None,
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let built = first
+        .client
+        .start(StartRequest::default())
+        .await
+        .unwrap()
+        .into_inner()
+        .built
+        .expect("a running machine says what it is built as");
+    println!("virtax-try: {}", first.console.wait(UP).await);
+    // Kept in the machine's memory only: a tmpfs of its own, on no disk.
+    let kept = first
+        .console
+        .run(
+            "mkdir -p /held && mount -t tmpfs held /held && dd if=/dev/urandom of=/held/kept bs=1M count=4 2>/dev/null && sha256sum /held/kept",
+            "kept",
+        )
+        .await;
+
+    first.client.pause(PauseRequest::default()).await.unwrap();
+    let state = first
+        .client
+        .save(SaveRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let point = first_region.chain.own.clone();
+    let next =
+        virtax_host_module::MemoryLayerName::try_from(format!("{}.next", first_region.chain.own))
+            .unwrap();
+    control.freeze(&first_region.name, &next).unwrap().unwrap();
+    std::fs::copy(&first_disk, &second_disk).unwrap();
+    first.client.resume(ResumeRequest::default()).await.unwrap();
+
+    let (second_region, second_memory) = region(
+        &control,
+        size,
+        std::slice::from_ref(&point),
+        &format!("virtax-try-{pid}-from-point"),
+    );
+    let mut second = Vmm::start(&program, directory.path(), "from-point").await;
+    let asked = take(
+        cpus,
+        size,
+        &kernel,
+        &second_disk,
+        Some(&second_memory),
+        None,
+        None,
+        None,
+    );
+    let prepared = second
+        .client
+        .prepare(PrepareRequest {
+            machine: asked.machine,
+            fittings: asked.fittings,
+            built: Some(*built),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        prepared.prepared,
+        "the machine is built ahead and waits for its state"
+    );
+
+    let refused = second
+        .client
+        .restore(RestoreRequest {
+            state: b"not a state".to_vec(),
+            paused: None,
+        })
+        .await
+        .expect_err("a state that cannot be read is refused");
+    println!(
+        "virtax-try: a state that cannot be read: {}",
+        refused.message()
+    );
+    let held = second
+        .client
+        .holding(HoldingRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(holding_answer::Holding::Busy(still)) = held.holding else {
+        panic!("the vmm holds the machine after the refusal: {held:?}");
+    };
+    assert!(
+        still.prepared,
+        "what was built ahead is kept for the next state: {still:?}"
+    );
+
+    let busy = second
+        .client
+        .restore(RestoreRequest {
+            state: state.bytes.clone(),
+            paused: None,
+        })
+        .await
+        .expect("the good state runs on what was built ahead")
+        .into_inner();
+    assert_eq!(busy.phase(), machine::Phase::Running);
+    assert!(
+        second.console.find(UP).is_none(),
+        "the machine from the point booted"
+    );
+    let again = second.console.run("sha256sum /held/kept", "kept").await;
+    assert_eq!(
+        field(&again, 2),
+        field(&kept, 2),
+        "the machine from the point has the memory it was saved with"
+    );
+    first.console.run("echo still-here", "first").await;
+
+    for mut vmm in [first, second] {
+        let _ = vmm.client.stop(StopRequest::default()).await;
+        drop(vmm.console);
+        assert!(vmm.running.stop().await.success());
+    }
+    for region in [&second_region.name, &first_region.name] {
+        control.remove(region).unwrap().unwrap();
+    }
+}

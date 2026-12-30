@@ -8,6 +8,7 @@ pub mod interrupts;
 pub mod memory;
 pub mod pci;
 pub mod processors;
+pub mod refill;
 pub mod serial;
 pub mod vcpu;
 pub mod virtio;
@@ -147,6 +148,7 @@ pub struct Vm {
     root: Arc<Mutex<pci::Root>>,
     serial: Arc<Mutex<serial::Port>>,
     clock: Arc<Mutex<arch::Clock>>,
+    timer: Arc<Mutex<arch::Timer>>,
     _buses: Arc<Buses>,
     _routes: Arc<Routes>,
     vm: Arc<VmFd>,
@@ -171,6 +173,65 @@ pub struct Vm {
     /// How long the last pause took, from the order until every processor
     /// was out of the machine, in microseconds.
     paused_us: std::sync::atomic::AtomicU64,
+    /// An oci machine's clocks as they read when its processors were last
+    /// held still (a pause, or a start or a restore left paused), put back at
+    /// its resume: what it counts for itself leaves the pause out, and our
+    /// part inside puts its hour right. An efi machine's are never kept: its
+    /// clocks run on through a pause, and its hour with them.
+    still: Mutex<Option<arch::Still>>,
+    /// Whether the machine's processors are held paused: the connections to
+    /// init count no silence of its while they are ([`crate::call`]).
+    paused: tokio::sync::watch::Sender<bool>,
+    /// Whether the processors run, for the nets plugged in again, which
+    /// wait on it.
+    running: Arc<Running>,
+    /// The threads that plug nets in again: ended and awaited when the
+    /// machine goes.
+    replugs: Vec<std::thread::JoinHandle<()>>,
+    /// What puts the machine's memory back in its processors' sight once it
+    /// was taken out of it: none where this host's KVM cannot.
+    refill: Option<refill::Refill>,
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        self.running.end();
+        self.hotplug.stop();
+        for replug in self.replugs.drain(..) {
+            let _ = replug.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod running_tests {
+    use std::time::Duration;
+
+    use super::Running;
+
+    /// A net plugged in again waits while the machine is paused, goes on
+    /// once it runs, and gives up once it ends.
+    #[test]
+    fn what_waits_for_the_machine_to_run_waits_while_it_is_paused() {
+        let running = std::sync::Arc::new(Running::new(false));
+        let waiting = {
+            let running = running.clone();
+            std::thread::spawn(move || running.runs_after(Duration::ZERO))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!waiting.is_finished(), "a paused machine is waited for");
+        running.set(true);
+        assert!(waiting.join().expect("the wait"));
+        let waiting = {
+            let running = running.clone();
+            std::thread::spawn(move || running.runs_after(Duration::from_secs(3600)))
+        };
+        running.end();
+        assert!(
+            !waiting.join().expect("the wait"),
+            "an ending machine is not waited for"
+        );
+    }
 }
 
 /// What each step of taking a machine's state took, in microseconds, in
@@ -184,6 +245,8 @@ pub const EJECT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1
 
 pub struct Maker {
     joins: Arc<Joins>,
+    /// How the machine's disks end with it (`vhost_user::Leaving`).
+    leaving: Arc<virtio::vhost_user::Leaving>,
     routes: Arc<Routes>,
     windows: Arc<Windows>,
     guest: vm_memory::GuestMemoryMmap,
@@ -245,20 +308,50 @@ impl Joins {
 /// link that saw it break, its hang-up watch or its listener for the storage
 /// server's requests, which has nothing else to do: the other finds a mend
 /// under way and ends.
+/// What a device's mend is asked for, the strongest first.
+const MEND_BROKEN: u8 = 2;
+const MEND_UNJOINED: u8 = 1;
+
+/// The mends of a device, `(broken, unjoined)`: a link that broke while it
+/// ran, and a block whose driver's start found its backend out of reach.
+/// One mend of the device runs at a time; one asked while it runs is run
+/// after it, a broken link's before an unjoined start's, so that none is
+/// lost and no two join the backend at once.
 fn mending(
     root: std::sync::Weak<Mutex<pci::Root>>,
     joins: Arc<Joins>,
     label: Label,
     rejoin: Option<virtio::Rejoin>,
-) -> impl Fn() + Send + Sync + 'static {
-    let mending = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    move || {
-        if mending.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            return;
+) -> (
+    impl Fn() + Send + Sync + 'static,
+    impl Fn() + Send + Sync + 'static,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    let busy = Arc::new(AtomicBool::new(false));
+    let wanted = Arc::new(AtomicU8::new(0));
+    let run = Arc::new(move |kind: u8| {
+        wanted.fetch_max(kind, Ordering::AcqRel);
+        while !busy.swap(true, Ordering::AcqRel) {
+            loop {
+                match wanted.swap(0, Ordering::AcqRel) {
+                    0 => break,
+                    asked => mend(
+                        &root,
+                        &joins,
+                        &label,
+                        rejoin.as_ref(),
+                        asked == MEND_UNJOINED,
+                    ),
+                }
+            }
+            busy.store(false, Ordering::Release);
+            if wanted.load(Ordering::Acquire) == 0 {
+                return;
+            }
         }
-        mend(&root, &joins, &label, rejoin.as_ref());
-        mending.store(false, std::sync::atomic::Ordering::Release);
-    }
+    });
+    let unjoined = Arc::clone(&run);
+    (move || run(MEND_BROKEN), move || unjoined(MEND_UNJOINED))
 }
 
 /// Joins the device `label` again after its link broke, until it goes on, is
@@ -273,6 +366,7 @@ fn mend(
     joins: &Joins,
     label: &Label,
     rejoin: Option<&virtio::Rejoin>,
+    only_unjoined: bool,
 ) {
     let began = std::time::Instant::now();
     let mut wait = MEND_FIRST;
@@ -302,6 +396,7 @@ fn mend(
             return;
         };
         let lost = match joined {
+            Ok(()) if only_unjoined => root.repair_unjoined(slot),
             Ok(()) => root.repair(slot),
             Err(virtio::Unjoined::Gone) => return,
             Err(virtio::Unjoined::Held) => {
@@ -341,7 +436,22 @@ impl Maker {
         u16::from(self.cpus)
     }
 
-    fn place(&self, slot: usize, label: Label, mut device: Box<dyn Backend>) -> anyhow::Result<()> {
+    fn place(&self, slot: usize, label: Label, device: Box<dyn Backend>) -> anyhow::Result<()> {
+        let transport = self.function(slot, label, device)?;
+        anyhow::ensure!(
+            lock(&self.root).place(slot, transport),
+            "the PCI slot {slot} is taken"
+        );
+        Ok(())
+    }
+
+    /// The function `device` is in slot `slot`, ready to go in there.
+    fn function(
+        &self,
+        slot: usize,
+        label: Label,
+        mut device: Box<dyn Backend>,
+    ) -> anyhow::Result<Box<dyn pci::Function>> {
         let on = |act: fn(&mut pci::Root, usize)| {
             let root = Arc::downgrade(&self.root);
             let label = label.clone();
@@ -355,15 +465,15 @@ impl Maker {
             }
         };
         let rejoin = device.rejoiner();
-        device.watch(Changes::with_broken(
-            on(pci::Root::config_changed),
-            mending(
-                Arc::downgrade(&self.root),
-                self.joins.clone(),
-                label.clone(),
-                rejoin,
-            ),
-        ));
+        let (broken, unjoined) = mending(
+            Arc::downgrade(&self.root),
+            self.joins.clone(),
+            label.clone(),
+            rejoin,
+        );
+        device.watch(
+            Changes::with_broken(on(pci::Root::config_changed), broken).with_unjoined(unjoined),
+        );
         let bar = arch::bars() + (u64::try_from(slot)? - 1) * BAR;
         let transport = Transport::new(
             label,
@@ -374,11 +484,7 @@ impl Maker {
             bar,
             u32::try_from(slot)? << 3,
         )?;
-        anyhow::ensure!(
-            lock(&self.root).place(slot, Box::new(transport)),
-            "the PCI slot {slot} is taken"
-        );
-        Ok(())
+        Ok(Box::new(transport))
     }
 
     fn add(&self, label: Label, device: Box<dyn Backend>) -> anyhow::Result<usize> {
@@ -406,13 +512,16 @@ impl Maker {
                     .with_context(|| format!("cannot open {path} for the block {}", block.name))?;
                 Box::new(virtio::block::Block::new(&block.name, file, self.queues())?)
             }
-            (None, Some(queues)) => Box::new(virtio::vhost_user::VhostUserBlock::pending(
-                storage.clone(),
-                block.volume.clone(),
-                block.name.clone(),
-                self.queues(),
-                queues,
-            )),
+            (None, Some(queues)) => Box::new(
+                virtio::vhost_user::VhostUserBlock::pending(
+                    storage.clone(),
+                    block.volume.clone(),
+                    block.name.clone(),
+                    self.queues(),
+                    queues,
+                )
+                .leaving_with(self.leaving.clone()),
+            ),
             (None, None) => {
                 let lease = storage.attach(&block.volume, &block.name)?;
                 Box::new(
@@ -426,7 +535,8 @@ impl Maker {
                             "cannot take the block {} from the storage server",
                             block.name
                         )
-                    })?,
+                    })?
+                    .leaving_with(self.leaving.clone()),
                 )
             }
         };
@@ -476,24 +586,136 @@ impl Maker {
     }
 }
 
+/// How long a machine whose guest kept its old net is left before it is
+/// asked again to let it go.
+const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether the machine's processors run, and whether it is ending: what a
+/// net plugged in again waits on, since a guest held paused can let go of
+/// nothing.
+#[derive(Default)]
+pub(crate) struct Running {
+    state: Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+impl Running {
+    fn new(running: bool) -> Self {
+        Self {
+            state: Mutex::new((running, false)),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn set(&self, running: bool) {
+        lock(&self.state).0 = running;
+        self.changed.notify_all();
+    }
+
+    fn end(&self) {
+        lock(&self.state).1 = true;
+        self.changed.notify_all();
+    }
+
+    /// Whether the processors run now.
+    fn runs(&self) -> bool {
+        let (running, ending) = *lock(&self.state);
+        running && !ending
+    }
+
+    /// Waits until the machine runs, for at least `least`; false once it is
+    /// ending.
+    fn runs_after(&self, least: std::time::Duration) -> bool {
+        let until = std::time::Instant::now() + least;
+        let mut state = lock(&self.state);
+        loop {
+            let (running, ending) = *state;
+            if ending {
+                return false;
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if running && left.is_zero() {
+                return true;
+            }
+            let wait = if running {
+                left
+            } else {
+                std::time::Duration::from_secs(3600)
+            };
+            state = self
+                .changed
+                .wait_timeout(state, wait)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// Plugs the net the machine was saved with in again under its new address,
+/// once the machine runs: the new device goes in the moment the guest lets
+/// the old one go, or the vmm takes it away, under the one lock, so that no
+/// state is taken with neither. A guest that keeps the old one keeps it, and
+/// it alone, and is asked again every [`ASK_AGAIN`] while it runs.
 fn replace_stale(
     maker: &Maker,
     hotplug: &Hotplug,
+    running: &Running,
     slot: usize,
     net: &Net,
     tap: &Tap,
 ) -> anyhow::Result<()> {
-    let ejected = hotplug.eject(slot, EJECT_PATIENCE)?;
-    tracing::info!(net = %net.name, ?ejected, "the net the machine was saved with is gone");
+    if !running.runs_after(std::time::Duration::ZERO) {
+        return Ok(());
+    }
     let (label, device) = maker.net(net, tap)?;
     let new = {
-        let root = lock(&maker.root);
-        root.free_but(slot).with_context(|| root.no_free_slot())?
+        let mut root = lock(&maker.root);
+        root.hold_free_but(slot)
+            .with_context(|| root.no_free_slot())?
     };
-    maker.place(new, label, device)?;
-    hotplug.plugged(new)?;
-    tracing::info!(net = %net.name, address = %net.address, slot = new, "the net is plugged in again under its new address");
-    Ok(())
+    match maker.function(new, label, device) {
+        Ok(function) => hotplug.replace_when_let_go(slot, new, function),
+        Err(error) => {
+            lock(&maker.root).let_go_of_held(new);
+            return Err(error);
+        }
+    }
+    let replaced = keep_asking(hotplug, running, slot, net, new);
+    hotplug.give_up_replacing(slot);
+    replaced
+}
+
+/// Asks the machine to let its old net go until the new one is in, while
+/// it runs; a machine paused meanwhile keeps its old net, taken away from
+/// it by none, and is asked again once it runs.
+fn keep_asking(
+    hotplug: &Hotplug,
+    running: &Running,
+    slot: usize,
+    net: &Net,
+    new: usize,
+) -> anyhow::Result<()> {
+    let mut told = false;
+    loop {
+        let ejected =
+            hotplug.eject_unless(slot, hotplug::patience(EJECT_PATIENCE), || !running.runs())?;
+        if !hotplug.replacing(slot) {
+            tracing::info!(net = %net.name, ?ejected, address = %net.address, slot = new, "the net the machine was saved with is gone, and the net is plugged in again under its new address");
+            return Ok(());
+        }
+        if !told {
+            tracing::warn!(net = %net.name, ?ejected, "the machine's guest keeps the net it was saved with: the machine has that one alone, under its old address, until the guest lets it go, and the new one goes in then; it is asked again while it runs");
+            told = true;
+        }
+        if !running.runs_after(ask_again()) {
+            return Ok(());
+        }
+    }
+}
+
+/// [`ASK_AGAIN`], unless a test of the vmm's own set an unplug's wait.
+fn ask_again() -> std::time::Duration {
+    hotplug::patience(ASK_AGAIN)
 }
 
 fn present(state: &saved::State) -> Vec<usize> {
@@ -828,14 +1050,21 @@ struct Built {
     hotplug: Arc<Hotplug>,
     presence: Arc<Presence>,
     clock: Arc<Mutex<arch::Clock>>,
+    timer: Arc<Mutex<arch::Timer>>,
     gate: Arc<Gate>,
     buses: Arc<Buses>,
     endings: UnboundedSender<Ending>,
     vcpus: Vec<kvm_ioctls::VcpuFd>,
+    /// The processor of the machine's refill ([`refill`]), never run and
+    /// never shown to the machine: none where this host's KVM cannot refill.
+    helper: Option<kvm_ioctls::VcpuFd>,
     irqchip: arch::Irqchip,
     room: Room,
     giver: Arc<memory::Giver>,
     steps: Steps,
+    /// Whether the processors the machine is given are in its comeback page:
+    /// not yet in a build deferred until its state comes.
+    presence_written: bool,
 }
 
 /// Makes the machine's processors and readies its interrupt controller for
@@ -854,6 +1083,90 @@ fn processors(
         .collect::<anyhow::Result<Vec<_>>>()?;
     arch::ready(vm, irqchip, &vcpus)?;
     Ok(vcpus)
+}
+
+/// The processor of the machine's refill, where this host's KVM can refill
+/// ([`refill::possible`]): made after the machine's own, with an id none of
+/// them has (`id`, the room's count), so that it is in no table the machine
+/// is shown. With a room of 255 that id is the xAPIC's broadcast id, which
+/// KVM takes as a broadcast before any processor's, so the helper is never
+/// one by it. The refill is a favour, never a condition: a helper KVM will
+/// not make is said, and the machine goes on without one.
+fn helper(vm: &VmFd, id: u64) -> Option<kvm_ioctls::VcpuFd> {
+    if !refill::possible(vm) {
+        return None;
+    }
+    match vm.create_vcpu(id) {
+        Ok(helper) => Some(helper),
+        Err(error) => {
+            tracing::warn!(%error, "this machine's memory is not put back in sight: KVM does not make the processor that would put it back");
+            None
+        }
+    }
+}
+
+/// Sets the refill's helper as processor 0 at a start or a restore, once the
+/// processors (and at a restore, the clock) are set: KVM keeps the machine's
+/// clock only while all its processors count alike. The clock is then set
+/// again, so that KVM works its masterclock out with the helper among them,
+/// not only once the processor whose write matched them all runs (here the
+/// helper, which never does). Whether the helper counts as processor 0: one
+/// that does not puts nothing back, and is kept for the clocks alone.
+fn helper_follows(vm: &VmFd, helper: &kvm_ioctls::VcpuFd, first: &kvm_ioctls::VcpuFd) -> bool {
+    match arch::follow(helper, first) {
+        Ok(()) => {
+            if let Err(error) = arch::clock_set_again(vm) {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "the machine's clock is not set again once the processor that puts its memory back in sight counts as its processors do: it may be kept less well"
+                );
+            }
+            true
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "this machine's memory is not put back in sight: the processor that would put it back is not set as its processors are"
+            );
+            false
+        }
+    }
+}
+
+/// Sets the clocks of a machine held since `still` back (`arch::run_on`), and
+/// then its refill's helper as processor 0, as at a start: KVM keeps the
+/// machine's clock only while all its processors count alike, the helper
+/// among them. The helper is a favour, never a condition: one whose clock
+/// cannot be set is said, and the machine's own clocks are set back all the
+/// same.
+fn set_back(
+    vm: &VmFd,
+    processors: &[&kvm_ioctls::VcpuFd],
+    helper: Option<&kvm_ioctls::VcpuFd>,
+    still: &arch::Still,
+) -> anyhow::Result<()> {
+    arch::run_on(vm, processors, still)?;
+    if let (Some(helper), Some(first)) = (helper, processors.first()) {
+        match arch::follow_clock(helper, first) {
+            // Set again once the helper counts as processor 0: KVM works its
+            // masterclock out at a set of the clock, and otherwise asks it of
+            // the processor whose write matched them all, here the helper,
+            // which never runs.
+            Ok(()) => {
+                if let Err(error) = arch::clock_again(vm, still) {
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        "the machine's clock is not set again once the processor that puts its memory back in sight counts as its processors do: it may be kept less well"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(
+                error = format!("{error:#}"),
+                "the processor that puts this machine's memory back in sight does not count time as its processors do: the machine's clock may be kept less well"
+            ),
+        }
+    }
+    Ok(())
 }
 
 impl Built {
@@ -931,6 +1244,7 @@ impl Built {
         }));
         let maker = Arc::new(Maker {
             joins: Arc::default(),
+            leaving: Arc::default(),
             routes: routes.clone(),
             windows,
             guest: guest.clone(),
@@ -1040,6 +1354,7 @@ impl Built {
         let gate = Arc::new(Gate::new(Wanted::Pause, present.clone()));
         let presence = Arc::new(Presence::new(gate.clone(), hotplug.clone(), telling));
         let clock = Arc::new(Mutex::new(arch::Clock::default()));
+        let timer = Arc::new(Mutex::new(arch::Timer::default()));
         let mut ports = Bus::default();
         let mut mmio = Bus::default();
         arch::devices(
@@ -1053,7 +1368,7 @@ impl Built {
             &irqchip,
             &vm,
         );
-        arch::firmware_devices(&mut ports, &fittings.boot);
+        arch::firmware_devices(&mut ports, &fittings.boot, &timer);
         mmio.insert(
             arch::HOTPLUG,
             hotplug::SIZE,
@@ -1064,7 +1379,9 @@ impl Built {
             processors::SIZE,
             Arc::new(Mutex::new(processors::Registers(presence.clone()))),
         );
-        arch::watch(&presence, &guest, &vm);
+        // A vmm built ahead writes nothing into the machine's memory before its
+        // state comes: what it is given is written as it finishes.
+        arch::watch(&presence, &guest, &vm, !defer);
         let buses = Arc::new(Buses {
             #[cfg(target_arch = "aarch64")]
             affinity: match backing {
@@ -1082,6 +1399,7 @@ impl Built {
             Some(vcpus) => vcpus,
             None => processors(&vm, &irqchip, room.cpus)?,
         };
+        let helper = helper(&vm, u64::from(room.cpus));
         steps.mark("processors");
         Ok(Self {
             shape,
@@ -1106,14 +1424,17 @@ impl Built {
             hotplug,
             presence,
             clock,
+            timer,
             gate,
             buses,
             endings,
             vcpus,
+            helper,
             irqchip,
             room,
             giver,
             steps,
+            presence_written: !defer,
         })
     }
 
@@ -1137,6 +1458,8 @@ impl Built {
             root.set_address(legacy.pci_address);
         }
         lock(&self.clock).set_index(u8::try_from(legacy.clock_index)?);
+        lock(&self.clock).set_setting(legacy.clock_setting);
+        lock(&self.timer).set_count(legacy.timer);
         if !arch::CHIPS_BEFORE_DEVICES {
             arch::restore_chips(&self.vm, &self.irqchip, chips)?;
         }
@@ -1183,6 +1506,9 @@ impl Built {
     /// Lets the processors run as `wanted`, tells the machine what `how`
     /// tells it, and hands the running machine over.
     fn finish(self, wanted: Wanted, how: How) -> anyhow::Result<Vm> {
+        let paused = tokio::sync::watch::Sender::new(wanted == Wanted::Pause);
+        let running = Arc::new(Running::new(wanted != Wanted::Pause));
+        let mut replugs = Vec::new();
         let Built {
             shape,
             machine,
@@ -1206,21 +1532,28 @@ impl Built {
             hotplug,
             presence,
             clock,
+            timer,
             gate,
             buses,
             endings,
             vcpus,
+            helper,
             irqchip,
             room,
             giver,
             mut steps,
+            presence_written,
         } = self;
         giver.seal()?;
+        if !presence_written {
+            arch::given(&presence, &guest);
+        }
         let size = shape.size;
         let reporting = shape.reporting;
         let kernel = matches!(fittings.boot, crate::fitting::Boot::Kernel { .. });
         if how == How::Restored && kernel && comeback::resumed(&guest)? {
-            arch::tell_module(&vm).context("cannot tell the machine it was moved")?;
+            arch::tell_module_once(&vm, vcpus.first())
+                .context("cannot tell the machine it was moved")?;
         }
         if matches!(wanted, Wanted::Pause) {
             maker.joins.hold();
@@ -1238,12 +1571,58 @@ impl Built {
             }
         };
         gate.set(wanted);
+        // The helper counts time as processor 0 now counts it, as set at the
+        // start or from the state: KVM keeps the machine's clock only while
+        // all its processors count alike. One KVM will not set puts nothing
+        // back, and is kept for the clocks alone: KVM counts it among the
+        // machine's processors whatever becomes of it.
+        let refills = match (&helper, vcpus.first()) {
+            (Some(helper), Some(first)) => helper_follows(&vm, helper, first),
+            _ => false,
+        };
+        // Only an oci machine's: our part inside puts its hour right at the
+        // resume. An efi machine has nothing of ours to, and its clocks run
+        // on through a pause, so that its hour stays right.
+        let still = match wanted {
+            // The machine's processors alone: the helper is set after them,
+            // as processor 0, each time their TSCs are set back.
+            Wanted::Pause if kernel => {
+                let clocked: Vec<_> = vcpus.iter().collect();
+                Some(arch::still(&vm, &clocked)?)
+            }
+            _ => None,
+        };
+        // A machine that comes from a state has none of its memory in its
+        // processors' sight: it is put back once it runs.
+        let refill = helper.map(|helper| match refills {
+            true => refill::Refill::start(
+                helper,
+                guest.clone(),
+                how != How::Booted,
+                wanted != Wanted::Pause,
+            ),
+            false => refill::Refill::idle(helper),
+        });
+        // A machine carried on is told before any of its processors runs, and
+        // one whose guest module takes the new randomness itself runs its
+        // first processor alone until it has: no other draws a number of the
+        // point's meanwhile.
+        if how == How::Carried {
+            if kernel && comeback::knows(&guest, comeback::KNOWS_RESEEDS)? {
+                gate.first_alone();
+                hotplug.until_taken(Arc::clone(&gate));
+            }
+            arch::tell(
+                &vm,
+                &hotplug,
+                &fittings.boot,
+                comeback::known(&guest)?,
+                vcpus.first(),
+            )
+            .context("cannot tell the machine it was carried on")?;
+        }
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
         steps.mark("started");
-        if how == How::Carried {
-            arch::tell(&vm, &hotplug, &fittings.boot, comeback::known(&guest)?)
-                .context("cannot tell the machine it was carried on")?;
-        }
         if how != How::Booted {
             let mut changed: Vec<usize> = lock(&root)
                 .stale()
@@ -1290,15 +1669,24 @@ impl Built {
                 let Some(tap) = fittings.taps.get(&net.name) else {
                     continue;
                 };
-                let (maker, hotplug, net, tap) =
-                    (maker.clone(), hotplug.clone(), net.clone(), tap.clone());
-                std::thread::Builder::new()
-                    .name("virtax-replug".into())
-                    .spawn(move || {
-                        if let Err(error) = replace_stale(&maker, &hotplug, slot, &net, &tap) {
-                            tracing::error!(net = %net.name, error = format!("{error:#}"), "cannot plug the net in again");
-                        }
-                    })?;
+                let (maker, hotplug, running, net, tap) = (
+                    maker.clone(),
+                    hotplug.clone(),
+                    running.clone(),
+                    net.clone(),
+                    tap.clone(),
+                );
+                replugs.push(
+                    std::thread::Builder::new()
+                        .name("virtax-replug".into())
+                        .spawn(move || {
+                            if let Err(error) =
+                                replace_stale(&maker, &hotplug, &running, slot, &net, &tap)
+                            {
+                                tracing::error!(net = %net.name, error = format!("{error:#}"), "cannot plug the net in again");
+                            }
+                        })?,
+                );
             }
         }
         steps.mark("told");
@@ -1306,10 +1694,16 @@ impl Built {
         Ok(Vm {
             gpu,
             paused_us: std::sync::atomic::AtomicU64::new(0),
+            still: Mutex::new(still),
+            paused,
+            running,
+            replugs,
+            refill,
             processors,
             root,
             serial,
             clock,
+            timer,
             _buses: buses,
             _routes: routes,
             vm,
@@ -1336,6 +1730,12 @@ impl Built {
 /// vmm keeps for a machine on its way to it.
 pub struct Prepared(Built);
 
+/// A register of a machine's state that this host's KVM does not take, named:
+/// no state of the machine runs on this host as it is.
+#[derive(Debug, thiserror::Error)]
+#[error("this host does not take the machine's {0}")]
+pub struct NotTaken(pub String);
+
 /// Why a prepared machine was not restored.
 pub enum NotRestored {
     /// The state is of a machine built otherwise than the one prepared.
@@ -1344,6 +1744,11 @@ pub enum NotRestored {
 }
 
 impl Prepared {
+    /// As [`Vm::going`], for a machine built ahead that goes unrestored.
+    pub fn going(&self) {
+        self.0.maker.leaving.gone();
+    }
+
     pub fn shape(&self) -> &Shape {
         &self.0.shape
     }
@@ -1380,6 +1785,19 @@ impl Prepared {
 }
 
 impl Vm {
+    /// Says the machine goes for good (a stop, or it powered itself off):
+    /// its disks then end without waiting on their storage servers, since
+    /// nothing uses its memory again.
+    pub fn going(&self) {
+        self.maker.leaving.gone();
+    }
+
+    /// How its disks end: once the machine is dropped, whether each storage
+    /// server let go of its memory in time.
+    pub fn leaving(&self) -> Arc<virtio::vhost_user::Leaving> {
+        self.maker.leaving.clone()
+    }
+
     pub fn start(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
         Self::start_as(setup, beginning, Wanted::Run)
     }
@@ -1535,7 +1953,19 @@ impl Vm {
     }
 
     pub fn resize_memory(&self, memory: u64) -> Result<(), Unresizable> {
-        let plugged = self.memory.as_ref().ok_or(Unresizable::NoRoom)?;
+        let Some(plugged) = self.memory.as_ref() else {
+            // A machine with no memory it can give back keeps all it has of
+            // a shrink, and its answer says so; it has none to grow into.
+            if memory < self.size {
+                tracing::info!(
+                    asked = memory,
+                    has = self.size,
+                    "the machine has no memory it can give back: it keeps all it holds"
+                );
+                return Ok(());
+            }
+            return Err(Unresizable::NoRoom);
+        };
         plugged.request((memory.saturating_sub(self.size) / BLOCK * BLOCK).min(plugged.size()));
         self.memory_config_changed();
         plugged.settle(EJECT_PATIENCE);
@@ -1600,9 +2030,29 @@ impl Vm {
     }
 
     pub fn pause(&self) -> vcpu::Paused {
+        // Said before the processors stop, so that an ask of init already on
+        // its way is not taken for silence.
+        self.paused.send_replace(true);
+        self.running.set(false);
         let started = std::time::Instant::now();
+        // Nothing of the machine's memory is put back while it is held: what
+        // is under way is cut short first.
+        if let Some(refill) = &self.refill {
+            refill.hold();
+        }
         self.maker.joins.hold();
         let paused = self.processors.pause();
+        if paused == vcpu::Paused::Whole && self.kernel {
+            let mut still = lock(&self.still);
+            if still.is_none() {
+                match self.with_clocks(|vm, vcpus, _| arch::still(vm, vcpus)) {
+                    Ok(read) => *still = Some(read),
+                    Err(error) => tracing::warn!(
+                        "the machine's clocks are not read at its pause: it will count the pause: {error:#}"
+                    ),
+                }
+            }
+        }
         // The worker can request a renderer checkpoint as soon as pause
         // returns, before it asks the VMM to serialize the machine.
         if paused == vcpu::Paused::Whole
@@ -1645,12 +2095,46 @@ impl Vm {
         {
             tracing::warn!("the machine is resumed without its clock put right: {error:#}");
         }
+        if let Some(still) = lock(&self.still).take()
+            && let Err(error) =
+                self.with_clocks(|vm, vcpus, helper| set_back(vm, vcpus, helper, &still))
+        {
+            tracing::warn!(
+                "the machine's clocks are not set back at its resume: it counts the pause: {error:#}"
+            );
+        }
+        self.paused.send_replace(false);
         self.processors.resume();
+        self.running.set(true);
+        if let Some(refill) = &self.refill {
+            refill.run();
+        }
         Ok(())
     }
 
     pub fn gpu_lost(&self) -> bool {
         self.gpu.is_some() && lock(&self.root).gpu().is_some_and(|gpu| gpu.lost())
+    }
+
+    /// Runs `with` on the machine, its processors and the helper of its
+    /// refill if it has one, held. Only while they are parked, as at a pause.
+    fn with_clocks<T>(
+        &self,
+        with: impl FnOnce(
+            &kvm_ioctls::VmFd,
+            &[&kvm_ioctls::VcpuFd],
+            Option<&kvm_ioctls::VcpuFd>,
+        ) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let helper = self.refill.as_ref().map(refill::Refill::helper);
+        let held: Vec<_> = self
+            .processors
+            .vcpus()
+            .iter()
+            .map(|vcpu| lock(vcpu))
+            .collect();
+        let vcpus: Vec<&kvm_ioctls::VcpuFd> = held.iter().map(|vcpu| &**vcpu).collect();
+        with(&self.vm, &vcpus, helper.as_deref())
     }
 
     /// Devices that could not be resumed.
@@ -1666,7 +2150,8 @@ impl Vm {
 
     fn tell_resumed(&self) -> anyhow::Result<()> {
         if comeback::resumed(&self.maker.guest)? {
-            arch::tell_module(&self.vm).context("cannot tell the machine it was resumed")?;
+            self.with_clocks(|vm, vcpus, _| arch::tell_module_once(vm, vcpus.first().copied()))
+                .context("cannot tell the machine it was resumed")?;
         }
         Ok(())
     }
@@ -1683,10 +2168,57 @@ impl Vm {
             String::from("pause"),
             u128::from(self.paused_us.load(std::sync::atomic::Ordering::Relaxed)),
         )];
+        // The serial port raises nothing while the state is read, as the PCI
+        // devices are quiesced: what is typed in meanwhile waits for the
+        // port, and raises once the state is taken, so that the interrupt
+        // controllers' state and the port's agree.
+        let serial = lock(&self.serial);
+        // Once its state is taken the machine's memory may be taken out of its
+        // processors' sight (a capture's write-protect): it is put back once
+        // the machine runs again, but on a host that is itself a guest, where
+        // each page put back costs the machine's first write to it a flush
+        // of its processors' TLBs through the host's own hypervisor, more
+        // than the read it saves (refill::puts_back_after_a_save).
+        // A start's pass the capture's hold cut is not taken up after it
+        // there either: it would put back after the capture all the same.
+        if let Some(refill) = &self.refill {
+            match refill::puts_back_after_a_save() {
+                true => refill.due(),
+                false => refill.not_due(),
+            }
+        }
+        // A state taken while the machine is held still carries its clocks as
+        // they were at the hold, not as they ran on since: so a machine paused
+        // a while and then captured, hibernated or moved counts the pause no
+        // more than one resumed. They stay held for the resume.
+        // They are read again once put back: x86-64's TSC offset is put back
+        // as an amount off what it is now, so the resume counts from here, not
+        // from the hold, and a save that fails after this leaves the resume as
+        // right as one that does not.
+        let mut held = lock(&self.still);
+        if let Some(still) = held.as_ref() {
+            let started = std::time::Instant::now();
+            let again = self
+                .with_clocks(|vm, vcpus, helper| {
+                    set_back(vm, vcpus, helper, still)?;
+                    arch::still(vm, vcpus)
+                })
+                .context("cannot set the machine's clocks back before its state is taken")?;
+            *held = Some(again);
+            steps.push((String::from("clocks"), started.elapsed().as_micros()));
+        }
+        drop(held);
         let (devices, pci_address, owed) = {
             let mut root = lock(&self.root);
             (root.save_timed(&mut steps)?, root.address(), root.owed())
         };
+        // The interrupt controllers before the processors: KVM's read of the
+        // IOAPIC leaves out what it delivered, so an edge it delivers in
+        // between is then in the processor's APIC read after it, and never in
+        // neither.
+        let early = arch::chips_early(&self.vm, &self.irqchip)?;
+        #[cfg(feature = "testing")]
+        save_testing::between(&self.vm);
         let present = self.processors.present();
         let started = std::time::Instant::now();
         let mut processors = Vec::new();
@@ -1706,8 +2238,14 @@ impl Vm {
         }
         steps.push((String::from("processors"), started.elapsed().as_micros()));
         let started = std::time::Instant::now();
-        let chips = arch::save_chips(&self.vm, &self.irqchip)?;
+        let chips = arch::save_chips(&self.vm, &self.irqchip, early)?;
         steps.push((String::from("chips"), started.elapsed().as_micros()));
+        // The clock is read under one hold of its lock: two holds of it in one
+        // expression would wait on each other for ever.
+        let (clock_index, clock_setting) = {
+            let clock = lock(&self.clock);
+            (u32::from(clock.index()), clock.setting())
+        };
         let state = saved::State {
             architecture: arch::ARCHITECTURE.into(),
             cpus: u32::try_from(processors.len())?,
@@ -1724,19 +2262,28 @@ impl Vm {
             processors,
             chips: Some(chips),
             legacy: Some(saved::Legacy {
-                serial: Some(lock(&self.serial).save()),
-                clock_index: u32::from(lock(&self.clock).index()),
+                serial: Some(serial.save()),
+                clock_index,
                 pci_address,
+                clock_setting,
+                timer: lock(&self.timer).count(),
             }),
             devices,
             assets: String::new(),
             owed,
         };
+        drop(serial);
         Ok((state, steps))
     }
 
     pub fn connector(&self) -> virtio::vsock::Connector {
         self.connector.clone()
+    }
+
+    /// Whether the machine's processors are held paused, and when that
+    /// changes.
+    pub fn paused(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.paused.subscribe()
     }
 
     pub fn type_in(&self, bytes: &[u8]) -> usize {
@@ -1787,3 +2334,68 @@ mod untouched_tests;
 
 #[cfg(test)]
 mod mend_tests;
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod helper_tests {
+    use super::*;
+
+    /// The refill is a favour, never a condition: a helper KVM will not make
+    /// (here an id past any KVM takes) is none, and the machine starts and
+    /// runs as one without a refill does.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_helper_kvm_will_not_make_leaves_a_machine_that_starts_and_runs() {
+        let vm = Kvm::new().expect("KVM").create_vm().expect("a VM");
+        assert!(
+            helper(&vm, u64::from(u32::MAX)).is_none(),
+            "no helper, and no error"
+        );
+        let memory =
+            vm_memory::GuestMemoryMmap::<()>::from_ranges(&[(vm_memory::GuestAddress(0), 0x10000)])
+                .expect("memory");
+        memory::register(&vm, &memory).expect("its slots");
+        vm_memory::Bytes::write_slice(&memory, &[0xf4], vm_memory::GuestAddress(0x1000))
+            .expect("a hlt");
+        let mut vcpu = vm.create_vcpu(0).expect("its processor");
+        let mut sregs = vcpu.get_sregs().expect("its special registers");
+        sregs.cs.base = 0;
+        sregs.cs.selector = 0;
+        vcpu.set_sregs(&sregs).expect("set");
+        let mut regs = vcpu.get_regs().expect("its registers");
+        regs.rip = 0x1000;
+        regs.rflags = 2;
+        vcpu.set_regs(&regs).expect("set");
+        assert!(
+            matches!(vcpu.run().expect("it runs"), kvm_ioctls::VcpuExit::Hlt),
+            "the machine runs to its hlt"
+        );
+    }
+}
+
+/// For the vmm's own tests: what a save does between its read of the
+/// machine's interrupt controllers and its read of the processors.
+#[cfg(feature = "testing")]
+pub mod save_testing {
+    use std::sync::Mutex;
+
+    type Between = Box<dyn Fn(&kvm_ioctls::VmFd) + Send>;
+
+    static BETWEEN: Mutex<Option<Between>> = Mutex::new(None);
+
+    /// Has `between` run in every save from now on, between the two reads.
+    pub fn set(between: Option<Between>) {
+        *BETWEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = between;
+    }
+
+    pub(super) fn between(vm: &kvm_ioctls::VmFd) {
+        if let Some(between) = BETWEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            between(vm);
+        }
+    }
+}

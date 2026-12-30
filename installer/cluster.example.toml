@@ -71,6 +71,10 @@ name_servers = ["1.1.1.1", "8.8.8.8"]
 #                                  # before again; 0 raises at once (default: 3600).
 # usage_reports = true             # whether the cluster sends boxd its hourly usage report; false holds only while a
 #                                  # license with the usage-reports-opt-out feature is installed (default: true)
+# registry_token_hosts = "own-domain"  # where the token endpoint a registry names may be, for a registry the cluster
+#                                  # keeps a credential for: "own-domain", the registry's own host or another host of
+#                                  # its registrable domain; "any" takes whatever host the registry names, which lets a
+#                                  # registry have its credential sent where it chooses (default: "own-domain")
 
 # Public IP ranges that Virtax allocates when users expose VMs via the CLI (`vx`),
 # web console, or TypeScript SDK:
@@ -217,8 +221,10 @@ blocks = ["203.0.113.11/32"]
 # outside leaves by (NAT). Said once for every worker; a worker's own `outside`
 # wins. Left out, machines reach nothing outside.
 outside = "eth0"
-# Optional: memory overcommit multiplier (>= 1.0) or "disabled" (defaults to 2.0).
-# Said once for every worker; a worker's own `overcommit` wins.
+# Optional: memory overcommit multiplier (>= 1.0) or "disabled". When left out, 2.0
+# on a worker with put_away and 1.0 on one without: without put_away nothing gives
+# back what a machine wrote, so machines that write all of their memory would run
+# the host out. Said once for every worker; a worker's own `overcommit` wins.
 # overcommit = 2.0
 # Optional: host-module swap file for cold guest memory pages (off when left out).
 # Once machines hold more than `keep` bytes of RAM (defaults to host RAM minus

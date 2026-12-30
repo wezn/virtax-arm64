@@ -112,6 +112,9 @@ struct Inner {
     batch_refused: AtomicBool,
     /// Asks for a new session at once, as when the store says the last ended.
     renew: Arc<tokio::sync::Notify>,
+    /// When a refusal that says no code (a HEAD's) last woke the renewal:
+    /// once each [`RENEWAL_AGAIN`] at most.
+    renewal_woken: std::sync::Mutex<Option<std::time::Instant>>,
     /// While recorded: how long each GET waited for its answer's head.
     first_bytes: std::sync::Mutex<Option<Vec<Duration>>>,
     reads: std::sync::Mutex<Option<Vec<ReadTimes>>>,
@@ -126,6 +129,9 @@ const MOST_ERROR_BODY: usize = 64 * 1024;
 const MOST_LISTING_BODY: usize = 16 * 1024 * 1024;
 const SESSION_EARLY: Duration = Duration::from_secs(60);
 const SESSION_AGAIN: Duration = Duration::from_secs(1);
+/// The least time between two wakings of the renewal by refusals that say
+/// no code: a HEAD's 400 or 403 has no body to say its key ended.
+const RENEWAL_AGAIN: Duration = Duration::from_secs(10);
 const SINGLE_DELETES: usize = 32;
 
 struct Asked<'a> {
@@ -174,6 +180,7 @@ impl Client {
             keys: fixed,
             batch_refused: AtomicBool::new(false),
             renew: Arc::new(tokio::sync::Notify::new()),
+            renewal_woken: std::sync::Mutex::new(None),
             first_bytes: std::sync::Mutex::new(None),
             reads: std::sync::Mutex::new(None),
         };
@@ -617,11 +624,15 @@ impl Client {
                 self.inner.drained(body).await;
                 Ok(None)
             }
-            other => Err(Error::Status {
-                status: other.as_u16(),
-                code: None,
-                message: None,
-            }),
+            // A HEAD's refusal has no body to say why: a 400 (as S3 answers
+            // ExpiredToken) or a 403 while a session or the host's key is in
+            // use may be that it ended.
+            other => {
+                if matches!(other, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN) {
+                    self.inner.renewal_wanted();
+                }
+                Err(self.inner.failed(other, &answer, body).await)
+            }
         }
     }
 
@@ -861,6 +872,30 @@ impl Inner {
         let _ = collect(returned, MOST_ERROR_BODY, self.config.deadlines.stall).await;
     }
 
+    /// Wakes the renewal of a session or of the host's key, if one is in
+    /// use, for a refusal that cannot say whether the key ended: at most
+    /// once each [`RENEWAL_AGAIN`].
+    fn renewal_wanted(&self) {
+        let host = matches!(self.config.credentials, Provider::Host(_));
+        if !host && self.config.service != Service::S3Express {
+            return;
+        }
+        {
+            let mut woken = self
+                .renewal_woken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if woken.is_some_and(|at| at.elapsed() < RENEWAL_AGAIN) {
+                return;
+            }
+            *woken = Some(std::time::Instant::now());
+        }
+        self.renew.notify_one();
+        if let Provider::Host(host) = &self.config.credentials {
+            host.ended();
+        }
+    }
+
     async fn failed(&self, status: StatusCode, answer: &HeaderMap, body: Returned<'_>) -> Error {
         let retry_after = answer
             .get(http::header::RETRY_AFTER)
@@ -879,6 +914,11 @@ impl Inner {
             }
             (StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS, _)
             | (_, Some(Code::SlowDown)) => Error::SlowDown { retry_after },
+            // The store gave up waiting on the request, as S3 does with a 400
+            // RequestTimeout: a passing fault, asked again as a timeout.
+            (StatusCode::REQUEST_TIMEOUT, _) | (_, Some(Code::RequestTimeout)) => {
+                Error::Timeout(crate::Phase::Stall)
+            }
             (_, Some(Code::InvalidWriteOffset)) => Error::WrongOffset,
             (_, Some(Code::TooManyParts)) => Error::TooManyParts,
             (_, Some(Code::ExpiredToken)) => {

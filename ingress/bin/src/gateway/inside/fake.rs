@@ -262,6 +262,23 @@ impl Fake {
         });
     }
 
+    /// Forgets a kept command that ended, as init does: one that still runs
+    /// is left as it is.
+    pub fn forget(&self, machine: &MachineId, name: &str) -> super::Forgot {
+        let mut kept = self
+            .kept
+            .lock()
+            .expect("the kept commands are not poisoned");
+        match kept.get(name).filter(|command| &command.machine == machine) {
+            None => super::Forgot::NoSuchExec,
+            Some(command) if command.ended.is_none() => super::Forgot::Runs,
+            Some(_) => {
+                kept.remove(name);
+                super::Forgot::Forgotten
+            }
+        }
+    }
+
     /// Takes up again a kept command: what it wrote meanwhile, then what it
     /// writes; whoever had it is told it was taken.
     pub async fn join(
@@ -724,13 +741,19 @@ impl Fake {
         path: FilePath,
         mode: Option<u32>,
         size: Option<u64>,
+        new: bool,
         mut bytes: mpsc::Receiver<Bytes>,
     ) -> Result<Entry, FileFailed> {
         let place = self.place(&path)?;
         let failed = |error| failure(&path, error);
-        let place = match tokio::fs::canonicalize(&place).await {
-            Ok(resolved) => resolved,
-            Err(_) => place,
+        // A new file's own name as given, as init looks at it: a link
+        // there, dangling or not, is something at the path.
+        if new && tokio::fs::symlink_metadata(&place).await.is_ok() {
+            return Err(FileFailed::Exists(path));
+        }
+        let place = match (new, tokio::fs::canonicalize(&place).await) {
+            (false, Ok(resolved)) => resolved,
+            (true, _) | (false, Err(_)) => place,
         };
         let had = match tokio::fs::metadata(&place).await {
             Ok(metadata) if metadata.is_dir() => return Err(FileFailed::IsDirectory(path)),
@@ -739,6 +762,9 @@ impl Fake {
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(failed(error)),
         };
+        if new && had.is_some() {
+            return Err(FileFailed::Exists(path));
+        }
         let parent = place.parent().unwrap_or(&self.root).to_path_buf();
         tokio::fs::create_dir_all(&parent).await.map_err(failed)?;
         let name = place.file_name().unwrap_or_else(|| OsStr::new("file"));
@@ -775,9 +801,18 @@ impl Fake {
             let _ = tokio::fs::remove_file(&temporary).await;
             return Err(FileFailed::SizeMismatch { said, arrived });
         }
-        tokio::fs::rename(&temporary, &place)
-            .await
-            .map_err(failed)?;
+        // A new file only where nothing is, as init's rename asks the
+        // kernel: a link is refused where something came meanwhile.
+        match new {
+            true => {
+                let linked = tokio::fs::hard_link(&temporary, &place).await;
+                let _ = tokio::fs::remove_file(&temporary).await;
+                linked.map_err(failed)?;
+            }
+            false => tokio::fs::rename(&temporary, &place)
+                .await
+                .map_err(failed)?,
+        }
         self.entry(&path, &place).await
     }
 
@@ -835,13 +870,15 @@ impl Fake {
                 .map_err(failed)?;
             file.set_len(size).map_err(failed)?;
         }
+        // The owner before the mode, as init sets them: a change of owner
+        // clears the set-id bits, which the mode then gives as asked.
+        if settings.uid.is_some() || settings.gid.is_some() {
+            std::os::unix::fs::chown(&place, settings.uid, settings.gid).map_err(failed)?;
+        }
         if let Some(mode) = settings.mode {
             tokio::fs::set_permissions(&place, std::fs::Permissions::from_mode(mode & 0o7777))
                 .await
                 .map_err(failed)?;
-        }
-        if settings.uid.is_some() || settings.gid.is_some() {
-            std::os::unix::fs::chown(&place, settings.uid, settings.gid).map_err(failed)?;
         }
         if settings.accessed.is_some() || settings.modified.is_some() {
             let mut times = std::fs::FileTimes::new();

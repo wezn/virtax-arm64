@@ -74,10 +74,14 @@ struct SingleNodeFlags {
 struct NodeFlags {
     #[arg(long, required = true)]
     config: Option<PathBuf>,
+    /// The cluster's state read from a file instead of learned from the
+    /// cluster, for tests: given no edge, the node then joins no network.
     #[arg(long)]
     state: Option<PathBuf>,
     #[arg(long)]
     fake_init: Option<PathBuf>,
+    /// A card where public ports arrive. The node joins the cluster's
+    /// network at its start whether or not it is given one.
     #[arg(long)]
     edge: Vec<String>,
     /// Where the packet programs pin their maps and links, an absolute path.
@@ -90,6 +94,10 @@ struct NodeFlags {
     /// keeps their set of ports from inside its namespace.
     #[arg(long)]
     single_node_pins: Option<PathBuf>,
+    /// For tests that run the node without root: given no edge, it joins no
+    /// network and reaches no machine. No install gives it.
+    #[arg(long, hide = true)]
+    without_network: bool,
 }
 
 fn single_node(action: SingleNodeAction) -> ExitCode {
@@ -156,6 +164,7 @@ async fn main() -> ExitCode {
         edge,
         pins,
         single_node_pins,
+        without_network,
     } = flags.node;
     if !pins.is_absolute() {
         eprintln!(
@@ -193,6 +202,7 @@ async fn main() -> ExitCode {
         edge,
         pins,
         single_node_pins,
+        without_network,
     })
     .await;
     telemetry.ended(ran)

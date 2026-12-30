@@ -326,3 +326,22 @@ fn a_pool_s_listing_gives_every_key_past_the_store_s_first_page() {
     let wanted: Vec<String> = (0..1500).map(|n| format!("p/{n:05}")).collect();
     assert_eq!(listed, wanted);
 }
+
+/// A HEAD the store refuses (SlowDown) gives its connection back, as every
+/// other answer does: it is kept warm for the next call.
+#[tokio::test]
+async fn a_refused_head_gives_its_connection_back() {
+    let store = Store::new();
+    let client = client_of(&store, Service::S3).await;
+    store.insert("p/a", pattern(16));
+    client.head(&key("p/a")).await.expect("a head");
+    let warm = client.idle();
+    assert!(warm >= 1, "kept after an answered head");
+    store.slow_next_heads(1);
+    let refused = client.head(&key("p/a")).await;
+    assert!(
+        matches!(refused, Err(Error::SlowDown { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(client.idle(), warm, "the refused head's connection is kept");
+}

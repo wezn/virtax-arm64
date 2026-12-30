@@ -2,6 +2,11 @@ use std::ffi::{c_int, c_uint, c_void};
 
 pub const ENTRY: &[u8] = b"virtax_init_run\0";
 
+/// What a library exports when it takes the kept commands the one before
+/// it hands over: a library handing to one without it hands none, and their
+/// descriptors close as the library ends.
+pub const TAKES_KEPT_EXECS: &[u8] = b"virtax_init_takes_kept_execs\0";
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Bytes {

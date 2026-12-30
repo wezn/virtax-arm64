@@ -1,4 +1,4 @@
-import type { Bytes, Described, DiskId, Matching, NodeName, PointId, Ref, Update } from "./common.js";
+import type { Bytes, Described, DiskId, Matching, NodeName, Ref, Update } from "./common.js";
 import type { Architecture, Waiting } from "./machine.js";
 import type { RegistryCredential } from "./registry.js";
 import type { SecretRef } from "./secret.js";
@@ -15,16 +15,33 @@ export interface Disk extends Described {
   /** Whether the disk can be used. A disk made by `create`, `copy` or from an image is not ready at first; `client.waitForReady(disk)` waits until it is. A machine refuses a disk that is not ready (`not-ready`). */
   readonly ready: boolean;
   readonly frozen: boolean;
-  readonly from?: { readonly image: string } | { readonly disk: DiskId } | { readonly point: PointId };
-  readonly own?: Bytes;
+  /** For a disk made from an OCI image: what the image itself says to run, kept with every copy of it. */
+  readonly says?: ImageSays;
+  /** Why the disk could not be made; such a disk never becomes ready. */
+  readonly failed?: string;
+  /** When the disk was made. */
+  readonly made: Date;
   /** Why a disk that is not ready yet is waiting, in plain words, while it waits. */
   readonly waiting?: string;
   /** Why what the disk holds cannot be vouched for: a layer it shares was told whole naming a place in the pool that another layer holds. Such a disk is not copied and no machine is started from it (`disk-in-doubt`). */
   readonly doubtful?: string;
+  /** The worker whose local store does not have the disk's newest writes, as it said: such a disk can be removed and is not used (`disk-lost`) unless that worker's store comes back with them. From rules 12. */
+  readonly lost?: NodeName;
   /** For a disk made from an image, the architecture of the image's variant it was made of, kept with every copy; not there for a disk made empty or from a URL, which says nothing of what it holds, nor for one the cluster made before it knew architectures. */
   readonly architecture?: Architecture;
   /** There when the disk is pinned: how far the cluster has got with keeping it on every worker of its architecture. */
   readonly pinned?: Pinned;
+}
+
+/** What an OCI image itself says to run: what a machine gets for whatever it does not set. */
+export interface ImageSays {
+  readonly image: string;
+  readonly command: readonly string[];
+  readonly args: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+  readonly workdir?: string;
+  readonly user?: string;
+  readonly stopSignal?: string;
 }
 
 /** How far the cluster has got with keeping a pinned disk or point on every worker that could run a machine made from it. Pinning is worked towards, never waited for: each worker fetches what it lacks by itself. */

@@ -192,6 +192,9 @@ pub struct Root {
     /// its eject comes late. No device goes there until it does, and that
     /// eject takes nothing away.
     owed: u32,
+    /// The slots held for a device that goes in once the one it replaces
+    /// is let go of: no other device is given one meanwhile.
+    held: u32,
     /// The block the machine boots from: with its vsock, assets, memory,
     /// balloon and GPU, a device the machine never lets go of.
     boot: Option<String>,
@@ -210,6 +213,7 @@ impl Root {
             host: None,
             address: 0,
             owed: 0,
+            held: 0,
             boot: None,
         }
     }
@@ -232,7 +236,20 @@ impl Root {
     }
 
     fn open(&self, slot: usize) -> bool {
-        self.functions[slot].is_none() && self.owed & slot_bit(slot) == 0
+        self.functions[slot].is_none() && (self.owed | self.held) & slot_bit(slot) == 0
+    }
+
+    /// A free slot but `not`, held from now on for the device that is to go
+    /// in it ([`Self::let_go_of_held`] gives it back).
+    pub fn hold_free_but(&mut self, not: usize) -> Option<usize> {
+        let slot = self.free_but(not)?;
+        self.held |= slot_bit(slot);
+        Some(slot)
+    }
+
+    /// Gives back a slot [`Self::hold_free_but`] held.
+    pub fn let_go_of_held(&mut self, slot: usize) {
+        self.held &= !slot_bit(slot);
     }
 
     /// Takes away the device in `slot` though the machine has not let go of
@@ -279,29 +296,40 @@ impl Root {
     /// Whether the device in `slot` is one the machine never lets go of: its
     /// boot block, vsock, assets, memory, balloon or GPU. Only its other
     /// blocks and its nets come and go.
-    fn kept(&self, slot: usize) -> bool {
+    /// The device in `slot`, by its label, when it is one the machine never
+    /// lets go of. A block met before the root was told the machine's boot
+    /// block is said so, never taken silently for a block that comes and goes.
+    fn kept(&self, slot: usize) -> Option<&super::virtio::Label> {
         let Some(Some(function)) = self.functions.get(slot) else {
-            return false;
+            return None;
         };
         let label = function.label();
-        match label.kind {
-            saved::Kind::Block => self.boot.as_deref() == Some(label.name.as_str()),
+        let kept = match label.kind {
+            saved::Kind::Block => match self.boot.as_deref() {
+                Some(boot) => boot == label.name,
+                None => {
+                    tracing::warn!(slot, device = %label.shown(), "the PCI root was never told the machine's boot block: the block is taken for one that comes and goes");
+                    false
+                }
+            },
             saved::Kind::Net => false,
             saved::Kind::Vsock
             | saved::Kind::Assets
             | saved::Kind::Memory
             | saved::Kind::Balloon
             | saved::Kind::Gpu => true,
-        }
+        };
+        kept.then_some(label)
     }
 
     /// The machine ejected the device in `slot`: it is taken away, unless it
     /// was taken away already, when only the slot is free again, or it is
     /// one the machine never lets go of, when it stays.
     pub fn ejected(&mut self, slot: usize) -> Option<Box<dyn Function>> {
-        if self.kept(slot) {
+        if let Some(label) = self.kept(slot) {
             tracing::warn!(
                 slot,
+                device = %label.shown(),
                 "the machine ejected a device it is never without: it stays"
             );
             return None;
@@ -339,6 +367,22 @@ impl Root {
                 function.label().kind == kind && function.label().name == name
             })
         })
+    }
+
+    /// Every slot whose device is `kind` named `name`, for a test that a
+    /// machine never has two.
+    #[cfg(test)]
+    pub fn slots_of(&self, kind: saved::Kind, name: &str) -> Vec<usize> {
+        self.functions
+            .iter()
+            .enumerate()
+            .filter(|(_, function)| {
+                function.as_ref().is_some_and(|function| {
+                    function.label().kind == kind && function.label().name == name
+                })
+            })
+            .map(|(slot, _)| slot)
+            .collect()
     }
 
     pub fn stale(&self) -> Vec<(usize, Label)> {
@@ -450,6 +494,19 @@ impl Root {
     /// never started by its driver for want of it.
     pub fn waiting_at(&self, slot: usize) -> bool {
         matches!(self.functions.get(slot), Some(Some(function)) if function.lost() || function.unjoined())
+    }
+
+    /// Starts the function in `slot` if its driver's start found what serves
+    /// it out of reach, leaving one its driver started since as it is; answers
+    /// whether it waits still.
+    pub fn repair_unjoined(&mut self, slot: usize) -> bool {
+        match self.functions.get_mut(slot) {
+            Some(Some(function)) if function.unjoined() => {
+                function.repair();
+                function.unjoined()
+            }
+            _ => false,
+        }
     }
 
     /// Sets the function in `slot` going again after its link broke, and
@@ -610,28 +667,67 @@ impl Root {
                 .zip(devices)
                 .try_for_each(|(function, device)| function.restore(device));
         }
-        let mut taken: Vec<Box<dyn Function>> =
-            self.functions.iter_mut().filter_map(Option::take).collect();
+        // The whole state is checked before anything leaves its slot: each
+        // device has a function of its own, and a slot of its own in range.
+        let mut plan = Vec::with_capacity(devices.len());
+        let (mut from_used, mut to_used) = (0u32, 0u32);
         for device in devices {
             let name = &device.name;
-            let at = taken
+            let from = self
+                .functions
                 .iter()
-                .position(|function| {
-                    function.label().kind == device.kind() && &function.label().name == name
+                .enumerate()
+                .position(|(slot, function)| {
+                    from_used & slot_bit(slot) == 0
+                        && function.as_ref().is_some_and(|function| {
+                            function.label().kind == device.kind() && &function.label().name == name
+                        })
                 })
                 .ok_or_else(|| {
                     anyhow::anyhow!("the state has the device {name}, which the machine lacks")
                 })?;
-            let mut function = taken.swap_remove(at);
-            let slot = usize::try_from(device.slot)?;
-            function.relocate(slot);
-            function.restore(device)?;
+            let to = usize::try_from(device.slot)?;
             anyhow::ensure!(
-                self.place(slot, function),
-                "the state puts {name} in slot {slot}, which is taken or out of range"
+                (1..SLOTS).contains(&to)
+                    && to < self.functions.len()
+                    && to_used & slot_bit(to) == 0,
+                "the state puts {name} in slot {to}, which is taken or out of range"
             );
+            from_used |= slot_bit(from);
+            to_used |= slot_bit(to);
+            plan.push((from, to));
         }
-        Ok(())
+        // Then each is restored where the state puts it; one that refuses
+        // its state puts every function back where it was.
+        let mut taken: Vec<Option<Box<dyn Function>>> =
+            self.functions.iter_mut().map(Option::take).collect();
+        let restored = plan
+            .iter()
+            .zip(devices)
+            .try_for_each(|(&(from, to), device)| {
+                let function = taken[from]
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("slot {from} was emptied as it was restored"))?;
+                function.relocate(to);
+                function.restore(device)
+            });
+        match restored {
+            Ok(()) => {
+                for (from, to) in plan {
+                    self.functions[to] = taken[from].take();
+                }
+                Ok(())
+            }
+            Err(error) => {
+                for (slot, function) in taken.into_iter().enumerate() {
+                    if let Some(mut function) = function {
+                        function.relocate(slot);
+                        self.functions[slot] = Some(function);
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
     fn function(&mut self, bus: u64, slot: u64, number: u64) -> Option<&mut Box<dyn Function>> {
@@ -817,6 +913,7 @@ mod tests {
         label: Label,
         restored: Option<u32>,
         lost: bool,
+        refuses: bool,
     }
 
     impl Fake {
@@ -828,6 +925,20 @@ mod tests {
                 },
                 restored: None,
                 lost: false,
+                refuses: false,
+            })
+        }
+
+        /// One whose restore refuses any state.
+        fn refusing(kind: saved::Kind, name: &str) -> Box<dyn Function> {
+            Box::new(Self {
+                label: Label {
+                    kind,
+                    name: name.to_owned(),
+                },
+                restored: None,
+                lost: false,
+                refuses: true,
             })
         }
     }
@@ -870,9 +981,70 @@ mod tests {
             })
         }
         fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.refuses, "the device refuses its state");
             self.restored = Some(device.slot);
             Ok(())
         }
+    }
+
+    /// The slot each named function is in.
+    fn slots(root: &Root) -> Vec<(String, usize)> {
+        let mut slots: Vec<(String, usize)> = root
+            .functions
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, function)| {
+                function
+                    .as_ref()
+                    .map(|function| (function.label().name.clone(), slot))
+            })
+            .collect();
+        slots.sort();
+        slots
+    }
+
+    fn moved(name: &str, slot: u32) -> saved::Device {
+        saved::Device {
+            kind: saved::Kind::Block.into(),
+            name: name.to_owned(),
+            slot,
+            ..Default::default()
+        }
+    }
+
+    /// A state a restore cannot take whole (a device the machine lacks, a
+    /// slot named twice, a device that refuses its state) leaves every
+    /// function where it was: nothing is taken out of the root first.
+    #[test]
+    fn a_state_a_restore_cannot_take_leaves_every_function_where_it_was() {
+        let mut root = Root::new();
+        assert!(root.place(1, Fake::boxed(saved::Kind::Block, "data")));
+        assert!(root.place(2, Fake::boxed(saved::Kind::Block, "root")));
+        let before = slots(&root);
+        for state in [
+            vec![moved("data", 3), moved("gone", 4)],
+            vec![moved("data", 3), moved("root", 3)],
+            vec![moved("data", 3), moved("root", 40)],
+        ] {
+            assert!(root.restore(&state).is_err(), "{state:?} is refused");
+            assert_eq!(slots(&root), before, "and the root is as it was: {state:?}");
+        }
+        let mut refusing = Root::new();
+        assert!(refusing.place(1, Fake::boxed(saved::Kind::Block, "data")));
+        assert!(refusing.place(2, Fake::refusing(saved::Kind::Block, "root")));
+        let before = slots(&refusing);
+        assert!(
+            refusing
+                .restore(&[moved("data", 3), moved("root", 4)])
+                .is_err()
+        );
+        assert_eq!(slots(&refusing), before, "a device that refuses its state");
+        assert!(root.restore(&[moved("data", 3), moved("root", 4)]).is_ok());
+        assert_eq!(
+            slots(&root),
+            vec![(String::from("data"), 3), (String::from("root"), 4)],
+            "a state it can take is taken"
+        );
     }
 
     /// A slot owed by the machine, through a save, the bytes a state is kept

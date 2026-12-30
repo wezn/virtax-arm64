@@ -55,12 +55,90 @@ async fn run(handle: &Handle<Client>, command: &str) -> (Vec<u8>, Option<u32>) {
     (output, status)
 }
 
-fn free(address: IpAddr) -> u16 {
-    std::net::TcpListener::bind(SocketAddr::new(address, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+async fn signed_in(at: SocketAddr, host: &PrivateKey, known: &PrivateKey) -> Handle<Client> {
+    let mut handle = client::connect(
+        Arc::new(client::Config::default()),
+        at,
+        Client(host.public_key().clone()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        handle
+            .authenticate_publickey(
+                "anyone",
+                PrivateKeyWithHashAlg::new(Arc::new(known.clone()), None),
+            )
+            .await
+            .unwrap()
+            .success()
+    );
+    handle
+}
+
+/// What the command says its process is, from a line `pid=N`.
+async fn said_pid(channel: &mut russh::Channel<client::Msg>) -> u32 {
+    let mut output = Vec::new();
+    loop {
+        let text = String::from_utf8_lossy(&output).into_owned();
+        let found = text.match_indices("pid=").find_map(|(at, _)| {
+            let digits: String = text[at + 4..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            let ended = text[at + 4 + digits.len()..].starts_with(['\r', '\n']);
+            (ended && !digits.is_empty()).then(|| digits.parse().unwrap())
+        });
+        if let Some(pid) = found {
+            return pid;
+        }
+        match tokio::time::timeout(Duration::from_secs(20), channel.wait())
+            .await
+            .expect("the command says its pid within 20 s")
+        {
+            Some(ChannelMsg::Data { data }) => output.extend_from_slice(&data),
+            Some(_) => {}
+            None => panic!("the channel ended before the pid"),
+        }
+    }
+}
+
+/// The names the fake init was asked to forget, once there are `at_least`
+/// of them, or after five seconds.
+async fn forget_asked(root: &std::path::Path, at_least: usize) -> Vec<String> {
+    let read = || {
+        std::fs::read_to_string(root.join(worker::FORGET_ASKED))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..50 {
+        if read().len() >= at_least {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    read()
+}
+
+/// The signals of a hang-up and an interrupt, at their defaults in this
+/// process before it starts anything: a run under nohup, or as a background
+/// job, has them ignored, and what is started inherits that, so that a
+/// command could be hung up or interrupted by nothing.
+fn signals_at_their_defaults() {
+    for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+        // SAFETY: SIG_DFL is a disposition every one of these signals may
+        // have, and nothing in this process handles them.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+}
+
+/// `N` ports free on `address`, each another: every one is held until all
+/// are picked, so the kernel cannot give one just let go again.
+fn free<const N: usize>(address: IpAddr) -> [u16; N] {
+    let held = [(); N].map(|()| std::net::TcpListener::bind(SocketAddr::new(address, 0)).unwrap());
+    held.map(|listener| listener.local_addr().unwrap().port())
 }
 
 async fn refused(at: SocketAddr, host: &PrivateKey, known: &PrivateKey) -> (String, Option<u32>) {
@@ -96,6 +174,7 @@ async fn refused(at: SocketAddr, host: &PrivateKey, known: &PrivateKey) -> (Stri
 
 #[tokio::test]
 async fn reaches_init_through_the_worker_the_machine_is_on() {
+    signals_at_their_defaults();
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("inside");
     std::fs::create_dir(&root).unwrap();
@@ -103,10 +182,7 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     let on_worker = IpAddr::V4(loopback());
     worker::start(on_worker, root.clone()).await;
 
-    let port = free(address);
-    let paused = free(address);
-    let silent = free(address);
-    let gone = free(address);
+    let [port, paused, silent, gone] = free(address);
     let host = key(1);
     let known = key(2);
     let config = directory.path().join("ingress.toml");
@@ -257,6 +333,97 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     }
     assert_eq!(output, b"TYPED IN");
     assert_eq!(status, Some(0));
+    let asked = forget_asked(&root, 3).await;
+    assert_eq!(asked.len(), 3, "init is told each end was had: {asked:?}");
+    assert!(
+        asked
+            .iter()
+            .all(|name| name.starts_with("gw-") && name.len() == 35),
+        "{asked:?}"
+    );
+    assert_eq!(
+        asked.iter().collect::<std::collections::HashSet<_>>().len(),
+        3,
+        "each command's own name"
+    );
+
+    // An init from before forget is asked once, and then no more.
+    std::fs::write(root.join(worker::BEFORE_FORGET), b"").unwrap();
+    let older = client::connect(
+        Arc::new(client::Config::default()),
+        at,
+        Client(host.public_key().clone()),
+    )
+    .await
+    .unwrap();
+    let mut older = older;
+    assert!(
+        older
+            .authenticate_publickey(
+                "anyone",
+                PrivateKeyWithHashAlg::new(Arc::new(known.clone()), None),
+            )
+            .await
+            .unwrap()
+            .success()
+    );
+    for _ in 0..3 {
+        let (output, status) = run(&older, "echo older").await;
+        assert_eq!(output, b"older\n");
+        assert_eq!(status, Some(0));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asked = forget_asked(&root, 4).await;
+    assert_eq!(
+        asked.get(3..).unwrap_or_default(),
+        ["unknown"],
+        "asked once of an init that does not know it: {asked:?}"
+    );
+    std::fs::remove_file(root.join(worker::BEFORE_FORGET)).unwrap();
+    drop(older);
+
+    // A busy command on a terminal whose session ends is hung up through the
+    // worker's call: the call is held until the hang-up is on its way.
+    for _ in 0..5 {
+        let busy = signed_in(at, &host, &known).await;
+        let mut channel = busy.channel_open_session().await.unwrap();
+        channel
+            .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+            .await
+            .unwrap();
+        channel
+            .exec(
+                true,
+                "echo pid=$$; while :; do echo busy; sleep 0.005; done",
+            )
+            .await
+            .unwrap();
+        let pid = said_pid(&mut channel).await;
+        busy.disconnect(russh::Disconnect::ByApplication, "", "")
+            .await
+            .unwrap();
+        drop(channel);
+        drop(busy);
+        let mut runs = true;
+        for _ in 0..100 {
+            runs = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit(')')
+                    .next()
+                    .is_some_and(|rest| !rest.trim_start().starts_with('Z'))
+            });
+            if !runs {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!runs, "the busy command {pid} was hung up");
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        forget_asked(&root, 5).await.len(),
+        4,
+        "a command hung up is not forgotten for a person who never had its end"
+    );
 
     let socket = directory.path().join("inside.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -310,7 +477,7 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
         .read_dir("/notes")
         .await
         .unwrap()
-        .map(|entry| entry.file_name())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(listed, ["hello.txt"]);
     assert!(sftp.metadata("/nothing-here").await.is_err());
@@ -709,7 +876,7 @@ async fn bench_a_listing_through_reach() {
     let address = IpAddr::V4(loopback());
     let on_worker = IpAddr::V4(loopback());
     worker::start(on_worker, root.clone()).await;
-    let port = free(address);
+    let [port] = free(address);
     let host = key(1);
     let known = key(2);
     let config = directory.path().join("ingress.toml");

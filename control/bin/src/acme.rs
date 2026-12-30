@@ -258,6 +258,8 @@ pub trait Keeper: Sync {
     fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, String>;
     fn prove(&self, prove: Prove) -> impl Future<Output = Result<(), String>> + Send;
     fn proved(&self, certificate: &str) -> impl Future<Output = ()> + Send;
+    /// Whether anything of the certificate's proving is still in place.
+    fn proving(&self, certificate: &str) -> bool;
 }
 
 impl Keeper for Api {
@@ -306,6 +308,17 @@ impl Keeper for Api {
             tracing::warn!(%status, certificate, "the proof is left in place");
         }
     }
+
+    fn proving(&self, certificate: &str) -> bool {
+        virtax_cluster::apply::proving_left(&self.state(), certificate)
+    }
+}
+
+/// The scheme and authority of `url` ("https://host:port"), lowercased.
+fn origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    (!authority.is_empty()).then(|| format!("{scheme}://{authority}").to_ascii_lowercase())
 }
 
 fn now() -> i64 {
@@ -415,18 +428,59 @@ async fn issued<K: Keeper>(
     }
 }
 
-/// Sees a certificate's order through: the order kept with it, resumed where
-/// the authority has it, or a new one, recorded before anything else is
-/// asked of it. A second order is made only once the authority has said the
-/// first is invalid or no longer has it.
+/// Sees a certificate's order through, of the issuer whose directory is
+/// `directory`: the order kept with it, resumed where the authority has it,
+/// or a new one, recorded before anything else is asked of it. A second
+/// order is made only once the authority has said the first is invalid or
+/// no longer has it, or the order kept is another issuer's (its address is
+/// not of the issuer's own), which is dropped without being asked. Whatever
+/// comes of it, nothing of its proving is left in place after.
 pub async fn see_through<K: Keeper>(
     keeper: &K,
     account: &Account,
+    directory: &str,
     certificate: &str,
     hostnames: &[String],
     challenge: Challenge,
 ) -> Result<Got, String> {
-    let (mut order, mut ordered) = match keeper.ordered(certificate) {
+    let got = seen_through(
+        keeper,
+        account,
+        directory,
+        certificate,
+        hostnames,
+        challenge,
+    )
+    .await;
+    if keeper.proving(certificate) {
+        keeper.proved(certificate).await;
+    }
+    got
+}
+
+async fn seen_through<K: Keeper>(
+    keeper: &K,
+    account: &Account,
+    directory: &str,
+    certificate: &str,
+    hostnames: &[String],
+    challenge: Challenge,
+) -> Result<Got, String> {
+    let kept = match keeper.ordered(certificate) {
+        Some(ordered)
+            if origin(&ordered.url).is_none() || origin(&ordered.url) != origin(directory) =>
+        {
+            tracing::info!(
+                certificate,
+                order = ordered.url,
+                "the order kept is another issuer's: it is dropped, and one is made of this one"
+            );
+            keeper.order(certificate, None).await?;
+            None
+        }
+        kept => kept,
+    };
+    let (mut order, mut ordered) = match kept {
         Some(ordered) => match account.order(ordered.url.clone()).await {
             Ok(order) => {
                 tracing::info!(
@@ -518,7 +572,15 @@ pub async fn obtain(
     challenge: Challenge,
 ) -> Result<Got, String> {
     let account = account(api, issuer).await?;
-    see_through(api, &account, certificate, hostnames, challenge).await
+    see_through(
+        api,
+        &account,
+        &issuer.directory,
+        certificate,
+        hostnames,
+        challenge,
+    )
+    .await
 }
 
 #[cfg(test)]

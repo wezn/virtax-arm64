@@ -85,6 +85,57 @@ impl Output {
     pub fn serves(&self, machine: impl std::fmt::Display) {
         *lock(&self.shared.machine) = Some(machine.to_string());
     }
+
+    fn machine(&self) -> String {
+        lock(&self.shared.machine).clone().unwrap_or_default()
+    }
+}
+
+/// What one console reader missed of the machine's serial output by falling
+/// behind, said in the log at most once a [`SAID_AT_LEAST`], and once more as
+/// the reader ends.
+pub struct Missed {
+    output: Output,
+    missed: u64,
+    said: Option<Instant>,
+}
+
+impl Missed {
+    pub fn of(output: &Output) -> Self {
+        Self {
+            output: output.clone(),
+            missed: 0,
+            said: None,
+        }
+    }
+
+    /// The reader skipped `pieces` pieces of output, each of at most
+    /// [`CHUNK`] bytes.
+    pub fn skipped(&mut self, pieces: u64) {
+        self.missed += pieces;
+        if self.said.is_none_or(|said| said.elapsed() >= SAID_AT_LEAST) {
+            self.say();
+        }
+    }
+
+    fn say(&mut self) {
+        if self.missed == 0 {
+            return;
+        }
+        let (missed, machine) = (self.missed, self.output.machine());
+        tracing::warn!(
+            %machine,
+            "a console reader fell behind and missed {missed} pieces of the machine's serial output, each of at most {CHUNK} bytes"
+        );
+        self.missed = 0;
+        self.said = Some(Instant::now());
+    }
+}
+
+impl Drop for Missed {
+    fn drop(&mut self) {
+        self.say();
+    }
 }
 
 impl Written {
@@ -306,5 +357,25 @@ mod tests {
         byte_by_byte(&mut out, 10);
         assert_eq!(written.recv().await.map(|bytes| bytes.len()), Some(10));
         assert_eq!(written.shared.dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn what_a_console_reader_missed_is_said_at_most_once_a_second_and_as_it_ends() {
+        let (output, _written) = output();
+        let mut missed = Missed::of(&output);
+        missed.skipped(3);
+        assert_eq!(missed.missed, 0, "the first is said at once");
+        missed.skipped(2);
+        missed.skipped(4);
+        assert_eq!(missed.missed, 6, "within the second it is counted");
+        missed.said = Some(Instant::now() - SAID_AT_LEAST);
+        missed.skipped(1);
+        assert_eq!(missed.missed, 0, "a second on, all of it is said");
+        missed.skipped(0);
+        missed.said = Some(Instant::now());
+        missed.skipped(5);
+        assert_eq!(missed.missed, 5);
+        missed.say();
+        assert_eq!(missed.missed, 0, "and what is left as the reader ends");
     }
 }

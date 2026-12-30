@@ -1042,6 +1042,35 @@ def a_machine() -> None:
          lambda e: None if e.size == len(big) else f"{e.size}")
     step("fs.read of those 6 MiB, whole", lambda: every("fs.read", lambda: fs.read(mid, "/tmp/nightly/big"), 60),
          lambda items: None if content(items) == big else f"{len(content(items))} bytes")
+    # A write whose input fails is never taken for the file's end: the call is cut, and the machine's file is as it
+    # was, or not there if it was not; the write fails with the input's own failure.
+    broke = RuntimeError("the input broke")
+
+    def failing() -> Iterator[bytes]:
+        yield b"half of it"
+        raise broke
+
+    def fails_with(name: str, work: Callable[[], object]) -> None:
+        start = time.monotonic()
+        try:
+            within(name, 60, work)
+        except BaseException as error:
+            check(name, error is broke, "" if error is broke else describe(error), start)
+        else:
+            check(name, False, "answered", start)
+
+    step("fs.write from pieces that all come",
+         lambda: fs.write(mid, "/tmp/nightly/tried", iter([b"tried ", b"whole\n"])),
+         lambda e: None if e.size == 12 else f"{e.size}")
+    fails_with("fs.write whose input fails fails with the input's failure",
+               lambda: fs.write(mid, "/tmp/nightly/tried", failing()))
+    step("fs.write whose input fails leaves the file as it was",
+         lambda: every("fs.read", lambda: fs.read(mid, "/tmp/nightly/tried"), 30),
+         lambda items: None if content(items) == b"tried whole\n" else repr(content(items)))
+    fails_with("fs.write whose input fails, where there was no file, fails with the input's failure",
+               lambda: fs.write(mid, "/tmp/nightly/never", failing()))
+    refused("fs.write whose input fails leaves no file where there was none",
+            lambda: fs.stat(mid, "/tmp/nightly/never"), (virtax.NotFound,))
     step("fs.remove", lambda: fs.remove(mid, "/tmp/nightly", recursive=True))
     step("fs.read of a secret's file", lambda: every("fs.read", lambda: fs.read(mid, "/run/nightly-secret"), 30),
          lambda items: None if content(items) == b"two" else f"{len(content(items))} bytes")

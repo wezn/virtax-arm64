@@ -1,12 +1,8 @@
 import * as grpc from "@grpc/grpc-js";
-import * as loader from "@grpc/proto-loader";
-import protobuf from "protobufjs";
+import { conversion, definitionOf, Enum, Root, Type, type MethodDefinition } from "./codec.js";
 import { asGiven } from "./given.js";
 import { lookup } from "node:dns/promises";
 import { connect as handshake } from "node:tls";
-import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { VirtaxError, type FailureClass } from "../errors.js";
 import { failure, type Detail } from "./failures.js";
 
@@ -36,6 +32,39 @@ export async function* untilCut<T>(events: AsyncIterable<T>, signal?: AbortSigna
     yield* events;
   } catch (error) {
     if (!(error instanceof VirtaxError) || error.failure.class !== "unavailable" || signal?.aborted) throw error;
+  }
+}
+
+/** What `beside` gives when EVERY ms passed with no event: the thing waited on is to be read again. */
+export const readAgain: unique symbol = Symbol("read again");
+
+/**
+ * EVENTS as they come, and `readAgain` each time EVERY ms pass without one, so that a wait or a watch reads what it
+ * follows beside its events. An event asked for when the time passed is not dropped: it is the next one given. Ending
+ * early (a return, or a failure of the caller) leaves the asked-for event to `stop`, which ends the stream under it.
+ */
+export async function* beside<T>(events: AsyncIterable<T>, every: number, stop: AbortController): AsyncGenerator<T | typeof readAgain> {
+  const iterator = events[Symbol.asyncIterator]();
+  let pending: Promise<IteratorResult<T>> | undefined;
+  try {
+    for (;;) {
+      pending ??= iterator.next();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const guard = new Promise<typeof readAgain>((resolve) => (timer = setTimeout(() => resolve(readAgain), every)));
+      const got = await Promise.race([pending, guard]).finally(() => clearTimeout(timer));
+      if (got === readAgain) {
+        yield readAgain;
+        continue;
+      }
+      pending = undefined;
+      if (got.done) return;
+      yield got.value;
+    }
+  } finally {
+    if (pending !== undefined) {
+      pending.catch(() => {});
+      stop.abort();
+    }
   }
 }
 
@@ -99,50 +128,26 @@ export function proveWith(proof: string | undefined): void {
   standingProof = proof;
 }
 
-const packageRoot = fileURLToPath(new URL("../../", import.meta.url));
-const repository = join(packageRoot, "..", "..");
-const protoRoots = [
-  join(repository, "control", "api", "proto"),
-  join(repository, "machine", "proto"),
-  join(repository, "cluster", "proto"),
-  join(repository, "guest", "init", "proto"),
-  join(packageRoot, "proto"),
-].filter((root) => existsSync(root));
+// How the protocol's messages are written and read is in the SDK's own code (codec.ts, by the tables tools/codec.ts made
+// from the .proto files): no file is read and nothing is made from the definitions as a program starts.
+export { conversion };
 
-function resolve(target: string): string {
-  const found = protoRoots.map((root) => join(root, target)).find((path) => existsSync(path));
-  return found ?? join(protoRoots[0] ?? packageRoot, target);
+function load(): { root: Root; definition: Record<string, Record<string, MethodDefinition>> } {
+  const root = new Root("control");
+  return { root, definition: definitionOf(root) };
 }
 
-function protoFiles(): string[] {
-  const control = resolve(join("virtax", "control"));
-  return [
-    ...readdirSync(control)
-      .filter((file) => file.endsWith(".proto"))
-      .sort()
-      .map((file) => `virtax/control/${file}`),
-    "virtax/not_given.proto",
-  ];
-}
-
-export const conversion = { longs: Number, enums: String, defaults: true, oneofs: true } as const;
-
-function load(): { root: protobuf.Root; definition: loader.PackageDefinition } {
-  const root = new protobuf.Root();
-  root.resolvePath = (_origin, target) => resolve(target);
-  root.loadSync(protoFiles(), { keepCase: true });
-  root.resolveAll();
-  return { root, definition: loader.fromJSON(root.toJSON(), { keepCase: true, ...conversion }) };
-}
+/** The sets of definitions a service other than the control API's is in, by the .proto file that defines it. */
+const services: Record<string, string> = {
+  "virtax/cluster/hosted.proto": "hosted",
+  "virtax/init/guest.proto": "guest",
+};
 
 export function serviceIn(file: string, name: string): Record<string, Method> {
-  const root = new protobuf.Root();
-  root.resolvePath = (_origin, target) => resolve(target);
-  root.loadSync([file], { keepCase: true });
-  root.resolveAll();
-  const definition = loader.fromJSON(root.toJSON(), { keepCase: true, ...conversion });
-  const found = definition[name];
-  if (found === undefined || "format" in found) throw notInApi(name);
+  const set = services[file];
+  if (set === undefined) throw notInApi(name);
+  const found = definitionOf(new Root(set))[name];
+  if (found === undefined) throw notInApi(name);
   return found as unknown as Record<string, Method>;
 }
 
@@ -179,23 +184,12 @@ const classes: Partial<Record<grpc.status, FailureClass>> = {
   [grpc.status.NOT_FOUND]: "missing",
   [grpc.status.FAILED_PRECONDITION]: "conflict",
   [grpc.status.RESOURCE_EXHAUSTED]: "exhausted",
+  // OUT_OF_RANGE is the library's own status for a message past what one side reads, whichever side (rules/grpc `tooLong`).
+  [grpc.status.OUT_OF_RANGE]: "exhausted",
   [grpc.status.UNAVAILABLE]: "unavailable",
 };
 
-const statusType = protobuf.Root.fromJSON({
-  nested: {
-    google: {
-      nested: {
-        rpc: {
-          nested: {
-            Status: { fields: { code: { type: "int32", id: 1 }, message: { type: "string", id: 2 }, details: { rule: "repeated", type: "Any", id: 3 } } },
-            Any: { fields: { type_url: { type: "string", id: 1 }, value: { type: "bytes", id: 2 } } },
-          },
-        },
-      },
-    },
-  },
-}).lookupType("google.rpc.Status");
+const statusType = new Root("status").lookupType("google.rpc.Status");
 
 function detailNamed(bytes: string | Buffer | undefined): string | undefined {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) return undefined;
@@ -254,12 +248,12 @@ export function failureOf(error: grpc.ServiceError): VirtaxError {
   return new VirtaxError(failure(cls, error.details, detail));
 }
 
-function words(type: protobuf.Type, value: Record<string, unknown>): Record<string, unknown> {
+function words(type: Type, value: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [name, field] of Object.entries(type.fields)) {
     const raw = value[name];
     const kind = field.resolve().resolvedType;
-    if (kind instanceof protobuf.Enum && (typeof raw === "string" || Array.isArray(raw))) {
+    if (kind instanceof Enum && (typeof raw === "string" || Array.isArray(raw))) {
       const names = Object.keys(kind.values);
       // The enum's own name, as Protocol Buffers prefixes its values (InterruptController's INTERRUPT_CONTROLLER_GIC_V2);
       // else what every value shares, for an enum whose values are not so named.
@@ -272,9 +266,9 @@ function words(type: protobuf.Type, value: Record<string, unknown>): Record<stri
           }, names[0] ?? "");
       const said = (one: unknown) => (typeof one === "string" ? one.slice(shared.length).toLowerCase().replaceAll("_", "-") : one);
       out[name] = Array.isArray(raw) ? raw.map(said) : said(raw);
-    } else if (kind instanceof protobuf.Type && Array.isArray(raw)) {
+    } else if (kind instanceof Type && Array.isArray(raw)) {
       out[name] = raw.map((one) => words(kind, one as Record<string, unknown>));
-    } else if (kind instanceof protobuf.Type && raw && typeof raw === "object" && !(raw instanceof Uint8Array)) {
+    } else if (kind instanceof Type && raw && typeof raw === "object" && !(raw instanceof Uint8Array)) {
       out[name] = words(kind, raw as Record<string, unknown>);
     } else {
       out[name] = raw;
@@ -284,7 +278,7 @@ function words(type: protobuf.Type, value: Record<string, unknown>): Record<stri
 }
 
 /** A failure's type by its name; one of init's, which control passes on under init's name, by the same message the control API declares for it. */
-export function lookedUp(root: protobuf.Root, name: string): protobuf.Type {
+export function lookedUp(root: Root, name: string): Type {
   try {
     return root.lookupType(name);
   } catch (missing) {
@@ -391,7 +385,22 @@ function certificateOf(host: string, port: number, roots: Buffer | undefined): P
 }
 
 export const flowWindow = 32 << 20;
-const channelOptions: grpc.ChannelOptions = { "grpc-node.flow_control_window": flowWindow };
+// The most one answer of the control API may be, as in every client: a list of every machine is one message, and a
+// cluster of a few thousand machines answers more than grpc-js's default 4 MiB.
+export const mostAnswer = 2 ** 30;
+// A control node that goes silent is called no more within about six seconds: each connection is asked every 3 s
+// whether its node is still there, and one whose answer takes more than 3 s is ended, so that its calls fail and the
+// next call goes to another node. A ping is a few bytes on a connection that carries calls anyway, never a call's cost.
+const channelOptions: grpc.ChannelOptions = {
+  "grpc-node.flow_control_window": flowWindow,
+  "grpc.max_receive_message_length": mostAnswer,
+  "grpc.keepalive_time_ms": 3_000,
+  "grpc.keepalive_timeout_ms": 3_000,
+  "grpc.keepalive_permit_without_calls": 1,
+};
+// The API as the outside reaches it is never pinged: what answers there is the operator's own balancer, which may
+// count pings and end the connection for them, and there is no other node to move to.
+const outsideOptions: grpc.ChannelOptions = { "grpc-node.flow_control_window": flowWindow, "grpc.max_receive_message_length": mostAnswer };
 
 function hostPort(address: string, port: number): string {
   return address.includes(":") ? `[${address}]:${port}` : `${address}:${port}`;
@@ -479,7 +488,7 @@ export class Wire {
     let client = this.#clients.get(target);
     if (client === undefined) {
       const credentials = outside.fake !== undefined ? grpc.credentials.createInsecure() : grpc.credentials.createSsl(outside.roots ?? null);
-      client = new grpc.Client(target, credentials, channelOptions);
+      client = new grpc.Client(target, credentials, outsideOptions);
       this.#clients.set(target, client);
     }
     return client;
@@ -490,7 +499,18 @@ export class Wire {
     for (;;) {
       const client = this.#client();
       const slice = Math.min(waiting.left(), 1_000);
-      const ready = slice > 0 && (await new Promise<boolean>((resolve) => client.waitForReady(Date.now() + slice, (error) => resolve(!error))));
+      // The wait for the connection ends as soon as the call is given up, and a call given up meanwhile goes no further.
+      const ready =
+        slice > 0 &&
+        (await new Promise<boolean>((resolve) => {
+          const abort = () => resolve(false);
+          signal?.addEventListener("abort", abort, { once: true });
+          client.waitForReady(Date.now() + slice, (error) => {
+            signal?.removeEventListener("abort", abort);
+            resolve(!error);
+          });
+        }));
+      if (signal?.aborted) throw signal.reason;
       if (ready) return client;
       if (this.#outside !== undefined && outside.fake === undefined && !probed) {
         probed = true;
@@ -528,14 +548,22 @@ export class Wire {
     return local ? this.#plain("broke") : failureOf(error);
   }
 
+  /** What a call is made with; a call given a signal aborted already asks nothing, and fails at once with its reason. */
   #options(cancel?: Cancel): { call: grpc.CallOptions; signal: AbortSignal | undefined } {
     if (this.#closed) throw new VirtaxError({ class: "unavailable", code: "closed", message: "the client is closed" });
+    if (cancel?.signal?.aborted) throw cancel.signal.reason;
     return { call: watcher?.opening?.() ?? {}, signal: cancel?.signal };
   }
 
   unary(service: string, name: string, request: object, cancel?: Cancel, quiet = false): Promise<any> {
     const found = method(service, name);
-    const { call: options, signal } = this.#options(cancel);
+    let options: grpc.CallOptions;
+    let signal: AbortSignal | undefined;
+    try {
+      ({ call: options, signal } = this.#options(cancel));
+    } catch (refusal) {
+      return Promise.reject(refusal);
+    }
     const operation = `${service}.${name}`;
     const watching = quiet ? undefined : watcher;
     request = watching?.sending?.(operation, request) ?? request;
@@ -555,6 +583,8 @@ export class Wire {
           watching?.failed(operation, failure as VirtaxError);
           return reject(failure);
         }
+        // Given up between the connection and the call: nothing is sent.
+        if (signal?.aborted) return reject(signal.reason);
         const call = client.makeUnaryRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options, (error, answer) => {
           signal?.removeEventListener("abort", abort);
           const pause = error ? waiting.again(error) : undefined;
@@ -600,7 +630,7 @@ export class Wire {
     watching?.started(operation);
     return new Promise((resolve, reject) => {
       void this.#ready(new Waiting(), signal).then(
-        (client) => this.#uploading(client, found, options, signal, operation, watching, requests, resolve, reject),
+        (client) => (signal?.aborted ? reject(signal.reason) : this.#uploading(client, found, options, signal, operation, watching, requests, resolve, reject)),
         (failure: VirtaxError) => {
           watching?.failed(operation, failure);
           reject(failure);
@@ -673,7 +703,15 @@ export class Wire {
         throw refusal;
       })();
     }
-    const { call: options, signal } = this.#options(cancel);
+    let options: grpc.CallOptions;
+    let signal: AbortSignal | undefined;
+    try {
+      ({ call: options, signal } = this.#options(cancel));
+    } catch (refusal) {
+      return (async function* () {
+        throw refusal;
+      })();
+    }
     const waiting = new Waiting();
     const open = async () => {
       const client = await this.#ready(waiting, signal);
@@ -681,7 +719,7 @@ export class Wire {
       call.on("error", () => {});
       return call;
     };
-    return this.#answers(`${service}.${name}`, open, signal, waiting, true);
+    return this.#answers(`${service}.${name}`, open, signal, waiting, true, true);
   }
 
   /** Opens a server stream and answers once the server has started it, so that what happens from then on is in it. */
@@ -691,6 +729,7 @@ export class Wire {
     const { call: options, signal } = this.#options(cancel);
     const waiting = new Waiting();
     const client = await this.#ready(waiting, signal);
+    if (signal?.aborted) throw signal.reason;
     const call = this.#held(client.makeServerStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options));
     call.on("error", () => {});
     if (signal?.aborted) call.cancel();
@@ -721,13 +760,18 @@ export class Wire {
       call.once("metadata", started);
       call.once("error", failed);
     });
-    return this.#answers(`${service}.${name}`, async () => call, signal, waiting, false);
+    return this.#answers(`${service}.${name}`, async () => call, signal, waiting, false, true);
   }
 
-  duplex(service: string, name: string, cancel?: Cancel): Duplex {
+  /**
+   * A call both ways. `quiet` is for one that is not an answer a caller could take for whole, a tunnel or a console:
+   * given up by its signal or closed by its caller, what it answers ends as it is, which is how it is closed.
+   */
+  duplex(service: string, name: string, cancel?: Cancel, quiet = false): Duplex {
     const found = method(service, name);
     const { call: options, signal } = this.#options(cancel);
     let call: grpc.ClientDuplexStream<unknown, unknown> | undefined;
+    let closed = false;
     let written = false;
     // Once the API has ended the call (a command is over, a tunnel's other end has closed), what is still sent is let
     // fall: what the call answered up to then is read whole, and nothing said after it fails.
@@ -752,7 +796,9 @@ export class Wire {
       return call;
     };
     return {
-      answers: this.#answers(`${service}.${name}`, async () => opened(), signal, new Waiting(), false),
+      // Given up, a call to a command or a guest's service fails as given up: its end is never taken for the end of
+      // the command or of the answer.
+      answers: this.#answers(`${service}.${name}`, async () => opened(), signal, new Waiting(), false, quiet, quiet ? () => closed : undefined),
       send: (request) =>
         new Promise<void>((resolve, reject) => {
           try {
@@ -768,7 +814,10 @@ export class Wire {
       end: async () => {
         if (!over) endQuietly(opened());
       },
-      cancel: () => call?.cancel(),
+      cancel: () => {
+        closed = true;
+        call?.cancel();
+      },
       answered,
     };
   }
@@ -779,6 +828,10 @@ export class Wire {
     signal: AbortSignal | undefined,
     waiting: Waiting,
     again: boolean,
+    /** Whether a stream given up ends as it is, as what is read or followed does; else it fails with the reason. */
+    endsWhenGivenUp: boolean,
+    /** Whether the caller has closed it, which ends it as it is. */
+    closedHere?: () => boolean,
   ): AsyncGenerator<any> {
     let call: grpc.ClientReadableStream<unknown> | grpc.ClientDuplexStream<unknown, unknown> | undefined;
     const abort = () => call?.cancel();
@@ -788,6 +841,8 @@ export class Wire {
     let failed = false;
     try {
       call = await open();
+      // Given up while the call was being opened: the listener had no call to cancel then.
+      if (signal?.aborted) call.cancel();
       for (;;) {
         let answered = false;
         try {
@@ -800,15 +855,25 @@ export class Wire {
           const pause = again && !answered && !signal?.aborted ? waiting.again(error as grpc.ServiceError) : undefined;
           if (pause === undefined || !(await pausing(pause, signal)) || this.#closed) throw error;
           call = await open();
+          if (signal?.aborted) call.cancel();
         }
       }
     } catch (error) {
+      // Given up while the client still connected: as given up, a stream that ends when given up quietly.
+      if (signal?.aborted && error === signal.reason) {
+        if (endsWhenGivenUp) return;
+        throw error;
+      }
       if (error instanceof VirtaxError) {
         failed = true;
         watching?.failed(operation, error);
         throw error;
       }
-      if (signal?.aborted && (error as grpc.ServiceError).code === grpc.status.CANCELLED) return;
+      if (closedHere?.() && (error as grpc.ServiceError).code === grpc.status.CANCELLED) return;
+      if (signal?.aborted && (error as grpc.ServiceError).code === grpc.status.CANCELLED) {
+        if (endsWhenGivenUp) return;
+        throw signal.reason;
+      }
       const failure = this.#failed(error as grpc.ServiceError);
       failed = true;
       watching?.failed(operation, failure);

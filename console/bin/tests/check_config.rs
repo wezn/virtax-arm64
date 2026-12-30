@@ -2,7 +2,7 @@
 
 use std::process::{Command, Output};
 
-const CONTROL: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\nkek = \"hunter2\"\n\n[own]\nname = \"ctl-0\"\nat = \"10.0.0.1\"\n";
+const CONTROL: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\nnode_key = \"node\"\nkek = \"hunter2\"\n\n[own]\nname = \"ctl-0\"\nat = \"10.0.0.1\"\n";
 
 fn checked(text: &str) -> Output {
     let directory = tempfile::tempdir().unwrap();

@@ -453,10 +453,24 @@ impl Fetcher {
             tries: 0,
             last: None,
         };
-        let head = timeout_at(by, client.head(key))
-            .await
-            .map_err(|_| late())?
-            .map_err(Failed::Refused)?;
+        // A passing failure of the HEAD is asked again to the deadline, as
+        // the append's own are: never taken as a refusal.
+        let mut tries = 0;
+        let head = loop {
+            match timeout_at(by, client.head(key)).await.map_err(|_| late())? {
+                Ok(head) => break head,
+                Err(error) if error.retryable() => {
+                    tries += 1;
+                    if let Waited::PastDeadline = self.inner.wait(&error, tries, by).await {
+                        return Err(Failed::Deadline {
+                            tries,
+                            last: Some(error),
+                        });
+                    }
+                }
+                Err(error) => return Err(Failed::Refused(error)),
+            }
+        };
         let end = offset + len(body);
         let Some(head) = head.filter(|head| head.size > offset && head.size <= end) else {
             return Err(Failed::Refused(Error::WrongOffset));
@@ -465,33 +479,32 @@ impl Fetcher {
         // bytes: all of them (the try was taken), or some (an earlier try of
         // fewer was), the rest then appended from where it ends.
         let landed = usize::try_from(head.size - offset).unwrap_or(usize::MAX);
-        let mut there = vec![0; landed];
-        let count = self.fetch_whole(key, offset, &mut there, by).await?;
-        if count != landed || there != body[..landed] {
-            return Err(Failed::Refused(Error::WrongOffset));
-        }
         let Some(tag) = head.etag else {
             return Err(Failed::Refused(Error::WrongOffset));
         };
+        // Read back from the writing the HEAD named: bytes and tag of one
+        // writing, or none.
+        let mut there = vec![0; landed];
+        let count = match self
+            .fetch_whole_if(key, offset, &mut there, Some(&tag), by)
+            .await
+        {
+            Err(Failed::Refused(Error::PreconditionFailed)) => {
+                return Err(Failed::Refused(Error::WrongOffset));
+            }
+            read => read?,
+        };
+        if count != landed || there != body[..landed] {
+            return Err(Failed::Refused(Error::WrongOffset));
+        }
         if landed == body.len() {
             return Ok(tag);
         }
+        // The rest, on the writing it follows, as any append is asked: a
+        // passing failure asked again, and a try cut marked as one that may
+        // still land.
         let rest = body.slice(landed..);
-        match timeout_at(by, self.inner.client.append_if(key, head.size, rest, &tag)).await {
-            Err(_) => {
-                // Cut while on its way: it may still land.
-                self.inner.cut_try(key);
-                Err(late())
-            }
-            Ok(Ok(tag)) => Ok(tag),
-            Ok(Err(Error::WrongOffset | Error::PreconditionFailed)) => {
-                Err(Failed::Refused(Error::WrongOffset))
-            }
-            Ok(Err(error)) => Err(Failed::Deadline {
-                tries: 1,
-                last: Some(error),
-            }),
-        }
+        Box::pin(self.append(key, head.size, rest, Some(&tag), Tried::First, by)).await
     }
 
     /// `key` gone by `by`; an absent key counts as deleted.

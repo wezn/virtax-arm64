@@ -135,6 +135,7 @@ async fn joined(common: &Common, keep: &Path, at: Ipv4Addr) -> (Up, Up) {
     let leader = self::control(common, keep).await;
     let learner = self::learner(common, at, keep).await;
     propose(&leader.cluster, network("net-0".to_owned())).await;
+    agreed_on(&leader.cluster, worker_joined_at(at)).await;
     leader
         .cluster
         .learns(&worker(at))
@@ -202,7 +203,8 @@ async fn a_proposal_over_the_largest_size_is_refused_and_the_next_change_still_r
             );
         }
 
-        let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
+        let proof = virtax_cluster::proof::NodeProof::new(Some(&common.node_key))
+            .expect("a key a call can carry");
         let channel = virtax_program::tcp_channel(&all[18].to_string(), ports::NODES)
             .expect("a channel to the control node");
         let refused = virtax_cluster::proto::nodes_client::NodesClient::with_interceptor(
@@ -272,7 +274,7 @@ async fn a_change_whose_row_key_is_over_the_store_s_limit_is_refused_at_the_door
                 )
             );
         }
-        let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
+        let proof = virtax_cluster::proof::NodeProof::new(Some(&common.node_key)).expect("a key a call can carry");
         let channel = virtax_program::tcp_channel(&all[21].to_string(), ports::NODES)
             .expect("a channel to the control node");
         let refused = virtax_cluster::proto::nodes_client::NodesClient::with_interceptor(
@@ -302,4 +304,35 @@ async fn a_change_whose_row_key_is_over_the_store_s_limit_is_refused_at_the_door
     })
     .await
     .expect("the test finishes within two minutes");
+}
+
+/// worker-0's join at `at`, as control's join puts it in the record before
+/// it makes it a learner of the raft: the leader keeps its raft's learners
+/// to the record's members, so a learner no member names is taken out.
+fn worker_joined_at(at: std::net::Ipv4Addr) -> virtax_cluster::proto::Change {
+    virtax_cluster::proto::Change {
+        change: Some(virtax_cluster::proto::change::Change::Join(
+            virtax_cluster::proto::JoinNode {
+                name: String::from("worker-0"),
+                at: at.to_string(),
+                kind: virtax_cluster::proto::NodeKind::Worker as i32,
+                applies: Some(virtax_cluster::APPLIES),
+                has: Some(virtax_machine::proto::Has {
+                    architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                    interrupt_controllers: Vec::new(),
+                }),
+            },
+        )),
+    }
+}
+
+/// Proposes `change` on `cluster` until it is agreed.
+async fn agreed_on(cluster: &virtax_cluster::Cluster, change: virtax_cluster::proto::Change) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while cluster.proposer().propose(change.clone()).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the join is agreed in time");
 }

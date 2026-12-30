@@ -359,7 +359,7 @@ async fn the_ends_go_to_the_next_library(policy: WhenItEnds) {
     let answer = machine.told.answer(0).await;
     let end = answer.end.expect("the last end at once");
     assert_eq!((end.number, end.goes_off), (2, true));
-    let handed = machine.hand_off().await;
+    let handed = machine.hand_off(true).await;
     assert_eq!(
         (
             handed.ends,

@@ -28,7 +28,7 @@ test("every call carries the API key as a bearer", async () => {
   const server = await serve({ "Network.Get": () => network });
   const c = await client({ apiKey: "secret-1" });
   const got = await c.network.get("net_n1");
-  expect(got).toEqual({ id: "net_n1", name: "office", labels: { team: "a" } });
+  expect(got).toEqual({ id: "net_n1", name: "office", labels: { team: "a" }, made: expect.any(Date) });
   const calls = server.calls.filter((call) => call.method === "Network.Get");
   expect(calls.map((call) => call.authorization)).toEqual(["Bearer secret-1"]);
   expect(calls[0]?.request).toMatchObject({ network: "net_n1" });

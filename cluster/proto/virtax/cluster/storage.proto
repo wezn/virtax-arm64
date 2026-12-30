@@ -35,6 +35,9 @@ message Volume {
   // held the machine, until the worker's word that it took the point names
   // the point's disk's chain.
   repeated HeldCapture captures = 7;
+  // From rules 12: the worker whose local store lost the volume's newest
+  // writes, as it said, until it says the volume found; it still holds it.
+  optional string lost = 8;
 }
 
 // A capture of a machine a worker holds, waiting for the worker's word: the

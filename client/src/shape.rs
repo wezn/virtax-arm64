@@ -54,12 +54,14 @@ pub enum Class {
 impl Class {
     pub fn of(code: tonic::Code) -> Self {
         match code {
-            tonic::Code::InvalidArgument | tonic::Code::OutOfRange => Self::Invalid,
+            tonic::Code::InvalidArgument => Self::Invalid,
             tonic::Code::NotFound => Self::Missing,
             tonic::Code::FailedPrecondition | tonic::Code::AlreadyExists | tonic::Code::Aborted => {
                 Self::Conflict
             }
-            tonic::Code::ResourceExhausted => Self::Exhausted,
+            // OutOfRange is the library's own status for a message past what one side reads, whichever side
+            // (rules/grpc `tooLong`): exhausted, as in every client.
+            tonic::Code::ResourceExhausted | tonic::Code::OutOfRange => Self::Exhausted,
             tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => Self::Forbidden,
             _ => Self::Unavailable,
         }
@@ -1263,6 +1265,15 @@ mod tests {
     }
 
     #[test]
+    fn a_message_longer_than_its_reader_takes_is_exhausted() {
+        let failed = failure(&tonic::Status::out_of_range(
+            "Error, decoded message length too large: found 5242890 bytes, the limit is: 4194304 bytes",
+        ));
+        assert_eq!(failed.class, Class::Exhausted);
+        assert_eq!(Class::of(tonic::Code::ResourceExhausted), Class::Exhausted);
+    }
+
+    #[test]
     fn a_placed_machine_is_the_spec_shape() {
         assert_eq!(answer(&placed(), "virtax.cluster.Placed"), placed_json());
     }
@@ -2096,7 +2107,7 @@ mod tests {
     #[test]
     fn a_status_outside_the_classes_is_read_as_the_note_says() {
         for (code, class) in [
-            (tonic::Code::OutOfRange, Class::Invalid),
+            (tonic::Code::OutOfRange, Class::Exhausted),
             (tonic::Code::Unauthenticated, Class::Forbidden),
             (tonic::Code::AlreadyExists, Class::Conflict),
             (tonic::Code::Aborted, Class::Conflict),

@@ -69,7 +69,7 @@ async fn tells_the_control_nodes_what_its_configuration_says() {
     .unwrap();
     let running = Running::start(
         env!("CARGO_BIN_EXE_virtax-ingress"),
-        &["--config", config.to_str().unwrap()],
+        &["--config", config.to_str().unwrap(), "--without-network"],
     );
 
     let report = tokio::time::timeout(Duration::from_secs(5), reports.recv())
@@ -130,7 +130,7 @@ async fn does_not_start_when_it_holds_an_address_in_no_range() {
     .unwrap();
     let mut running = Running::start(
         env!("CARGO_BIN_EXE_virtax-ingress"),
-        &["--config", config.to_str().unwrap()],
+        &["--config", config.to_str().unwrap(), "--without-network"],
     );
     let exited = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -226,9 +226,15 @@ mod among_control_nodes {
                 dns: None,
             },
             common.controls.clone(),
-            NodeProof::new(common.node_key.as_ref()),
+            NodeProof::new(Some(&common.node_key)).expect("a key a call can carry"),
             || None,
-            Duration::from_millis(200),
+            virtax_ingress::report::Rounds {
+                every: Duration::from_millis(200),
+                learned: tokio::sync::watch::channel(std::sync::Arc::new(
+                    virtax_ingress::state::View::default(),
+                ))
+                .1,
+            },
             stop.clone(),
         ));
     }

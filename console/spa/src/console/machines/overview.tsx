@@ -36,8 +36,8 @@ export function Overview({ machine }: { machine: Placed }) {
             Id: (it) => <CopyText value={it.id} />,
             Phase: (it) => <PhaseMark machine={it} />,
             Kind: (it) => it.shape.kind,
-            Architecture: (it) => `${needed(it)}: it runs only on workers of it`,
-            ...(machine.needs?.interruptController !== undefined ? { "Interrupt controller": (it: Placed) => `${it.needs?.interruptController}: it runs only on workers that give it` } : {}),
+            Architecture: (it) => needed(it),
+            ...(machine.needs?.interruptController !== undefined ? { "Interrupt controller": (it: Placed) => it.needs?.interruptController } : {}),
             Made: (it) => <Moment at={new Date(it.made)} form="date" />,
             "Waiting for": (it) => it.waiting,
             "Called off": (it) =>

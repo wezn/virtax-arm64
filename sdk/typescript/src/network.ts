@@ -6,6 +6,8 @@ export interface Network extends Described {
   readonly range?: string;
   /** What it is connected to outside the cluster, with what the cluster's hosts last said of it; not there on a network of the cluster's own, which is every network made without it. */
   readonly extern?: ExternSeen;
+  /** When the network was made. */
+  readonly made: Date;
 }
 
 /** The number a fabric knows one of its routed networks by, such as 10042: a whole number from 1 to 16777215. */

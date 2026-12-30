@@ -994,9 +994,12 @@ async fn bringing_an_expected_machine_s_layers_ends_within_one_bound_however_its
         "answered after {:?}, past the one bound of 5 s",
         started.elapsed()
     );
+    let (brought_none, orders) = {
+        let here = destination.here.lock().unwrap();
+        (here.brings.is_empty(), here.bring_orders)
+    };
     assert!(
-        destination.here.lock().unwrap().brings.is_empty()
-            || destination.here.lock().unwrap().bring_orders >= 2,
+        brought_none || orders >= 2,
         "the changed list was tried too"
     );
     destination.end().await;

@@ -2,7 +2,7 @@
 
 use std::process::{Command, Output};
 
-const WORKER: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"w\"\nat = \"10.0.0.2\"\n";
+const WORKER: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\nnode_key = \"node\"\n\n[own]\nname = \"w\"\nat = \"10.0.0.2\"\n";
 
 fn checked(text: &str, read_as: &[&str]) -> Output {
     let directory = tempfile::tempdir().unwrap();
@@ -49,7 +49,7 @@ fn check_config_names_the_key_a_worker_cannot_use_and_none_of_the_values() {
     assert!(!output.status.success());
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(
-        said.contains("invalid type, expected") && said.contains("line 5"),
+        said.contains("invalid type, expected") && said.contains("line 6"),
         "{said}"
     );
 
@@ -78,6 +78,31 @@ fn check_config_reads_a_worker_s_endpoint_in_a_fabric_and_says_why_one_cannot_be
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(
         said.contains("does not describe an endpoint in a fabric"),
+        "{said}"
+    );
+}
+
+/// The check an upgrade runs before it stops a worker refuses a node key no
+/// call can carry, in the words a start would say, so that nothing of the
+/// worker is stopped for a start that would be refused.
+#[test]
+fn check_config_refuses_a_node_key_no_call_can_carry_before_anything_stops() {
+    let output = checked(
+        &WORKER.replace("node_key = \"node\"", "node_key = \"no\\nde\""),
+        &["--as", "worker"],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.starts_with("error: cannot use ")
+            && said.contains(
+                "the node key (node_key in [common]) holds a character no call can carry"
+            )
+            && said.contains("the installer writes 64 hex characters"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("no\nde") && !said.contains("no\\nde"),
         "{said}"
     );
 }

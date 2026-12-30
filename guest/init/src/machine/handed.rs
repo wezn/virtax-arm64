@@ -156,7 +156,7 @@ fn the_command_ends_after_the_hand_off() {
     let first = runtime();
     let handoff = first.block_on(async {
         let machine = Machine::resume(handed(command.clone()));
-        let handoff = machine.hand_off().await;
+        let handoff = machine.hand_off(true).await;
         drop(input);
         tokio::time::sleep(Duration::from_millis(300)).await;
         handoff
@@ -173,7 +173,7 @@ fn the_command_ends_between_the_libraries() {
         let first = runtime();
         let handoff = first.block_on(async {
             let machine = Machine::resume(handed(command.clone()));
-            machine.hand_off().await
+            machine.hand_off(true).await
         });
         first.shutdown_timeout(Duration::from_secs(2));
         drop(input);
@@ -316,7 +316,7 @@ async fn waiting_to_try_again() -> Arc<Machine> {
 fn nothing_starts_after_the_hand_off() {
     runtime().block_on(async {
         let machine = waiting_to_try_again().await;
-        let handoff = machine.hand_off().await;
+        let handoff = machine.hand_off(true).await;
         assert_eq!(handoff.runs, 1);
         tokio::time::sleep(AGAIN * 2).await;
         assert_eq!(
@@ -329,7 +329,7 @@ fn nothing_starts_after_the_hand_off() {
 
 fn the_next_library_tries_again() {
     let first = runtime();
-    let handoff = first.block_on(async { waiting_to_try_again().await.hand_off().await });
+    let handoff = first.block_on(async { waiting_to_try_again().await.hand_off(true).await });
     first.shutdown_timeout(Duration::from_secs(2));
     runtime().block_on(async {
         let machine = Machine::resume(handoff);
@@ -357,7 +357,7 @@ fn a_failed_start_is_unanswered_at_once() {
                 let _serial = machine.serial.lock().await;
                 machine.run().await;
             }
-            let handoff = machine.hand_off().await;
+            let handoff = machine.hand_off(true).await;
             assert_eq!(handoff.command, None);
             assert_eq!(handoff.unanswered, Some(Ending::Code(127).status()));
         });
@@ -492,7 +492,7 @@ fn the_machine_stays_busy() {
         });
         serial_taken.await.expect("the lock is taken");
         let started = Instant::now();
-        let handoff = within("the hand-off", machine.hand_off()).await;
+        let handoff = within("the hand-off", machine.hand_off(true)).await;
         assert!(started.elapsed() >= HANDING);
         assert!(started.elapsed() < HANDING + Duration::from_secs(1));
         assert!(handoff.begun.is_some());
@@ -553,7 +553,7 @@ fn a_start_holds_the_children() {
         let machine = Machine::booted(restarted_as_nobody());
         let holding = Holding::children(&machine);
         let started = Instant::now();
-        let handoff = within("the hand-off", machine.hand_off()).await;
+        let handoff = within("the hand-off", machine.hand_off(true)).await;
         assert!(started.elapsed() < HANDING + Duration::from_secs(1));
         assert!(handoff.begun.is_some());
         holding.release();
@@ -571,7 +571,7 @@ async fn mid_start(machine: &Arc<Machine>) -> Handoff {
         let _serial = running.serial.lock().await;
         running.run().await;
     });
-    let handoff = within("the hand-off", machine.hand_off()).await;
+    let handoff = within("the hand-off", machine.hand_off(true)).await;
     holding.release();
     within("the start", run).await.expect("the run ends");
     handoff
@@ -649,7 +649,7 @@ fn a_retry_carries_its_ending_across() {
         .await;
         let holding = Holding::children(&machine);
         tokio::time::sleep(AGAIN + AGAIN / 2).await;
-        let handoff = within("the hand-off", machine.hand_off()).await;
+        let handoff = within("the hand-off", machine.hand_off(true)).await;
         holding.release();
         assert_eq!(handoff.runs, 1);
         assert_eq!(
@@ -705,7 +705,7 @@ fn a_start_finishes_across_the_hand_off() {
             })
         });
         holding.recv().expect("the start is under way");
-        let _ = within("the hand-off", machine.hand_off()).await;
+        let _ = within("the hand-off", machine.hand_off(true)).await;
         let _ = release.send(());
         let started = start.join().expect("the start ends");
         let pid = child.recv().expect("the start made a child");
@@ -727,6 +727,21 @@ fn a_start_finishes_across_the_hand_off() {
         })
         .await;
         assert!(strangers(&[]).is_empty(), "an ended child is no stranger");
+    });
+}
+
+/// Issue 2454: the next library knows which of the machine's interfaces
+/// each net is, as the library that handed off knew it, so that a net given
+/// another address (a machine carried on from a point) is changed where it
+/// is at once.
+#[test]
+fn the_next_library_knows_which_interface_each_net_is() {
+    runtime().block_on(async {
+        let machine = Machine::resume(Handoff::default());
+        machine.state().known.remember("eth0", 2);
+        let handoff = machine.hand_off(true).await;
+        let next = Machine::resume(handoff);
+        assert_eq!(next.state().known.interface_of("eth0"), Some(2));
     });
 }
 

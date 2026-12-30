@@ -551,3 +551,40 @@ async fn a_machine_unsettled_whose_last_comes_and_runs_is_said_to_run() {
     );
     coming.end().await;
 }
+
+/// A machine switched here whose state holds a register this host's KVM does
+/// not take can never run here: its restore in the vmm built ahead and its
+/// start in another are refused for it alike. Its disks are given back, and
+/// this worker says at once that it cannot run it, naming the register, so
+/// that the worker it moved from asks it back now and holds it still no
+/// longer than that: never for the few seconds it gives a worker that only
+/// does not run it yet.
+#[tokio::test]
+async fn a_machine_whose_register_this_host_does_not_take_cannot_run_here_at_once() {
+    let mut coming = coming_built(Some(built())).await;
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    *coming.processes.starts.not_taken.lock().unwrap() = Some(String::from("MSR 0x3a"));
+    handed_over(&mut coming).await;
+    let switched = Instant::now();
+    switched_from_worker_0(&coming);
+    let refused = cannot_run(&mut coming, Duration::from_secs(15)).await;
+    let held = switched.elapsed();
+    assert!(
+        held < crate::work::BACK_AFTER,
+        "it says so within {held:?} of the switch, before the worker it left would ask it back of its own ({:?})",
+        crate::work::BACK_AFTER
+    );
+    let why = crate::work::cannot_run_there(&refused).unwrap_or_default();
+    assert!(
+        why.contains("this host does not take the machine's MSR 0x3a"),
+        "{why}"
+    );
+    let orders = disk_orders(&coming);
+    assert!(
+        orders.contains(&"give up") && !orders.contains(&"resume"),
+        "its disks are given back and never resumed here: {orders:?}"
+    );
+    assert_eq!(answer(&coming), crate::work::runs::Answer::DoesNot);
+    coming.end().await;
+}

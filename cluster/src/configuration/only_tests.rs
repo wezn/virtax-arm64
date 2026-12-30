@@ -5,6 +5,7 @@ fn configuration(ranges: &str, own: &str) -> Result<Configuration, toml::de::Err
         r#"
         [common]
         controls = [{{ name = "ctl-0", at = "10.0.0.1" }}]
+node_key = "node"
         ranges = [{ranges}]
 
         [own]

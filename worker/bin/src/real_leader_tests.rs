@@ -882,6 +882,11 @@ async fn a_public_port_of_the_state_held_gives_the_worker_its_reply_route() {
         .real
         .routes(&|_, _| "tap".to_owned())
         .expect("the worker lays routes");
+    let public = routes.replies.first().and_then(|reply| reply.public);
+    assert_eq!(
+        public.map(|public| *public.ip()),
+        Some(Ipv4Addr::new(203, 0, 113, 7))
+    );
     assert_eq!(
         routes.replies,
         vec![virtax_network::ReplyRoute {
@@ -889,6 +894,7 @@ async fn a_public_port_of_the_state_held_gives_the_worker_its_reply_route() {
             protocol: virtax_network::Transport::Tcp,
             port: 8443,
             ingress: Ipv4Addr::new(10, 9, 0, 9),
+            public,
         }]
     );
     bench.stop().await;

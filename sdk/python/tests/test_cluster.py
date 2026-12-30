@@ -203,3 +203,29 @@ def test_a_drain_waited_on_ends_when_the_worker_is_undrained_meanwhile() -> None
         fake.answer("virtax.control.cluster.Cluster/Node", draining, undrained)
         ended = client.cluster.drain("worker-1", wait=True)
         assert isinstance(ended, virtax.Worker) and ended.membership == "serving"
+
+
+def test_a_drain_waited_on_does_not_end_on_serving_before_a_read_has_shown_it_draining() -> None:
+    from virtax._proto.virtax.cluster import cluster_pb2 as cluster_model
+    from virtax._proto.virtax.control import cluster_pb2
+
+    from .fake import serving
+
+    def member(membership: int) -> cluster_pb2.NodeAnswer:
+        one = cluster_model.Member(membership=membership)  # type: ignore[arg-type]
+        one.node.worker.name = "worker-1"
+        one.node.worker.at = "10.0.0.1"
+        return cluster_pb2.NodeAnswer(member=one)
+
+    with serving() as (fake, at), virtax.Client(at) as client:
+        fake.answer("virtax.control.cluster.Cluster/Drain", member(cluster_model.MEMBERSHIP_DRAINING).member)
+        # The first read is answered by a control node that has not applied the drain yet.
+        fake.answer(
+            "virtax.control.cluster.Cluster/Node",
+            member(cluster_model.MEMBERSHIP_SERVING),
+            member(cluster_model.MEMBERSHIP_DRAINING),
+            member(cluster_model.MEMBERSHIP_DRAINED),
+        )
+        ended = client.cluster.drain("worker-1", wait=True)
+        assert isinstance(ended, virtax.Worker) and ended.membership == "drained"
+        assert len(fake.called("virtax.control.cluster.Cluster/Node")) == 3

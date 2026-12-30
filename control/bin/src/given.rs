@@ -864,6 +864,9 @@ impl Given for cluster::JoinRequest {
             return Err(crate::failure::node_name_too_long(name.len()));
         }
         filled(at, &of("node").then(which).then("at"))?;
+        if which == "worker" && at.parse::<std::net::Ipv4Addr>().is_err() {
+            return Err(crate::failure::worker_not_at_an_ipv4_address(at));
+        }
         if let Some(applies) = &self.applies {
             more_than_nothing(applies.from.into(), &of("applies").then("from"))?;
             more_than_nothing(applies.to.into(), &of("applies").then("to"))?;

@@ -239,6 +239,10 @@ message Disk {
   // There when the disk is pinned: how far the cluster has got with keeping
   // it on every worker of its architecture.
   Pinned pinned = 14;
+  // From rules 12: the worker whose local store lost the disk's newest
+  // writes, until it finds them: meanwhile the disk can be removed and is
+  // used by nothing.
+  optional string lost = 15;
 }
 
 // How far the cluster has got with keeping a pinned disk or point on every
@@ -520,6 +524,11 @@ message DiskNotLetGo {
   string worker = 2;
 }
 
+message DiskLost {
+  string disk = 1;
+  string worker = 2;
+}
+
 // The disk was let go by a move that did not finish, and its newest writes
 // were never made whole in the pool: it is not copied, nor its machine
 // captured, until starting its machine and stopping it once makes it whole.
@@ -610,6 +619,12 @@ message InterruptControllerLacking {
 // From rules 8: an arm64 machine with a gic-v2 asked for more than 8
 // processors, to start with or as the most it may be grown to.
 message GicV2Processors {
+  uint32 cpus = 1;
+}
+
+// A machine asked with more processors than a machine has at most (64),
+// to start with or as the most it may be grown to: nothing is made.
+message TooManyProcessors {
   uint32 cpus = 1;
 }
 

@@ -27,24 +27,68 @@ fn whole(name: &str) -> String {
     format!("127.0.0.1 localhost\n::1 localhost\n127.0.0.1 {name}\n")
 }
 
-fn renamed(hosts: &str, name: &str) -> String {
+/// Whether `address`, as a hosts line gives it, is one of the machine's own
+/// loopback: any of 127.0.0.0/8, or ::1.
+fn own_loopback(address: &str) -> bool {
+    address
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
+}
+
+/// `hosts` with the machine's name `before` made `name`: on every line that
+/// gives `before`, in whatever case, an address of the machine's own
+/// loopback, that name alone is changed, the line's other names, comment and
+/// end kept. Every other line is left byte for byte, its end too. A line
+/// "127.0.0.1 <name>" is added when no line of the loopback names `name`.
+fn renamed(hosts: &str, before: &str, name: &str) -> String {
     let mut out = String::with_capacity(hosts.len() + name.len() + 16);
-    let mut bound = false;
-    for line in hosts.lines() {
-        let mut fields = line.split_whitespace();
-        let loopback = fields.next() == Some("127.0.0.1");
-        let local = fields
-            .next()
-            .is_some_and(|first| first == "localhost" || first.starts_with("localhost."));
-        if loopback && !local {
-            out.push_str(&format!("127.0.0.1 {name}\n"));
-            bound = true;
-        } else {
+    let mut named = false;
+    for line in hosts.split_inclusive('\n') {
+        let (body, end) = match line.strip_suffix("\r\n") {
+            Some(body) => (body, "\r\n"),
+            None => line
+                .strip_suffix('\n')
+                .map_or((line, ""), |body| (body, "\n")),
+        };
+        let (entry, comment) = body
+            .split_once('#')
+            .map_or((body, None), |(entry, comment)| (entry, Some(comment)));
+        let mut fields = entry.split_whitespace();
+        let address = fields.next().filter(|address| own_loopback(address));
+        let names: Vec<&str> = fields.collect();
+        let Some(address) = address else {
             out.push_str(line);
+            continue;
+        };
+        if !names.iter().any(|field| field.eq_ignore_ascii_case(before)) {
+            named |= names.iter().any(|field| field.eq_ignore_ascii_case(name));
+            out.push_str(line);
+            continue;
+        }
+        let names: Vec<&str> = names
+            .into_iter()
+            .map(|field| {
+                if field.eq_ignore_ascii_case(before) {
+                    name
+                } else {
+                    field
+                }
+            })
+            .collect();
+        out.push_str(address);
+        out.push(' ');
+        out.push_str(&names.join(" "));
+        if let Some(comment) = comment {
+            out.push_str(" #");
+            out.push_str(comment);
+        }
+        out.push_str(end);
+        named = true;
+    }
+    if !named {
+        if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
-    }
-    if !bound {
         out.push_str(&format!("127.0.0.1 {name}\n"));
     }
     out
@@ -61,13 +105,26 @@ pub fn write(root: &Path, name: &str, before: Option<&str>) -> io::Result<()> {
     let etc = root.join("etc");
     let hosts = etc.join("hosts");
     let text = match before {
-        None => whole(name),
+        None => Some(whole(name)),
         Some(before) if before == name => return Ok(()),
-        Some(_) => renamed(&std::fs::read_to_string(&hosts).unwrap_or_default(), name),
+        Some(before) => match std::fs::read_to_string(&hosts) {
+            Ok(read) => Some(renamed(&read, before, name)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Some(renamed("", before, name))
+            }
+            // A file that cannot be read as lines of text is left as it is.
+            Err(error) => {
+                tracing::warn!(%error, path = %hosts.display(), "the machine's hosts cannot be read as text: it is left as it is, without its new name");
+                None
+            }
+        },
     };
     std::fs::create_dir_all(&etc)?;
     replace(&etc.join("hostname"), &format!("{name}\n"))?;
-    replace(&hosts, &text)
+    match text {
+        Some(text) => replace(&hosts, &text),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -123,10 +180,86 @@ mod tests {
         assert!(!root.path().join("etc/hostname").exists());
     }
 
+    /// Lines a machine's user wrote are theirs: a rename changes the old
+    /// name on its own line, and nothing else.
+    #[test]
+    fn a_machine_renamed_keeps_the_lines_its_user_wrote() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("etc")).unwrap();
+        std::fs::write(
+            root.path().join("etc/hosts"),
+            "127.0.0.1 localhost\n127.0.0.1 web-1 web-1.local\n127.0.0.1 app.test api.app.test\n127.0.0.1 db.internal  # mine\n",
+        )
+        .unwrap();
+        write(root.path(), "copy-1", Some("web-1")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("etc/hosts")).unwrap(),
+            "127.0.0.1 localhost\n127.0.0.1 copy-1 web-1.local\n127.0.0.1 app.test api.app.test\n127.0.0.1 db.internal  # mine\n"
+        );
+    }
+
+    fn renamed_in(hosts: &[u8], before: &str, name: &str) -> Vec<u8> {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("etc")).unwrap();
+        std::fs::write(root.path().join("etc/hosts"), hosts).unwrap();
+        write(root.path(), name, Some(before)).unwrap();
+        std::fs::read(root.path().join("etc/hosts")).unwrap()
+    }
+
+    #[test]
+    fn the_old_name_goes_on_every_line_of_the_machine_s_own_loopback() {
+        assert_eq!(
+            renamed_in(
+                b"127.0.0.1 localhost\n127.0.1.1 web-1\n::1 localhost web-1\n10.0.0.9 web-1\n",
+                "web-1",
+                "copy-1"
+            ),
+            b"127.0.0.1 localhost\n127.0.1.1 copy-1\n::1 localhost copy-1\n10.0.0.9 web-1\n"
+        );
+    }
+
+    #[test]
+    fn the_old_name_is_found_whatever_its_case() {
+        assert_eq!(
+            renamed_in(b"127.0.0.1 localhost\n127.0.0.1 WEB-1\n", "web-1", "copy-1"),
+            b"127.0.0.1 localhost\n127.0.0.1 copy-1\n"
+        );
+    }
+
+    #[test]
+    fn every_line_end_is_kept_as_it_was_written() {
+        assert_eq!(
+            renamed_in(
+                b"127.0.0.1 localhost\r\n127.0.0.1 web-1\r\n10.0.0.9 db",
+                "web-1",
+                "copy-1"
+            ),
+            b"127.0.0.1 localhost\r\n127.0.0.1 copy-1\r\n10.0.0.9 db"
+        );
+    }
+
+    #[test]
+    fn a_hosts_that_is_not_text_is_left_as_it_is() {
+        let hosts = b"127.0.0.1 localhost\n127.0.0.1 caf\xe9\n127.0.0.1 web-1\n";
+        assert_eq!(renamed_in(hosts, "web-1", "copy-1"), hosts);
+    }
+
+    #[test]
+    fn a_hosts_that_cannot_be_read_is_left_as_it_is() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("etc/hosts/inside")).unwrap();
+        write(root.path(), "copy-1", Some("web-1")).unwrap();
+        assert!(root.path().join("etc/hosts/inside").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("etc/hostname")).unwrap(),
+            "copy-1\n"
+        );
+    }
+
     #[test]
     fn a_hosts_without_a_name_gets_one() {
         assert_eq!(
-            renamed("127.0.0.1 localhost\n", "web-1"),
+            renamed("127.0.0.1 localhost\n", "web-0", "web-1"),
             "127.0.0.1 localhost\n127.0.0.1 web-1\n"
         );
     }

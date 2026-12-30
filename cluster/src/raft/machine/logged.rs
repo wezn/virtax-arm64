@@ -33,6 +33,7 @@ pub(super) fn generated() -> Vec<proto::Change> {
 pub(super) fn raise(to: u32) -> proto::Change {
     proto::Change {
         change: Some(Kind::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to,
             judged: Vec::new(),
         })),

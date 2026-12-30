@@ -63,6 +63,7 @@ fn made(shape: Shape) -> State {
                     build: String::from("b"),
                     applies: Some(crate::APPLIES),
                     size: None,
+                    of_itself: false,
                 })),
             ),
             "built",
@@ -337,4 +338,205 @@ fn a_change_costs_the_same_on_a_cluster_ten_times_larger_but_where_held() {
             "a report that changes a worker's memory, the pool pass's reads aside, as counted on a run of this test"
         );
     }
+}
+
+/// A cluster of five thousand machines on twenty workers.
+const THOUSANDS: Shape = Shape {
+    workers: 20,
+    networks: 40,
+    machines: 5000,
+};
+
+/// From the thirteenth rules a pick counts the memory under the machines of
+/// every worker that puts no memory away: it reads each machine counted on
+/// a worker and its regions once, so a pick grows with the machines, and
+/// with nothing more. Held here, as counted on a run.
+#[test]
+fn from_the_thirteenth_rules_a_pick_reads_each_machine_counted_on_a_worker_once() {
+    let state = made(THOUSANDS);
+    assert!(crate::rules::thirteenth(&state));
+    let need = place::Need {
+        cpus: 1,
+        memory: 1 << 30,
+        reach: place::Reach::Anywhere,
+        needs: None,
+        under: place::Under::Point(String::from("pnt-0000")),
+        memo: None,
+    };
+    let started = std::time::Instant::now();
+    let cost = cost_of(|| {
+        place::pick(&state, &need, None, place::MadeFrom::NOTHING).expect("a worker is picked");
+    });
+    let took = started.elapsed();
+    eprintln!(
+        "a pick over {} machines on {} workers: {} reads, {} walks, {} rows walked, in {took:?}",
+        THOUSANDS.machines, THOUSANDS.workers, cost.read, cost.walks, cost.walked
+    );
+    let machines = u64::try_from(THOUSANDS.machines).expect("few");
+
+    // The same pick where every worker puts memory away, counted as before.
+    let mut away = state.clone();
+    for at in 0..THOUSANDS.workers {
+        let _ = away.update::<crate::state::Members, _>(&worker_name(at), |member| {
+            member.put_away_room = Some(1 << 30);
+        });
+    }
+    let started = std::time::Instant::now();
+    let before = cost_of(|| {
+        place::pick(&away, &need, None, place::MadeFrom::NOTHING).expect("a worker is picked");
+    });
+    eprintln!(
+        "the same pick counted as before: {} reads, {} walks, {} rows walked, in {:?}",
+        before.read,
+        before.walks,
+        before.walked,
+        started.elapsed()
+    );
+    assert_eq!(
+        (cost.walks, cost.walked),
+        (before.walks, before.walked),
+        "counting what is under the machines walks nothing more"
+    );
+    assert_eq!(
+        (before.read, cost.read),
+        (80, 5120),
+        "it reads each machine counted on a worker and its regions once more, and \
+         from the fifteenth rules whether the point carries another, once a worker: \
+         as counted on a run of this test"
+    );
+    assert!(cost.read - before.read <= machines + 7 * 20, "{cost:?}");
+}
+
+/// A full cluster: five thousand machines on twenty workers, the workers'
+/// memory down to what they hold, and a thousand machines more waiting for
+/// room. One change that moves nothing (a usage report of what a worker
+/// already said) has every waiting machine picked again, each pick reading
+/// once a reckoning made once for the whole pass: what it costs grows with
+/// the machines and with the waiting ones times the workers, never with the
+/// waiting ones times the machines.
+#[test]
+fn a_change_in_a_full_cluster_picks_every_waiting_machine_over_one_reckoning() {
+    let mut state = made(THOUSANDS);
+    let usage = |worker: &str| proto::Capacity {
+        node: String::from(worker),
+        cpus: 256,
+        memory_total: 64 << 30,
+        memory_in_use: Some(1 << 30),
+        ..Default::default()
+    };
+    for at in 0..THOUSANDS.workers {
+        ok(
+            &apply_to(
+                &mut state,
+                change(Change::Capacity(usage(&worker_name(at)))),
+            ),
+            "capacity",
+        );
+    }
+    const WAITING: usize = 1000;
+    for at in 0..WAITING {
+        let mut placed = proto::Placed {
+            id: format!("mch-waits-{at:04}"),
+            shape: Some(model::Shape {
+                cpus: 1,
+                memory: 64 << 30,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        placed.set_wanted(Phase::Running);
+        placed.set_phase(Phase::Stopped);
+        let Ok(_) = state.put::<Machines>(placed);
+    }
+    ok(
+        &apply_to(&mut state, change(Change::Capacity(usage(&worker_name(0))))),
+        "a pass that makes them wait",
+    );
+    let waits = state
+        .table::<Machines>()
+        .in_order()
+        .filter(|machine| machine.on.is_none() && machine.waiting.is_some())
+        .count();
+    assert_eq!(waits, WAITING, "every one of them waits for room");
+    let _ = state.take_touched();
+    let started = std::time::Instant::now();
+    let cost = cost_of(|| {
+        ok(
+            &apply_to(&mut state, change(Change::Capacity(usage(&worker_name(0))))),
+            "a usage report that moves nothing",
+        );
+    });
+    let took = started.elapsed();
+    eprintln!(
+        "one change, {} machines and {WAITING} waiting on {} workers: {} reads, {} walks, {} rows walked, {} written, in {took:?}",
+        THOUSANDS.machines, THOUSANDS.workers, cost.read, cost.walks, cost.walked, cost.written
+    );
+    // Each waiting machine is weighed against each worker; the machines
+    // under the workers are walked once for the pass. Without the one
+    // reckoning this change read 5,255,003 rows and walked 5,050,500, in
+    // 2.9 s of a debug build: the waiting times the machines.
+    let count = |n: usize| u64::try_from(n).expect("few");
+    let bound = 15 * (count(THOUSANDS.machines) + count(WAITING) * count(THOUSANDS.workers));
+    assert!(
+        cost.read + cost.walked <= bound,
+        "a small multiple of the machines and of the waiting times the workers, never of the waiting times the machines: {cost:?}"
+    );
+    assert_eq!(
+        cost.written, 0,
+        "a change that moves nothing writes nothing"
+    );
+}
+
+/// What the unplaced pass costs, after a change that moves nothing, with
+/// 1,000 machines waiting for room on 50 workers: at the thirteenth rules,
+/// whose waiting says which workers are short and of what, and whose pick
+/// counts the memory under the machine, it costs what it does at the
+/// twelfth and 1,151 reads more: one for each of the 1,001 waiting, of what
+/// is under it, and 150 for the one reckoning of what the workers are short
+/// of, made once for each size and memory under it waiting in a pass, not
+/// once a machine (once a machine it is 50,050 reads more, as counted). What
+/// the pass costs at the twelfth is its own: every machine waiting is tried
+/// again after every change.
+#[test]
+fn a_thousand_machines_waiting_for_room_cost_the_pass_one_reckoning_a_size() {
+    use super::no_room_tests::{at, waits_for_room};
+    let workers: Vec<String> = (0..50).map(|at| format!("w-{at:02}")).collect();
+    let names: Vec<&str> = workers.iter().map(String::as_str).collect();
+    let counted = |rules: u32| {
+        let mut state = at(rules, &names);
+        let one = state
+            .table::<Machines>()
+            .get(&String::from("m1"))
+            .cloned()
+            .expect("m1");
+        for at in 0..1_000 {
+            let mut machine = one.clone();
+            machine.id = format!("m-{at:04}");
+            machine.on = None;
+            let Ok(_) = state.put::<Machines>(machine);
+        }
+        waits_for_room(&mut state, &names, None);
+        assert_eq!(
+            state
+                .table::<Machines>()
+                .in_order()
+                .filter(|machine| machine.waiting.is_some())
+                .count(),
+            1_001,
+            "at rules {rules}"
+        );
+        let cost = cost_of(|| settle_unplaced(&mut state));
+        (cost.read, cost.walks, cost.walked, cost.written)
+    };
+    let (twelfth, thirteenth) = (counted(12), counted(13));
+    assert_eq!(
+        twelfth,
+        (207_207, 1_003, 50_051, 0),
+        "the pass at the twelfth, as counted on a run of this test"
+    );
+    assert_eq!(
+        thirteenth,
+        (twelfth.0 + 1_151, twelfth.1, twelfth.2, 0),
+        "at the thirteenth: 1,151 reads more, nothing written"
+    );
 }

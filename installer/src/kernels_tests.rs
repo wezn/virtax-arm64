@@ -43,6 +43,10 @@ pub(crate) fn checked_without_package(running: &str) -> (bool, String) {
     )
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn the_preflight_refuses_a_release_without_the_modules_package_whatever_the_kernel() {
     for running in ["7.0.0-44-generic", "6.17.0-boxd+"] {

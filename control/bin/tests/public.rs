@@ -119,7 +119,12 @@ async fn machine(
         .try_into()
         .expect("the machine is made");
     let nodes_at = tcp(running, SocketAddr::new(address.into(), ports::NODES)).await;
-    let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+    let mut up = NodesClient::with_interceptor(
+        nodes_at,
+        NodeProof::new(Some(&key))
+            .expect("a key a call can carry")
+            .carry(),
+    );
     up.usage(worker_says::first_report("worker-0"))
         .await
         .expect("the worker's first report is taken");
@@ -886,25 +891,30 @@ async fn every_operation_that_takes_a_name_or_blocks_of_addresses_refuses_what_i
             .try_into()
             .unwrap();
         let nodes_at = tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await;
-        NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry())
-            .propose(ProposeRequest {
-                from: "worker-0".to_owned(),
-                change: Some(Change {
-                    change: Some(change::Change::Reported(Reported {
-                        reported: Some(reported::Reported::Transition(
-                            virtax_cluster::proto::Transition {
-                                machine: app.clone(),
-                                to: virtax_machine::proto::Phase::Running as i32,
-                                on: String::new(),
-                            },
-                        )),
-                        ..Default::default()
-                    })),
-                }),
-                trace: None,
-            })
-            .await
-            .unwrap();
+        NodesClient::with_interceptor(
+            nodes_at,
+            NodeProof::new(Some(&key))
+                .expect("a key a call can carry")
+                .carry(),
+        )
+        .propose(ProposeRequest {
+            from: "worker-0".to_owned(),
+            change: Some(Change {
+                change: Some(change::Change::Reported(Reported {
+                    reported: Some(reported::Reported::Transition(
+                        virtax_cluster::proto::Transition {
+                            machine: app.clone(),
+                            to: virtax_machine::proto::Phase::Running as i32,
+                            on: String::new(),
+                        },
+                    )),
+                    ..Default::default()
+                })),
+            }),
+            trace: None,
+        })
+        .await
+        .unwrap();
         let point = machines
             .capture(machine::CaptureRequest {
                 machine: app.clone(),
@@ -1246,6 +1256,99 @@ async fn every_operation_that_takes_a_name_or_blocks_of_addresses_refuses_what_i
     .expect("the test ends in time");
 }
 
+/// A certificate made elsewhere is renewed by setting its secrets anew: a
+/// new pair that has run out is judged as one given for the first time is,
+/// never shown in place of the pair before, which stays, and the
+/// certificate says why.
+#[tokio::test]
+async fn a_renewed_pair_that_has_run_out_is_not_shown_and_the_certificate_says_why() {
+    use virtax_control_api::secret;
+    use virtax_control_api::secret::secret_client::SecretClient;
+    use virtax_machine::proto::SecretRef;
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let mut running = Running::start(
+            env!("CARGO_BIN_EXE_virtax-control"),
+            &["--config", config.to_str().unwrap()],
+        );
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+        let mut secrets = SecretClient::with_interceptor(api.clone(), proof.clone());
+        let store = secrets
+            .create_store(secret::CreateStoreRequest {
+                secrets: [
+                    (
+                        "cert".to_owned(),
+                        include_bytes!("fixtures/certificate.pem").to_vec(),
+                    ),
+                    (
+                        "key".to_owned(),
+                        include_bytes!("fixtures/key.pem").to_vec(),
+                    ),
+                ]
+                .into(),
+                described: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let reference = |name: &str| SecretRef {
+            store: store.id.clone(),
+            name: name.to_owned(),
+        };
+        let mut certificates = CertificateClient::with_interceptor(api.clone(), proof.clone());
+        let made = certificates
+            .given(certificate::GivenRequest {
+                certificate: Some(reference("cert")),
+                key: Some(reference("key")),
+                described: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(made.why, None);
+        let (passed, passed_key) = {
+            let mut params = rcgen::CertificateParams::new(vec![
+                "app.example.com".to_owned(),
+                "*.preview.example.com".to_owned(),
+            ])
+            .unwrap();
+            params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+            let key = rcgen::KeyPair::generate().unwrap();
+            (params.self_signed(&key).unwrap().pem(), key.serialize_pem())
+        };
+        secrets
+            .set_all(secret::SetAllRequest {
+                store: store.id.clone(),
+                secrets: [
+                    ("cert".to_owned(), passed.into_bytes()),
+                    ("key".to_owned(), passed_key.into_bytes()),
+                ]
+                .into(),
+            })
+            .await
+            .unwrap();
+        let got = certificates
+            .get(certificate::GetRequest {
+                certificate: made.id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            got.why.as_deref(),
+            Some("its certificate has run out (2021-01-01T00:00:00Z)")
+        );
+        assert_eq!(got.expires, made.expires, "the pair before is still shown");
+    })
+    .await
+    .expect("the test ends in time");
+}
+
 #[tokio::test]
 async fn a_given_certificate_is_read_from_its_two_secrets_and_refused_when_they_are_no_certificate_and_key()
  {
@@ -1254,6 +1357,16 @@ async fn a_given_certificate_is_read_from_its_two_secrets_and_refused_when_they_
     use virtax_control_api::secret::secret_client::SecretClient;
     use virtax_machine::proto::{NoSuchSecret, SecretRef};
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        // A certificate whose subject names a host, but which says no name
+        // in DNS it is for: no ingress node would serve it.
+        let (common_name_only, common_name_key) = {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "app.example.com");
+            let key = rcgen::KeyPair::generate().unwrap();
+            (params.self_signed(&key).unwrap().pem(), key.serialize_pem())
+        };
         let directory = tempfile::tempdir().unwrap();
         let address = loopback();
         let config = configure(directory.path(), address);
@@ -1267,6 +1380,8 @@ async fn a_given_certificate_is_read_from_its_two_secrets_and_refused_when_they_
         let store = SecretClient::with_interceptor(api.clone(), proof.clone())
             .create_store(secret::CreateStoreRequest {
                 secrets: [
+                    ("common-name".to_owned(), common_name_only.into_bytes()),
+                    ("common-name-key".to_owned(), common_name_key.into_bytes()),
                     (
                         "cert".to_owned(),
                         include_bytes!("fixtures/certificate.pem").to_vec(),
@@ -1319,6 +1434,7 @@ async fn a_given_certificate_is_read_from_its_two_secrets_and_refused_when_they_
             ("nonsense", "key"),
             ("cert", "another-key"),
             ("cert", "rsa-key"),
+            ("common-name", "common-name-key"),
         ] {
             let refused = given(reference(&store.id, certificate), reference(&store.id, key))
                 .await
@@ -2482,7 +2598,12 @@ async fn ready_disk(
         .try_into()
         .expect("the disk is made");
     let nodes_at = tcp(running, SocketAddr::new(address.into(), ports::NODES)).await;
-    let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+    let mut up = NodesClient::with_interceptor(
+        nodes_at,
+        NodeProof::new(Some(&key))
+            .expect("a key a call can carry")
+            .carry(),
+    );
     let mut disks = DiskClient::with_interceptor(api.clone(), proof.clone());
     let made = disks
         .create(disk::CreateRequest {
@@ -2644,7 +2765,26 @@ async fn networks_ranges_ports_and_gateways_are_answered_from_the_state_held() {
             .try_into()
             .expect("the node key");
         let nodes_at = tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await;
-        let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+        let mut up = NodesClient::with_interceptor(
+            nodes_at,
+            NodeProof::new(Some(&key))
+                .expect("a key a call can carry")
+                .carry(),
+        );
+        // From the fourteenth rules only a member holds addresses: the
+        // ingress node joins before its hold.
+        ClusterClient::with_interceptor(api.clone(), proof.clone())
+            .join(cluster::JoinRequest {
+                node: Some(Learner {
+                    kind: Some(learner::Kind::Ingress(virtax_cluster::proto::Ingress {
+                        name: "ingress-0".to_owned(),
+                        at: "127.0.0.2".to_owned(),
+                    })),
+                }),
+                applies: Some(virtax_cluster::APPLIES),
+            })
+            .await
+            .expect("the ingress node joins");
         up.propose(ProposeRequest {
             from: "ctl-0".to_owned(),
             trace: None,

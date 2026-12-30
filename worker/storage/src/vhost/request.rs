@@ -1,5 +1,5 @@
 use virtio_queue::desc::split::Descriptor;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use super::Block;
 
@@ -109,23 +109,16 @@ impl Runs {
         }
         Ok(())
     }
-
-    fn direct<T>(&self, memory: &GuestMemoryMmap, act: impl FnOnce(&mut [u8]) -> T) -> Option<T> {
-        let [run] = self.0.as_slice() else {
-            return None;
-        };
-        let len = usize::try_from(run.len).ok()?;
-        let slice = memory.get_slice(GuestAddress(run.at), len).ok()?;
-        let pointer = slice.ptr_guard_mut().as_ptr();
-        // SAFETY: the slice lies within one shared mapping of guest memory that stays mapped while
-        // the request is in flight; the guest gave this buffer to the device until it is answered.
-        let buffer = unsafe { std::slice::from_raw_parts_mut(pointer, len) };
-        Some(act(buffer))
-    }
 }
 
 #[cfg(test)]
 mod once_tests;
+
+#[cfg(test)]
+mod answer_tests;
+
+#[cfg(test)]
+mod read_tests;
 
 pub struct Answer {
     pub written: u32,
@@ -300,16 +293,20 @@ fn serve<B: Block>(
         data_in,
     } = asking;
     match kind {
+        // What a failed request wrote is never said written.
         Kind::In => {
-            let len = data_in.len();
-            (read(memory, disk, sector, data_in), len)
+            let read = read(memory, disk, sector, data_in);
+            let len = if read.is_ok() { data_in.len() } else { 0 };
+            (read, len)
         }
         Kind::Out => (write(memory, mapped, disk, sector, data_out), 0),
-        Kind::Flush => (disk.flush().map_err(|error| failed(&error)), 0),
+        Kind::Flush => (disk.flush().map_err(|error| changed_not::<B>(&error)), 0),
         Kind::Id => {
             let len = data_in.len().min(ID_BYTES as u64);
             let (target, _) = data_in.split_at(len);
-            (target.scatter(memory, &id[..len as usize]), len)
+            let scattered = target.scatter(memory, &id[..len as usize]);
+            let len = if scattered.is_ok() { len } else { 0 };
+            (scattered, len)
         }
         Kind::Discard => (ranges(memory, mapped, disk, data_out, Kind::Discard), 0),
         Kind::WriteZeroes => (ranges(memory, mapped, disk, data_out, Kind::WriteZeroes), 0),
@@ -328,9 +325,10 @@ fn read<B: Block>(
         return Err(Status::Failed);
     }
     let at = place(disk, sector, len)?;
-    if let Some(done) = data.direct(memory, |direct| disk.read(at, direct)) {
-        return done.map_err(|error| failed(&error));
-    }
+    // Read into the storage server's own buffer, then copied into the
+    // machine's memory: no `&mut` is ever made over memory the machine
+    // shares, which its vCPUs, or another request over the same bytes, may
+    // touch while the disk reads.
     let mut buffer = vec![0u8; usize::try_from(len).map_err(|_| Status::Failed)?];
     disk.read(at, &mut buffer).map_err(|error| failed(&error))?;
     data.scatter(memory, &buffer)

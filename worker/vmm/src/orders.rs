@@ -26,6 +26,52 @@ use crate::vm::{
 
 const CONSOLE_BACKLOG: usize = 4096;
 const TYPING_PAUSE: Duration = Duration::from_millis(2);
+/// The longest a typing waits between tries while the machine takes none
+/// of what is typed.
+const TYPING_WAIT: Duration = Duration::from_millis(250);
+
+/// Types what comes on `typed` into the machine by `type_in`, which is
+/// given the bytes and answers how many the machine took, with the bytes
+/// back. While the machine takes none of them (paused, or reading nothing)
+/// it waits longer between tries, up to [`TYPING_WAIT`]; what is typed
+/// ends when the vmm stops or when the stream ends, cleanly or cut, taken
+/// or not.
+async fn typing<S, T, F>(typed: S, stopping: CancellationToken, type_in: T)
+where
+    S: Stream<Item = Result<proto::ConsoleRequest, Status>> + Unpin,
+    T: Fn(Vec<u8>) -> F,
+    F: std::future::Future<Output = (usize, Vec<u8>)>,
+{
+    let mut typed = typed.peekable();
+    while let Some(Ok(request)) = tokio::select! {
+        () = stopping.cancelled() => None,
+        request = typed.next() => request,
+    } {
+        let Some(characters) = request.typed else {
+            continue;
+        };
+        let mut rest = characters.bytes;
+        let mut wait = TYPING_PAUSE;
+        while !rest.is_empty() {
+            let (taken, back) = type_in(rest).await;
+            rest = back;
+            rest.drain(..taken.min(rest.len()));
+            if rest.is_empty() {
+                break;
+            }
+            wait = match taken {
+                0 => wait.saturating_mul(2).min(TYPING_WAIT),
+                _ => TYPING_PAUSE,
+            };
+            tokio::select! {
+                () = stopping.cancelled() => return,
+                // Its end, clean or cut (a reset call yields an error).
+                None | Some(Err(_)) = typed.peek() => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+}
 
 struct Held {
     machine: Machine,
@@ -45,6 +91,9 @@ struct Held {
     why_ended: Option<String>,
     /// Whether that end was a fault.
     faulted: bool,
+    /// How its disks end, while the machine ends itself: a stop given then
+    /// says the machine gone, so that nothing waits on a storage server.
+    leaving: Option<Arc<crate::vm::virtio::vhost_user::Leaving>>,
 }
 
 enum Holding {
@@ -287,6 +336,23 @@ fn blocks_lost(lost: &[String]) -> Status {
     ))
 }
 
+/// A start or a restore that failed: one for a register this host does not
+/// take says so (NotTaken), as no state of the machine runs here; any other
+/// cannot start, in the error's words.
+fn not_started(error: &anyhow::Error) -> Status {
+    match error.downcast_ref::<crate::vm::NotTaken>() {
+        Some(not) => failure(
+            Code::FailedPrecondition,
+            format!("{error:#}"),
+            "virtax.vmm.NotTaken",
+            &proto::NotTaken {
+                register: not.0.clone(),
+            },
+        ),
+        None => cannot_start(format!("{error:#}")),
+    }
+}
+
 fn cannot_start(why: String) -> Status {
     failure(
         Code::Unavailable,
@@ -518,6 +584,36 @@ fn taken_on(fittings: &Fittings) -> Result<Option<SeenName>, Status> {
         Err(error) => Err(Status::invalid_argument(format!(
             "the state names its assets wrongly: {error}"
         ))),
+    }
+}
+
+/// Whether a state taken on the assets `taken` names is restored over the
+/// vmm built ahead over `prepared_on`.
+/// As a start from a state ([`taken_on`]): a state that names no assets is
+/// carried on over no others, and one that names them wrongly not at all.
+fn restored_over(taken: &str, prepared_on: Option<&SeenName>) -> Result<(), Status> {
+    if taken.is_empty() {
+        return match prepared_on {
+            Some(prepared_on) => Err(failure(
+                Code::FailedPrecondition,
+                format!(
+                    "the state names no assets: it was saved before states named the assets they were taken on, and it is carried on over no others, not the {prepared_on} this vmm was built over"
+                ),
+                "virtax.vmm.OtherAssets",
+                &proto::OtherAssets {
+                    taken: String::new(),
+                    handed: Some(prepared_on.to_string()),
+                },
+            )),
+            None => Ok(()),
+        };
+    }
+    let taken = taken.parse::<SeenName>().map_err(|error| {
+        Status::invalid_argument(format!("the state names its assets wrongly: {error}"))
+    })?;
+    match prepared_on == Some(&taken) {
+        true => Ok(()),
+        false => Err(other_assets(&taken, prepared_on)),
     }
 }
 
@@ -833,9 +929,12 @@ impl Shared {
         saved: &[u8],
         paused: bool,
     ) -> Result<(), Status> {
-        let Some((prepared, ended)) = held.prepared.take() else {
+        if held.prepared.is_none() {
             return Err(wrong_phase(held.phase));
-        };
+        }
+        // The machine built ahead is taken out only for a state that is read
+        // and carried over its assets: one refused before keeps it for
+        // another try.
         let decoding = std::time::Instant::now();
         let state = crate::saved::decode(saved)
             .map_err(|error| cannot_start(format!("the state cannot be read: {error}")))?;
@@ -844,24 +943,17 @@ impl Shared {
             bytes = saved.len(),
             "the machine's state is read"
         );
-        if let Some(taken) = (!state.assets.is_empty())
-            .then(|| state.assets.parse::<SeenName>().ok())
-            .flatten()
-        {
-            let prepared_on = held.assets.as_ref().map(Shown::name);
-            if prepared_on != Some(&taken) {
-                let refused = other_assets(&taken, prepared_on);
-                held.prepared = Some((prepared, ended));
-                return Err(refused);
-            }
-        }
+        restored_over(&state.assets, held.assets.as_ref().map(Shown::name))?;
+        let Some((prepared, ended)) = held.prepared.take() else {
+            return Err(wrong_phase(held.phase));
+        };
         match prepared.restore(&state, paused) {
             Ok(vm) => {
                 self.install(held, vm, ended);
                 Ok(())
             }
             Err(NotRestored::NotAsBuilt(shape)) => Err(not_as_built(&shape)),
-            Err(NotRestored::Failed(error)) => Err(cannot_start(format!("{error:#}"))),
+            Err(NotRestored::Failed(error)) => Err(not_started(&error)),
         }
     }
 
@@ -934,11 +1026,20 @@ impl Shared {
             }
             let vm = held.vm.take();
             held.ending = vm.is_some();
+            held.leaving = vm.as_ref().map(crate::vm::Vm::leaving);
             vm
         };
         let Some(vm) = vm else {
             return;
         };
+        // A machine that powered itself off goes for good; one that restarts
+        // itself boots again over the same memory, so its disks' storage
+        // servers are waited for to let go of it first (a stop given
+        // meanwhile ends that wait).
+        let leaving = vm.leaving();
+        if !matches!(ending, Ending::Reset) {
+            vm.going();
+        }
         self.let_go(run, vm);
         let mut holding = lock(&self.holding);
         let Holding::Busy(held) = &mut *holding else {
@@ -946,11 +1047,30 @@ impl Shared {
             return;
         };
         held.ending = false;
+        held.leaving = None;
         if held.run != run || held.vm.is_some() {
             self.ended.notify_all();
             return;
         }
         match ending {
+            // A stop given while it waited: the machine stays stopped, as
+            // one that restarted itself as it was being stopped.
+            Ending::Reset if leaving.is_gone() => stopped_by(held, Ending::Reset),
+            Ending::Reset if held.phase == Phase::Running && !leaving.all_let_go() => {
+                let disks = leaving
+                    .not_let_go()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let why = format!(
+                    "it restarted itself, and the storage server of its disk {disks} did not let go of its memory in time: it is not started again over memory a request from before the restart could still be answered into"
+                );
+                tracing::error!(machine = %held.machine.id, %why, "the machine does not start again");
+                held.why_ended = Some(why);
+                held.faulted = true;
+                held.phase = Phase::Stopped;
+            }
             Ending::Reset if held.phase == Phase::Running => {
                 tracing::info!(machine = %held.machine.id, "the machine restarts itself");
                 if let Err(error) = self.boot(held, None, false) {
@@ -1228,6 +1348,7 @@ impl vmm_server::Vmm for Orders {
                 ending: false,
                 why_ended: None,
                 faulted: false,
+                leaving: None,
             };
             if let Some(sink) = &shared.telemetry {
                 sink.set_machine(Some(held.machine.id.as_str().to_owned()));
@@ -1263,7 +1384,7 @@ impl vmm_server::Vmm for Orders {
             let state = held.fittings.state.take();
             if let Err(error) = shared.boot(held, state.as_ref(), paused) {
                 held.fittings.state = state;
-                return Err(cannot_start(format!("{error:#}")));
+                return Err(not_started(&error));
             }
             held.phase = if paused {
                 Phase::Paused
@@ -1328,6 +1449,9 @@ impl vmm_server::Vmm for Orders {
             }
             if let Err(error) = shared.prepare(held, shape) {
                 *holding = Holding::Spare;
+                if let Some(sink) = &shared.telemetry {
+                    sink.set_machine(None);
+                }
                 shared.publish(&holding);
                 return Err(cannot_start(format!("{error:#}")));
             }
@@ -1424,11 +1548,22 @@ impl vmm_server::Vmm for Orders {
             return Ok(answer);
         }
         self.blocking(|shared| {
+            // A machine ending itself and waiting on its storage servers (a
+            // restart) is said gone first: the stop never waits on them.
+            if let Holding::Busy(held) = &*lock(&shared.holding)
+                && let Some(leaving) = &held.leaving
+            {
+                leaving.gone();
+            }
             let mut holding = shared.settled("a stop");
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
-            if held.prepared.take().is_some() {
+            // A machine stopped goes for good: its disks end waiting on no
+            // storage server.
+            if let Some((prepared, _)) = held.prepared.take() {
+                prepared.going();
+                drop(prepared);
                 held.phase = Phase::Stopped;
                 let reply = busy(held);
                 shared.publish(&holding);
@@ -1436,6 +1571,9 @@ impl vmm_server::Vmm for Orders {
             }
             if !matches!(held.phase, Phase::Running | Phase::Paused) {
                 return Err(wrong_phase(held.phase));
+            }
+            if let Some(vm) = &held.vm {
+                vm.going();
             }
             held.vm = None;
             held.phase = Phase::Stopped;
@@ -1602,39 +1740,39 @@ impl vmm_server::Vmm for Orders {
         &self,
         request: Request<Streaming<proto::ConsoleRequest>>,
     ) -> Result<Response<Answers<proto::Characters>>, Status> {
-        let mut typed = request.into_inner();
+        let typed = request.into_inner();
         let shared = self.shared.clone();
         let stopping = self.stopping.clone();
-        tokio::spawn(async move {
-            while let Some(Ok(request)) = tokio::select! {
-                () = stopping.cancelled() => None,
-                request = typed.next() => request,
-            } {
-                let Some(characters) = request.typed else {
-                    continue;
-                };
-                let mut rest: Vec<u8> = characters.bytes;
-                while !rest.is_empty() {
-                    let (shared, typed_in) = (shared.clone(), rest.clone());
-                    let taken =
-                        tokio::task::spawn_blocking(move || match &*lock(&shared.holding) {
-                            Holding::Busy(held) => match &held.vm {
-                                Some(vm) => vm.type_in(&typed_in),
-                                None => typed_in.len(),
-                            },
-                            Holding::Spare => typed_in.len(),
-                        })
-                        .await
-                        .unwrap_or(rest.len());
-                    rest.drain(..taken);
-                    if !rest.is_empty() {
-                        tokio::time::sleep(TYPING_PAUSE).await;
-                    }
-                }
+        tokio::spawn(typing(typed, stopping, move |bytes: Vec<u8>| {
+            let shared = shared.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let taken = match &*lock(&shared.holding) {
+                        Holding::Busy(held) => match &held.vm {
+                            Some(vm) => vm.type_in(&bytes),
+                            None => bytes.len(),
+                        },
+                        Holding::Spare => bytes.len(),
+                    };
+                    (taken, bytes)
+                })
+                .await
+                .unwrap_or_default()
             }
-        });
-        let stream = BroadcastStream::new(self.console.subscribe())
-            .filter_map(|written| written.ok().map(|bytes| Ok(proto::Characters { bytes })));
+        }));
+        let mut missed = crate::vm::serial::Missed::of(&self.shared.out);
+        let stream =
+            BroadcastStream::new(self.console.subscribe()).filter_map(
+                move |written| match written {
+                    Ok(bytes) => Some(Ok(proto::Characters { bytes })),
+                    Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(
+                        pieces,
+                    )) => {
+                        missed.skipped(pieces);
+                        None
+                    }
+                },
+            );
         Ok(Response::new(until_stopped(
             stream,
             &self.stopping,
@@ -1668,10 +1806,10 @@ impl vmm_server::Vmm for Orders {
                     return Err(wrong_phase(held.phase));
                 };
                 let run = held.run;
-                let connector = vm.connector();
+                let (connector, paused) = (vm.connector(), vm.paused());
                 let channel = held
                     .connections
-                    .of(own, run, || crate::call::channel(connector));
+                    .of(own, run, || crate::call::channel(connector, paused));
                 Ok((run, channel))
             })
             .await?;

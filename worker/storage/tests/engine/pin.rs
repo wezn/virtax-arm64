@@ -224,7 +224,15 @@ fn a_layer_pinned_again_is_told_again_as_it_is() {
     assert_eq!(pinned(&place, &v0()).last(), Some(&(true, 0)));
 }
 
-const ASSETS: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+/// The name of assets holding `bytes`, as the vmm names them: their
+/// SHA-256.
+fn named(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
 
 /// Point `p-0`'s state kept on worker-0 with the assets it was taken on:
 /// the state, and the assets' bytes.
@@ -241,7 +249,7 @@ fn state_kept(place: &Place) -> (Vec<u8>, Vec<u8>) {
             &point(),
             &state,
             Some(&SeenFile {
-                assets: ASSETS.to_owned(),
+                assets: named(&assets),
                 file,
             }),
         )
@@ -276,7 +284,7 @@ fn a_pinned_state_comes_with_its_assets_and_is_fetched_from_here_with_the_pool_g
         .expect("fetched from here");
     assert_eq!(fetched, state);
     let seen = seen.expect("the assets it was taken on");
-    assert_eq!(seen.assets, ASSETS);
+    assert_eq!(seen.assets, named(&assets));
     assert!(std::fs::read(&seen.file).expect("the assets here") == assets);
     assert_eq!(
         pool.reads.load(Ordering::SeqCst),
@@ -752,6 +760,10 @@ fn a_copy_gone_when_a_bring_looks_for_it_is_not_made_again_empty() {
     assert!(!copy.exists(), "no empty copy is made in its place");
 }
 
+/// The bytes a fetched chunk's record of being kept takes in a layer's `have`
+/// file.
+const HAVE_RECORD: u64 = 16;
+
 #[test]
 fn a_pins_fetch_stops_short_of_making_room_from_what_a_machine_reads() {
     let place = Place::small();
@@ -764,22 +776,17 @@ fn a_pins_fetch_stops_short_of_making_room_from_what_a_machine_reads() {
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     model.check(&disk);
     // What the machine read is kept on the disk after it is read, the
-    // keeper writing on behind the reads: measured once it holds still.
+    // keeper writing on behind the reads: measured once every chunk the
+    // reads fetched is recorded kept. Its size holding still a while is no
+    // sign of that: under load the keeper can pause longer than any while.
     let layers = place.dir.path().join("worker-1").join("layers");
-    let by = Instant::now() + Duration::from_secs(30);
-    let mut cache = on_disk(&layers);
-    loop {
-        thread::sleep(Duration::from_millis(500));
-        let now = on_disk(&layers);
-        if now == cache {
-            break;
-        }
-        assert!(
-            Instant::now() < by,
-            "what the machine read is kept, at last"
-        );
-        cache = now;
-    }
+    let fetched: u64 = disk.chunks().iter().map(|chunks| chunks.fetched).sum();
+    let have = layers.join("v-0").join("have");
+    let kept = || std::fs::metadata(&have).map_or(0, |have| have.len()) / HAVE_RECORD;
+    until("every chunk the reads fetched is kept", || {
+        kept() >= fetched
+    });
+    let cache = on_disk(&layers);
     assert!(cache > 0, "what the machine read is kept");
     // Room above the line under which the disk is tight, less than a step
     // of the copy: the room keeper has nothing to make.
@@ -1261,4 +1268,391 @@ fn a_pinned_state_whose_copy_reads_wrong_is_whole_only_once_fetched_again() {
         "told whole, it reads nothing from the pool"
     );
     let _ = engine.stop();
+}
+
+/// A state whose header in the pool, sealed, says its assets reach past the
+/// end of a stream: fetching it with its assets is refused as damaged,
+/// nothing allocated for them, and the server goes on.
+#[test]
+fn assets_said_to_reach_past_the_end_of_a_stream_are_refused_as_damaged() {
+    let place = Place::small();
+    let _ = state_kept(&place);
+    // The state's header, by the places the record holds for it: its first
+    // block after each segment's own header, read through the pool (a file's
+    // offset and a bucket's alike).
+    let held: Vec<u64> = {
+        let state = place.record.state.lock().expect("record");
+        state
+            .segments
+            .iter()
+            .filter(|segment| segment.layer() == Some(&AnyLayer::State(point())))
+            .map(|segment| segment.at)
+            .collect()
+    };
+    let headers: Vec<(u64, Vec<u8>)> = held
+        .into_iter()
+        .filter_map(|at| {
+            let mut block = vec![0; 4096];
+            place.pool_read(at + 4096, &mut block);
+            block.starts_with(b"VXSV").then_some((at + 4096, block))
+        })
+        .collect();
+    assert_eq!(headers.len(), 1, "one header");
+    let (header, block) = headers
+        .into_iter()
+        .next()
+        .expect("the state's header in the pool");
+    // As a writer of the pool would: the block sealed again over the change.
+    let mut block = block;
+    block[32..40].copy_from_slice(&(u64::MAX - 4096).to_le_bytes());
+    let sum = crc32c::crc32c(&block[..4092]);
+    block[4092..].copy_from_slice(&sum.to_le_bytes());
+    place.pool_write(header, &block);
+    let engine = place.worker("worker-1");
+    let refused = engine
+        .fetch_state_seeing(&point(), true)
+        .expect_err("refused");
+    assert!(
+        refused.to_string().contains("reach past"),
+        "it says why: {refused}"
+    );
+    engine
+        .fetch_state(&point())
+        .expect("the state itself is still read");
+    let _ = engine.stop();
+}
+
+/// A copy of the assets a state was taken on, on a worker's disk under
+/// their name, that does not hold what the name says (some of it zeros,
+/// at its full size): it is never taken as them only because it is there;
+/// the next fetch with them makes it again from the pool, whole.
+#[test]
+fn a_copy_of_assets_that_does_not_hold_what_its_name_says_is_made_again() {
+    let place = Place::small();
+    let (_, assets) = state_kept(&place);
+    let engine = place.worker("worker-1");
+    let (_, seen) = engine.fetch_state_seeing(&point(), true).expect("fetched");
+    let file = seen.expect("the assets").file;
+    let _ = engine.stop();
+    drop(engine);
+    {
+        use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
+        let mut permissions = std::fs::metadata(&file).expect("the file").permissions();
+        permissions.set_mode(0o644);
+        std::fs::set_permissions(&file, permissions).expect("writable");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("the file")
+            .write_all_at(&vec![0; 4096 * 16], 4096 * 4)
+            .expect("torn");
+    }
+    assert!(std::fs::read(&file).expect("the file") != assets, "torn");
+    let again = place.worker("worker-1");
+    let (_, seen) = again
+        .fetch_state_seeing(&point(), true)
+        .expect("fetched again");
+    assert!(
+        std::fs::read(seen.expect("the assets").file).expect("the file") == assets,
+        "made again whole"
+    );
+    let _ = again.stop();
+}
+
+/// Fetches of one state with its assets at once on a worker that has none
+/// of it: each ends with the assets whole, and the assets are read from the
+/// pool once, the fetches after the first finding them made.
+#[test]
+fn fetches_of_one_state_with_its_assets_at_once_read_the_assets_once() {
+    let place = Place::small();
+    let (state, assets) = state_kept(&place);
+    let read_by = |node: &str, with_assets: usize| {
+        let pool = Going::new(place.base());
+        let engine = place.worker_on(node, Arc::clone(&pool) as Arc<dyn PoolIo>);
+        let before = pool.bytes.load(Ordering::SeqCst);
+        let start = std::sync::Barrier::new(with_assets.max(1));
+        std::thread::scope(|scope| {
+            let fetches: Vec<_> = (0..with_assets.max(1))
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        engine.fetch_state_seeing(&point(), with_assets > 0)
+                    })
+                })
+                .collect();
+            for fetch in fetches {
+                let (fetched, seen) = fetch.join().expect("joined").expect("fetched");
+                assert_eq!(fetched, state);
+                if with_assets > 0 {
+                    let file = seen.expect("the assets").file;
+                    assert!(std::fs::read(file).expect("the file") == assets, "whole");
+                }
+            }
+        });
+        let read = pool.bytes.load(Ordering::SeqCst) - before;
+        let _ = engine.stop();
+        read
+    };
+    let state_alone = read_by("worker-1", 0);
+    let with_assets = read_by("worker-2", 1);
+    let assets_alone = with_assets - state_alone;
+    let at_once = read_by("worker-3", 4);
+    assert_eq!(
+        at_once,
+        4 * state_alone + assets_alone,
+        "the assets are read once: {at_once} bytes for four, {state_alone} for the state, {assets_alone} for the assets"
+    );
+}
+
+/// Tears the pool's copy of point p-0's assets (a byte of their data) and
+/// writes the checksum the torn bytes have into the state's header, sealed
+/// again: as a keep of a torn copy on its worker left it in the pool.
+fn tear_the_pools_assets(place: &Place) {
+    use virtax_storage::engine::BLOCK;
+    let room = place.segment - BLOCK as u64;
+    let mut at_of = std::collections::BTreeMap::new();
+    for (_, at) in place.record.places_of(&AnyLayer::State(point())) {
+        let mut block = vec![0; BLOCK];
+        place.pool_read(at, &mut block);
+        let header =
+            virtax_storage::engine::SegmentHeader::decode(&block).expect("a segment's header");
+        at_of.insert(header.ordinal, at);
+    }
+    let spans = |from: u64, len: u64| {
+        let mut spans = Vec::new();
+        let mut at = from;
+        while at < from + len {
+            let step = (room - at % room).min(from + len - at);
+            let ordinal = u32::try_from(at / room).expect("an ordinal");
+            spans.push((at_of[&ordinal] + BLOCK as u64 + at % room, step));
+            at += step;
+        }
+        spans
+    };
+    let read = |from: u64, len: u64| {
+        let mut bytes = Vec::new();
+        for (at, step) in spans(from, len) {
+            let mut part = vec![0; usize::try_from(step).expect("a length")];
+            place.pool_read(at, &mut part);
+            bytes.extend_from_slice(&part);
+        }
+        bytes
+    };
+    let write = |from: u64, bytes: &[u8]| {
+        let mut done = 0;
+        for (at, step) in spans(from, bytes.len() as u64) {
+            let step = usize::try_from(step).expect("a length");
+            place.pool_write(at, &bytes[done..done + step]);
+            done += step;
+        }
+    };
+    let mut head = read(0, BLOCK as u64);
+    assert_eq!(&head[..4], b"VXSV", "the state's header");
+    let state_len = u64::from_le_bytes(head[16..24].try_into().expect("eight bytes"));
+    let assets_len = u64::from_le_bytes(head[32..40].try_into().expect("eight bytes"));
+    let at = BLOCK as u64 + state_len.next_multiple_of(BLOCK as u64);
+    let mut packed = read(at, assets_len);
+    assert_eq!(&packed[..4], b"VXAS", "the packed assets");
+    packed[BLOCK + 10] ^= 0xff;
+    write(at, &packed);
+    head[40..44].copy_from_slice(&crc32c::crc32c(&packed).to_le_bytes());
+    let sum = crc32c::crc32c(&head[..BLOCK - 4]);
+    head[BLOCK - 4..].copy_from_slice(&sum.to_le_bytes());
+    write(0, &head);
+}
+
+/// The files of assets anywhere under `dir`.
+fn assets_files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut looking = vec![dir.to_path_buf()];
+    while let Some(dir) = looking.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                looking.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "assets")
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// The pool's copy of a state's assets torn, with the checksum it has in
+/// the state's header (as a keep of a torn copy left it): fetching the
+/// state with its assets is refused as not holding what their name says,
+/// no file of them is made or served, and asked again it is refused
+/// without the copy being read again.
+#[test]
+fn a_pool_copy_of_assets_that_does_not_hold_what_its_name_says_is_refused() {
+    let place = Place::small();
+    let _ = state_kept(&place);
+    tear_the_pools_assets(&place);
+    let pool = Going::new(place.base());
+    let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    let before = pool.bytes.load(Ordering::SeqCst);
+    let refused = engine
+        .fetch_state_seeing(&point(), true)
+        .expect_err("refused");
+    let first = pool.bytes.load(Ordering::SeqCst) - before;
+    assert!(
+        refused
+            .to_string()
+            .contains("do not hold what their name says"),
+        "it says why: {refused}"
+    );
+    let worker = place.dir.path().join("worker-1");
+    assert!(assets_files_under(&worker).is_empty(), "nothing is made");
+    let before = pool.bytes.load(Ordering::SeqCst);
+    engine
+        .fetch_state_seeing(&point(), true)
+        .expect_err("refused again");
+    let again = pool.bytes.load(Ordering::SeqCst) - before;
+    let before = pool.bytes.load(Ordering::SeqCst);
+    engine
+        .fetch_state(&point())
+        .expect("the state itself is still read");
+    let state_alone = pool.bytes.load(Ordering::SeqCst) - before;
+    assert!(first > state_alone, "the first time, the copy is read");
+    assert_eq!(
+        again, state_alone,
+        "the copy refused is not read again: {again} bytes, {first} the first time"
+    );
+    let _ = engine.stop();
+}
+
+/// A copy of assets here whose hash was found wrong, and which the pool
+/// cannot make again: it is not read whole again while it is the same
+/// file, fetch after fetch.
+#[test]
+fn a_copy_here_whose_hash_was_found_wrong_is_not_read_again_while_it_is_the_same() {
+    let place = Place::small();
+    let _ = state_kept(&place);
+    let engine = place.worker("worker-1");
+    let (_, seen) = engine.fetch_state_seeing(&point(), true).expect("fetched");
+    let file = seen.expect("the assets").file;
+    let _ = engine.stop();
+    drop(engine);
+    {
+        use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
+        let mut permissions = std::fs::metadata(&file).expect("the file").permissions();
+        permissions.set_mode(0o644);
+        std::fs::set_permissions(&file, permissions).expect("writable");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("the file")
+            .write_all_at(&[0xff; 64], 4096 * 4)
+            .expect("torn");
+    }
+    tear_the_pools_assets(&place);
+    let again = place.worker("worker-1");
+    for _ in 0..3 {
+        again
+            .fetch_state_seeing(&point(), true)
+            .expect_err("neither copy holds what the name says");
+    }
+    assert_eq!(again.assets_hashed(), 1, "read whole for its hash once");
+    let _ = again.stop();
+}
+
+/// Every entry under `root` whose mode gives its group or others anything:
+/// its path and mode.
+fn readable_by_others(root: &std::path::Path) -> Vec<(std::path::PathBuf, u32)> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut open = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                open.push((entry.path(), mode));
+            }
+            if metadata.is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    open
+}
+
+/// What the storage server makes of machines on the host's disk, as its
+/// program makes it (its mask set first): a disk written and pushed, a
+/// machine's memory saved, a point's state kept, and on another worker that
+/// state fetched and the disk read from the pool, kept there: no file or
+/// directory of either worker's store gives its group or others anything.
+#[test]
+fn what_the_storage_server_makes_on_the_host_is_root_s_alone() {
+    if !super::follow::in_a_process_of_its_own(
+        "pin::what_the_storage_server_makes_on_the_host_is_root_s_alone",
+    ) {
+        return;
+    }
+    virtax_storage::private::from_now_on();
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 32 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let (state, _) = state_kept(&place);
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        disk.write(0, &pattern(3, (2 * MIB) as usize))
+            .expect("a write");
+        disk.flush().expect("a flush");
+        let size = 16 * MIB;
+        let saved = Source {
+            pages: vec![Pages {
+                from: Bytes(0),
+                size: Bytes(size),
+            }],
+            memory: pattern(4, size as usize),
+            fail_after: None,
+            reads: AtomicU64::new(0),
+        };
+        engine
+            .save_memory(
+                &MemoryLayerName::try_from("point-1").expect("a name"),
+                &saved,
+            )
+            .expect("the memory saved");
+        settle(&engine);
+        drop(disk);
+        let _ = engine.stop();
+    }
+    place
+        .record
+        .put("v", 32 * MIB, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let (fetched, _) = other
+        .fetch_state_seeing(&point(), true)
+        .expect("the state fetched");
+    assert_eq!(fetched, state);
+    let disk = other.warm(&volume).expect("warm on another worker");
+    let mut read = vec![0; (2 * MIB) as usize];
+    disk.read(0, &mut read).expect("a read from the pool");
+    drop(disk);
+    let _ = other.stop();
+    for worker in ["worker-0", "worker-1"] {
+        let store = place.dir.path().join(worker);
+        assert!(store.exists(), "{worker}'s store");
+        assert_eq!(
+            readable_by_others(&store),
+            Vec::new(),
+            "nothing of {worker}'s store open to another user"
+        );
+    }
 }

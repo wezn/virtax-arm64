@@ -107,6 +107,7 @@ fn what_is_beyond_a_bound_at_the_raise_is_left() {
     answered(apply(
         &mut state,
         Change::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 11,
             judged: Vec::new(),
         }),

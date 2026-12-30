@@ -25,7 +25,12 @@ export interface GuestServices {
 export interface GuestChannel {
   readonly machine: MachineId;
   readonly service: ServiceName;
+  /** Calls `method` with `request` as its one message, encoded: an empty one is one message of no bytes. Given up by its `signal`, it fails with the signal's reason, never with the part of the answer that had come. */
   unary(method: string, request: Uint8Array, options?: Cancel): Promise<Uint8Array>;
+  /**
+   * Opens a call of `method`: each `send` is one whole message of the request, encoded, and each answer one of the
+   * answer. A call ended with nothing sent has no message, which an operation that takes one refuses.
+   */
   stream(method: string, options?: Cancel): Promise<{
     readonly answers: AsyncIterable<Uint8Array>;
     send(request: Uint8Array): Promise<void>;

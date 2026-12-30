@@ -63,6 +63,8 @@ pub struct State {
     pub held_open: Mutex<std::collections::HashSet<String>>,
     /// The methods whose caller has ended its side.
     pub closed: Mutex<Vec<String>>,
+    /// How each write's input came to its end, in order: "ended" as whole, or "cut".
+    pub writes_ended: Mutex<Vec<&'static str>>,
     at: AtomicU64,
     events: Mutex<Option<broadcast::Sender<c::Event>>>,
     /// Every event told, as a control node keeps them: a stream asked for after a position gives those past it first.
@@ -195,7 +197,10 @@ impl Fake {
                 .add_service(api::gateway::gateway_server::GatewayServer::new(
                     fake.clone(),
                 ))
-                .add_service(api::fs::fs_server::FsServer::new(fake.clone()))
+                // As control serves it: a write its caller cancelled is cut, never ended.
+                .add_service(virtax_program::passed::CutIsFailure(
+                    api::fs::fs_server::FsServer::new(fake.clone()),
+                ))
                 .add_service(api::access::access_server::AccessServer::new(fake.clone()))
                 .add_service(
                     api::guest_service::guest_service_server::GuestServiceServer::new(fake.clone()),
@@ -626,6 +631,11 @@ impl m::machine_server::Machine for Fake {
         &self,
         request: Request<tonic::Streaming<m::ConsoleRequest>>,
     ) -> Result<Response<BoxStream<m::Chunk>>, Status> {
+        if lock(&self.state.held_open).contains("Machine.Console") {
+            return Ok(Response::new(
+                self.held("Machine.Console", request.into_inner()),
+            ));
+        }
         let mut incoming = request.into_inner();
         while let Some(message) = incoming.message().await? {
             self.state.asked("Machine.Console", &message)?;
@@ -998,6 +1008,24 @@ impl i::inside_server::Inside for Fake {
                 incoming,
             )));
         }
+        if let Some(i::tunnel_request::Request::Start(start)) = &first.request
+            && matches!(&start.to, Some(i::tunnel_start::To::Port(port)) if port.port == HOLDS_OPEN)
+        {
+            return Ok(Response::new(holds_open(
+                Arc::clone(&self.state),
+                incoming,
+                0,
+            )));
+        }
+        if let Some(i::tunnel_request::Request::Start(start)) = &first.request
+            && matches!(&start.to, Some(i::tunnel_start::To::Port(port)) if port.port == FLOODS)
+        {
+            return Ok(Response::new(holds_open(
+                Arc::clone(&self.state),
+                incoming,
+                64,
+            )));
+        }
         while let Some(message) = incoming.message().await? {
             self.state.asked("Inside.Tunnel", &message)?;
         }
@@ -1016,6 +1044,11 @@ impl i::inside_server::Inside for Fake {
         &self,
         request: Request<tonic::Streaming<i::CallRequest>>,
     ) -> Result<Response<BoxStream<i::Chunk>>, Status> {
+        if lock(&self.state.held_open).contains("Inside.Call") {
+            return Ok(Response::new(
+                self.held("Inside.Call", request.into_inner()),
+            ));
+        }
         let mut incoming = request.into_inner();
         while let Some(message) = incoming.message().await? {
             self.state.asked("Inside.Call", &message)?;
@@ -1674,8 +1707,18 @@ impl api::fs::fs_server::Fs for Fake {
         request: Request<tonic::Streaming<api::fs::WriteRequest>>,
     ) -> Result<Response<api::fs::Entry>, Status> {
         let mut incoming = request.into_inner();
-        while let Some(message) = incoming.message().await? {
-            self.state.asked("Fs.Write", &message)?;
+        loop {
+            match incoming.message().await {
+                Ok(Some(message)) => self.state.asked("Fs.Write", &message)?,
+                Ok(None) => {
+                    lock(&self.state.writes_ended).push("ended");
+                    break;
+                }
+                Err(status) => {
+                    lock(&self.state.writes_ended).push("cut");
+                    return Err(status);
+                }
+            }
         }
         Ok(Response::new(self.canned("Fs.Write")))
     }
@@ -1728,6 +1771,36 @@ impl api::fs::fs_server::Fs for Fake {
 /// the caller still sends, recording each piece, until the caller ends it; only then is the tunnel over.
 pub const ANSWERS_THEN_READS: u32 = 9000;
 
+/// A tunnel to this port answers at once and holds its answer open, noting
+/// all it is sent.
+pub const HOLDS_OPEN: u32 = 9001;
+
+/// A tunnel to this port answers with 64 pieces at once, more than a caller
+/// takes in unread, then holds its answer open as [`HOLDS_OPEN`] does.
+pub const FLOODS: u32 = 9002;
+
+fn holds_open(
+    state: Arc<State>,
+    mut incoming: tonic::Streaming<i::TunnelRequest>,
+    pieces: usize,
+) -> BoxStream<i::Chunk> {
+    let (keep, receive) = tokio::sync::mpsc::channel(pieces.max(1));
+    for _ in 0..pieces {
+        let _ = keep.try_send(Ok(i::Chunk {
+            bytes: b"piece".to_vec(),
+            ended: false,
+            cut: false,
+        }));
+    }
+    tokio::spawn(async move {
+        let _keep = keep;
+        while let Ok(Some(message)) = incoming.message().await {
+            let _ = state.asked("Inside.Tunnel", &message);
+        }
+    });
+    Box::pin(tokio_stream::wrappers::ReceiverStream::new(receive))
+}
+
 fn answers_then_reads(
     state: Arc<State>,
     mut incoming: tonic::Streaming<i::TunnelRequest>,
@@ -1738,10 +1811,12 @@ fn answers_then_reads(
             i::Chunk {
                 bytes: b"hi".to_vec(),
                 ended: false,
+                cut: false,
             },
             i::Chunk {
                 bytes: Vec::new(),
                 ended: true,
+                cut: false,
             },
         ];
         for piece in said {

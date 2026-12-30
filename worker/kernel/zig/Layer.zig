@@ -41,6 +41,15 @@ pub fn find(wanted: *const abi.Name) ?*Layer {
 }
 
 pub fn create(name: abi.Name, is: abi.Is, origin: Origin, pages: u64) ?*Layer {
+    const layer = make(name, is, origin, pages) orelse return null;
+    layer.enlist();
+    return layer;
+}
+
+/// A layer no one else can find until it is listed ([`enlist`]), for a merge
+/// to fill with the module's lock not held. Freed by its one reference's
+/// [`put`] if it never is.
+pub fn make(name: abi.Name, is: abi.Is, origin: Origin, pages: u64) ?*Layer {
     const layer = kernel.heap.make(Layer) orelse return null;
     const touched = kernel.heap.words(@max(1, (pages + 63) / 64)) orelse {
         kernel.heap.free(layer);
@@ -60,15 +69,21 @@ pub fn create(name: abi.Name, is: abi.Is, origin: Origin, pages: u64) ?*Layer {
         .whole = origin != .received,
         .filling = false,
         .merging = 0,
-        .listed = true,
+        .listed = false,
         .touched = touched,
         .under = 0,
         .refs = 1,
-        .next = all,
+        .next = null,
         .after = null,
     };
-    all = layer;
     return layer;
+}
+
+/// Under the module's lock: the layer found by its name from here on.
+pub fn enlist(layer: *Layer) void {
+    layer.next = all;
+    all = layer;
+    @atomicStore(bool, &layer.listed, true, .release);
 }
 
 pub fn hold(layer: *Layer) void {

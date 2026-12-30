@@ -6,5 +6,5 @@ pub struct Paths {
     pub vmms: PathBuf,
     pub blocks: PathBuf,
     pub held: PathBuf,
-    pub taps: String,
+    pub taps: crate::taps::Taps,
 }

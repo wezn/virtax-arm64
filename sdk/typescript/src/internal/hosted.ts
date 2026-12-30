@@ -76,6 +76,7 @@ export class Runtime$ implements HostServiceRuntime {
   }
 
   #open(options: Cancel): Opened {
+    if (options.signal?.aborted) throw options.signal.reason;
     const found = methods()["Call"]!;
     const call = this.#client.makeBidiStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, new grpc.Metadata(), {});
     call.on("error", () => {});
@@ -88,6 +89,7 @@ export class Runtime$ implements HostServiceRuntime {
         try {
           for await (const answer of call) yield answer as W;
         } catch (error) {
+          if (options.signal?.aborted) throw options.signal.reason;
           throw failureOf(error as grpc.ServiceError);
         } finally {
           options.signal?.removeEventListener("abort", abort);

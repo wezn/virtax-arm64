@@ -36,6 +36,7 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "disk-frozen"; disk: DiskId }
   | { class: "conflict"; code: "disk-held-by-point"; disk: DiskId; point: PointId }
   | { class: "conflict"; code: "disk-not-let-go"; disk: DiskId; worker: NodeName }
+  | { class: "conflict"; code: "disk-lost"; disk: DiskId; worker: NodeName }
   | { class: "conflict"; code: "never-ready"; disk: DiskId; why: string }
   | { class: "conflict"; code: "disk-in-doubt"; disk: DiskId }
   | { class: "conflict"; code: "key-twice"; key: SshKeyId }
@@ -56,7 +57,7 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "point-failed"; point: PointId; why: string }
   | { class: "conflict"; code: "wrong-phase"; phase: Phase; toward?: Phase }
   | { class: "conflict"; code: "devices-do-not-line-up"; device: string }
-  | { class: "conflict"; code: "node-not-drained"; node: NodeName }
+  | { class: "conflict"; code: "node-not-drained"; node: NodeName; disks: DiskId[] }
   | { class: "conflict"; code: "not-arriving"; machine: MachineId }
   | { class: "conflict"; code: "runs-there"; machine: MachineId; on: NodeName }
   | { class: "conflict"; code: "not-heard"; machine: MachineId; on: NodeName }
@@ -71,6 +72,10 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "store-in-use"; store: StoreId }
   | { class: "conflict"; code: "no-init-inside"; machine: MachineId }
   | { class: "invalid"; code: "name-twice"; name: string }
+  /** A join under a node's name longer than a name in DNS may be (253 bytes), refused before anything is proposed. */
+  | { class: "invalid"; code: "node-name-too-long"; length: number; most: number }
+  /** A join of a worker at a host name or an IPv6 address: a worker joins at an IPv4 address, as the packet path to its machines is IPv4. */
+  | { class: "invalid"; code: "worker-not-at-an-ipv4-address"; at: string }
   | { class: "invalid"; code: "rule-not-read"; rule: number; what: "action" | "to" | "protocol" | "ports" }
   | { class: "invalid"; code: "not-given"; field: string }
   | { class: "invalid"; code: "not-a-worker"; node: NodeName }
@@ -103,6 +108,7 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "worker-other-architecture"; worker: NodeName; architecture: Architecture; pinned: Architecture }
   | { class: "unavailable"; code: "no-firmware-there"; architecture: Architecture }
   | { class: "invalid"; code: "gic-v2-processors"; cpus: number }
+  | { class: "invalid"; code: "too-many-processors"; cpus: number }
   | { class: "invalid"; code: "no-interrupt-controller-there"; architecture: Architecture }
   | { class: "invalid"; code: "not-a-vni"; vni: number }
   | { class: "invalid"; code: "not-a-target"; target: string }

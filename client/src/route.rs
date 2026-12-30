@@ -26,6 +26,15 @@ const FIRST_PAUSE: Duration = Duration::from_millis(250);
 /// How long a connection to a leader at an address of its own may take before it is not followed.
 const LEADER_WITHIN: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
+/// How often a connection to a control node is asked whether the node is
+/// still there, and how long its answer may take: a node gone silent is
+/// called no more within about six seconds, and a ping is a few bytes on a
+/// connection that carries calls anyway, never a call's cost. The API as the
+/// outside reaches it is never pinged: what answers there is the operator's
+/// own balancer, which may count pings and end the connection for them, and
+/// there is no other node to move to.
+const PING_EVERY: Duration = Duration::from_secs(3);
+const PING_ANSWER: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 pub struct Route {
@@ -70,6 +79,18 @@ struct Leading {
     leader: Control,
     at: SocketAddr,
     channel: Channel,
+    /// For a leader at an address no follower has: what tells when it stops
+    /// answering, ended with it.
+    _watched: Option<Watched>,
+}
+
+/// A task that ends when what it watches is let go.
+struct Watched(AbortHandle);
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[derive(Clone)]
@@ -301,7 +322,13 @@ impl State {
             .and_then(|(_, node)| node.answering())
     }
 
-    fn lead(&mut self, leader: Control, at: SocketAddr, channel: Channel) {
+    fn lead(
+        &mut self,
+        leader: Control,
+        at: SocketAddr,
+        channel: Channel,
+        watched: Option<Watched>,
+    ) {
         if self
             .leading
             .as_ref()
@@ -313,6 +340,7 @@ impl State {
             leader,
             at,
             channel,
+            _watched: watched,
         });
     }
 }
@@ -348,7 +376,16 @@ fn endpoint(at: SocketAddr) -> Endpoint {
         .path_and_query("/")
         .build()
         .expect("a socket address is an authority");
-    wide(Endpoint::from(uri))
+    pinged(wide(Endpoint::from(uri)))
+}
+
+/// A control node's own endpoint, followed: pinged whether or not a call is
+/// open, so that one gone silent is let go and its calls go to another.
+fn pinged(endpoint: Endpoint) -> Endpoint {
+    endpoint
+        .http2_keep_alive_interval(PING_EVERY)
+        .keep_alive_timeout(PING_ANSWER)
+        .keep_alive_while_idle(true)
 }
 
 pub(crate) fn wide(endpoint: Endpoint) -> Endpoint {
@@ -364,8 +401,12 @@ async fn follow(shared: Arc<Shared>, at: SocketAddr, carry: Carry) {
         match endpoint.connect().await {
             Ok(channel) => {
                 shared.change(|state| state.node(at, Node::Answering(channel.clone())));
-                listen(&shared, channel, carry.clone(), &mut pause).await;
-                shared.change(|state| state.unlead(at));
+                match listen(&shared, channel, carry.clone(), &mut pause).await {
+                    // Its connection broke, or its pings went unanswered: it is called no
+                    // more until it answers again, and is no longer the leader.
+                    Heard::Broken => shared.change(|state| state.node(at, Node::Silent)),
+                    Heard::Told => shared.change(|state| state.unlead(at)),
+                }
             }
             Err(error) => {
                 tracing::debug!(%at, %error, "control node does not answer");
@@ -377,13 +418,34 @@ async fn follow(shared: Arc<Shared>, at: SocketAddr, carry: Carry) {
     }
 }
 
-async fn listen(shared: &Shared, channel: Channel, carry: Carry, pause: &mut Duration) {
-    let mut cluster = ClusterClient::with_interceptor(channel, carry);
+/// Why a node's leadership stream ended: the node said so itself, and is
+/// still there; or its connection broke, its pings unanswered among it.
+enum Heard {
+    Told,
+    Broken,
+}
+
+/// Whether a failure is the connection's, not one the node answered: a
+/// status the node sends carries no error beneath it.
+fn broken(status: &Status) -> Heard {
+    match std::error::Error::source(status) {
+        Some(_) => Heard::Broken,
+        None => Heard::Told,
+    }
+}
+
+async fn listen(
+    shared: &Arc<Shared>,
+    channel: Channel,
+    carry: Carry,
+    pause: &mut Duration,
+) -> Heard {
+    let mut cluster = ClusterClient::with_interceptor(channel, carry.clone());
     let mut leaders = match cluster.leadership(LeadershipRequest {}).await {
         Ok(leaders) => leaders.into_inner(),
         Err(status) => {
             tracing::debug!(%status, "control node does not tell its leader");
-            return;
+            return broken(&status);
         }
     };
     loop {
@@ -392,15 +454,15 @@ async fn listen(shared: &Shared, channel: Channel, carry: Carry, pause: &mut Dur
                 leader: Some(leader),
             })) => {
                 *pause = FIRST_PAUSE;
-                lead(shared, leader).await;
+                lead(shared, leader, &carry).await;
             }
             Ok(Some(LeadershipAnswer { leader: None })) => {
                 tracing::debug!("control node told of a leader without naming it");
             }
-            Ok(None) => return,
+            Ok(None) => return Heard::Told,
             Err(status) => {
                 tracing::debug!(%status, "control node stopped telling its leader");
-                return;
+                return broken(&status);
             }
         }
     }
@@ -409,7 +471,7 @@ async fn listen(shared: &Shared, channel: Channel, carry: Carry, pause: &mut Dur
 /// Follows the leader a control node told of. A leader that is one of the nodes already reached is followed over
 /// that connection; one at another address only once a connection to it has been made: from behind a tunnel or a
 /// proxy the leader's own address may not be reachable, and calls then keep going through the node that answered.
-async fn lead(shared: &Shared, leader: Control) {
+async fn lead(shared: &Arc<Shared>, leader: Control, carry: &Carry) {
     let at = match tokio::net::lookup_host((leader.at.as_str(), api::PORT))
         .await
         .map(|mut found| found.next())
@@ -421,14 +483,49 @@ async fn lead(shared: &Shared, leader: Control) {
         }
     };
     let reached = shared.lock().answering(at);
-    let channel = match reached {
-        Some(channel) => channel,
+    let (channel, watched) = match reached {
+        Some(channel) => (channel, None),
         None => match endpoint(at).connect_timeout(LEADER_WITHIN).connect().await {
-            Ok(channel) => channel,
+            Ok(channel) => {
+                let watched = Watched(
+                    tokio::spawn(watch_leader(
+                        Arc::clone(shared),
+                        at,
+                        channel.clone(),
+                        carry.clone(),
+                    ))
+                    .abort_handle(),
+                );
+                (channel, Some(watched))
+            }
             Err(error) => {
                 return tracing::debug!(%at, %error, "the leader cannot be reached; calls go through the node that told of it");
             }
         },
     };
-    shared.change(|state| state.lead(leader, at, channel));
+    shared.change(|state| state.lead(leader, at, channel, watched));
+}
+
+/// Watches a leader at an address of its own as a follower does: once its
+/// connection ends or its pings go unanswered, it is no longer the leader,
+/// and calls wait for the next as they do while none leads.
+async fn watch_leader(shared: Arc<Shared>, at: SocketAddr, channel: Channel, carry: Carry) {
+    let mut cluster = ClusterClient::with_interceptor(channel, carry);
+    let heard = match cluster.leadership(LeadershipRequest {}).await {
+        Err(status) => broken(&status),
+        Ok(leaders) => {
+            let mut leaders = leaders.into_inner();
+            loop {
+                match leaders.message().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break Heard::Told,
+                    Err(status) => break broken(&status),
+                }
+            }
+        }
+    };
+    if let Heard::Broken = heard {
+        tracing::debug!(%at, "the leader stopped answering");
+        shared.change(|state| state.unlead(at));
+    }
 }

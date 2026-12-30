@@ -94,8 +94,11 @@ class Most:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MostGiven:
     """A limit the caller sets on how far the machine can be grown while it runs, for its processors, its memory or
-    both. It limits only what it names. Memory is added to a running machine in steps of 128 MiB from what it started
-    with, so a limit on memory is kept as the largest size of whole steps that is not more than what was asked."""
+    both. Without it, or for whichever of the two it leaves out, the machine cannot be grown past what it starts with:
+    the room to grow is set aside when the machine's guest first boots, and a machine made from a point carries the
+    room of the machine the point was taken of. So the limit is given when a machine is first made from a disk or an
+    image, and not later. Memory is added to a running machine in steps of 128 MiB from what it started with, so a
+    limit on memory is kept as the largest size of whole steps that is not more than what was asked."""
 
     cpus: int | None = None
     memory: int | None = None
@@ -129,7 +132,7 @@ class BlockDevice:
 
     disk: DiskId | str
     name: str | None = None
-    """None only in what a caller gives add_device, which gives it the next free name."""
+    """None gives it the next free name of its kind: in add_device, and where a machine is made."""
     mount_at: str | None = None
     """Where the disk's file system is mounted inside the machine; only for an oci machine."""
 
@@ -140,7 +143,7 @@ class NetDevice:
 
     network: NetworkId | str
     name: str | None = None
-    """None only in what a caller gives add_device, which gives it the next free name."""
+    """None gives it the next free name of its kind: in add_device, and where a machine is made."""
     address: MachineAddress | str | None = None
     """The address the net has; one that no other net of the network's scope has is picked when none is given. A given
     one is an address of the network's range, or of the range every net's address is picked from when the network has

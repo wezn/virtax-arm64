@@ -239,6 +239,16 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
         last.escapes
     );
     eprintln!(
+        "slots written {} (copies of the newest {}), {} bytes, in {:.1} s: {:.0} slot writes and {:.1} MiB of slots an hour; pushed {:.1} MiB/s",
+        last.slot_writes,
+        last.slot_copies,
+        last.slot_bytes,
+        took.as_secs_f64(),
+        last.slot_writes as f64 * 3600.0 / took.as_secs_f64(),
+        last.slot_bytes as f64 * 3600.0 / took.as_secs_f64() / MIB as f64,
+        last.pushed as f64 / MIB as f64 / took.as_secs_f64(),
+    );
+    eprintln!(
         "the push thread spent {:?} pushing, {:?} on checkpoints, {:?} giving back, {:?} cleaning",
         spent[0], spent[1], spent[2], spent[3]
     );

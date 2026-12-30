@@ -230,3 +230,87 @@ async fn bench_tls_and_pass_throughput() {
     );
     ingress.stop().await;
 }
+
+fn rss_kib(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|value| value.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap()
+}
+
+fn percentiles(mut took: Vec<Duration>) -> (Duration, Duration) {
+    took.sort();
+    (took[took.len() / 2], took[took.len() * 99 / 100])
+}
+
+/// Connections a second through an http host (a handshake and one
+/// request each, 16 at once), the p50 and p99 of a request through an http
+/// and a tls host on a connection kept, and what 5,000 idle connections
+/// take of the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measure, run by hand"]
+async fn bench_connections_requests_and_idle_memory() {
+    let at = address(103);
+    let made = certificate(&["*.example.test"]);
+    let web = echo_http(at, "web").await;
+    let raw = echo_raw(at).await;
+    let state = [
+        host("h", "h.example.test", Mode::Http, "running", web, ""),
+        host("t", "t.example.test", Mode::Tls, "running", raw, ""),
+        certificate_entry(&made),
+    ]
+    .concat();
+    let ingress = Ingress::start(at, &state).await;
+    let pid = ingress.running.id().unwrap();
+    let done = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut tasks = Vec::new();
+    for _ in 0..16 {
+        let done = Arc::clone(&done);
+        tasks.push(tokio::spawn(async move {
+            while Instant::now() < until {
+                let mut send = http(tls(at, "h.example.test", &[b"http/1.1"]).await.unwrap()).await;
+                let (status, _) = get(&mut send, "h.example.test", "/").await;
+                assert_eq!(status, StatusCode::OK);
+                done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let per_second = done.load(std::sync::atomic::Ordering::Relaxed) as f64 / 5.0;
+    let mut send = http(tls(at, "h.example.test", &[b"http/1.1"]).await.unwrap()).await;
+    let mut through_http = Vec::with_capacity(2000);
+    for _ in 0..2000 {
+        let started = Instant::now();
+        let (status, _) = get(&mut send, "h.example.test", "/").await;
+        assert_eq!(status, StatusCode::OK);
+        through_http.push(started.elapsed());
+    }
+    let mut stream = tls(at, "t.example.test", &[]).await.unwrap();
+    let mut through_tls = Vec::with_capacity(2000);
+    let mut back = [0u8; 64];
+    for _ in 0..2000 {
+        let started = Instant::now();
+        stream.write_all(&[7u8; 64]).await.unwrap();
+        stream.read_exact(&mut back).await.unwrap();
+        through_tls.push(started.elapsed());
+    }
+    let before = rss_kib(pid);
+    let mut idle = Vec::with_capacity(5000);
+    for _ in 0..5000 {
+        idle.push(TcpStream::connect((at, 80)).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let each = (rss_kib(pid) - before) * 1024 / 5000;
+    drop(idle);
+    let (http_50, http_99) = percentiles(through_http);
+    let (tls_50, tls_99) = percentiles(through_tls);
+    println!(
+        "BENCH connections_per_second={per_second:.0} http_request p50={http_50:?} p99={http_99:?} tls_request p50={tls_50:?} p99={tls_99:?} idle_on_80={each} B each"
+    );
+    ingress.stop().await;
+}

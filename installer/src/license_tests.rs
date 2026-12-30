@@ -17,7 +17,15 @@ async fn dry_run(license: &str) -> anyhow::Result<()> {
     let directory = tempfile::tempdir().expect("a directory");
     let cluster = directory.path().join("cluster.toml");
     std::fs::write(&cluster, EXAMPLE).expect("written");
-    crate::up::run(&cluster, None, true, Duration::from_secs(1), Some(license)).await
+    crate::up::run(
+        &cluster,
+        None,
+        true,
+        Duration::from_secs(1),
+        Some(license),
+        &[],
+    )
+    .await
 }
 
 #[tokio::test]
