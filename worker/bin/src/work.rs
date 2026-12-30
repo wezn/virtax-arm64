@@ -9204,19 +9204,31 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
-    /// Orders `layer` saved to the pool, unless a save of it is under way:
-    /// ordered and not answered, or saved already. One the storage server
-    /// failed, or that a storage server started again before it answered,
-    /// is ordered again. The layer stays among those being saved meanwhile,
-    /// kept here until the pool has it.
+    /// Orders `layer` saved to the pool, unless a save of it is under way
+    /// (see [`save_under_way`]). One the storage server failed, or that a
+    /// storage server started again before it answered, is ordered again;
+    /// so is one this worker saved before whose places the cluster has
+    /// freed since. The layer stays among those being saved meanwhile, kept
+    /// here until the pool has it.
     fn order_save(&self, layer: &MemoryLayerName) {
         let first = lock(&self.saving).insert(layer.clone());
         let heard = &self.parts.link.heard;
-        let under_way = !first
-            && (heard.read(|heard| heard.saved.contains(layer))
-                || !heard
-                    .unanswered(&|order| matches!(order, Order::Save(saved) if saved == layer))
-                    .is_empty());
+        let under_way = save_under_way(
+            first,
+            !heard
+                .unanswered(&|order| matches!(order, Order::Save(saved) if saved == layer))
+                .is_empty(),
+            heard.read(|heard| heard.saved.contains(layer)),
+            self.parts
+                .cluster
+                .state()
+                .memory
+                .get(layer)
+                .is_some_and(|found| found.whole),
+            self.parts
+                .cluster
+                .own_report_pending(&crate::state::AnyLayer::Memory(layer.clone())),
+        );
         if !under_way {
             self.parts.link.order(Order::Save(layer.clone()));
         }
@@ -9238,6 +9250,18 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 )
                 .is_empty()
     }
+}
+
+/// Whether a save of a layer is under way, so that it is not ordered again:
+/// not when it is first asked of this worker (`first`); else when a save of
+/// it is ordered and not answered (`unanswered`), or when the storage server
+/// said it saved it (`saved`) and the cluster has it whole or this worker's
+/// report that it is whole is still on its way (`pending`). A layer saved
+/// before whose places the cluster has freed since (no longer `whole`, and
+/// no report of it pending) is saved again: no point waits for a layer
+/// nothing takes to the pool.
+fn save_under_way(first: bool, unanswered: bool, saved: bool, whole: bool, pending: bool) -> bool {
+    !first && (unanswered || (saved && (whole || pending)))
 }
 
 impl<C: Cluster, P: Processes> Hand<C, P> {

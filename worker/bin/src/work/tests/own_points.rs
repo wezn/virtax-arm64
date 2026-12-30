@@ -531,3 +531,127 @@ async fn a_machine_carried_on_from_a_point_takes_nothing_from_the_machine_it_was
     );
     bench.end().await;
 }
+
+/// A layer this worker saved for a point, whose places the cluster frees
+/// once the point is removed (`pool::release`: not whole, still listed
+/// here), is saved again when a new point names it: the new point gets
+/// ready.
+#[tokio::test]
+async fn a_layer_saved_before_and_freed_since_is_saved_again_for_a_new_point() {
+    let bench = Bench::new().await;
+    bench.create("m-again", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-again", Phase::Running)).await;
+    let first = captured(&bench, "m-again", "p-first").await;
+    removed(&bench, "p-first");
+    bench
+        .local
+        .change(|state| {
+            for layer in &first {
+                if let Some(found) = state.memory.get_mut(layer) {
+                    found.whole = false;
+                    found.segments.clear();
+                }
+            }
+        })
+        .expect("the places are freed");
+    want(
+        &bench.local,
+        Want::Capture {
+            machine: "m-again".into(),
+            point: "p-next".into(),
+        },
+    )
+    .await;
+    want(
+        &bench.local,
+        Want::Wait {
+            on: Awaited::Ready {
+                point: "p-next".into(),
+            },
+            seconds: 20,
+        },
+    )
+    .await;
+    let next: Vec<MemoryLayerName> = bench.local.state().points[&PointId::from("p-next")]
+        .memory()
+        .cloned()
+        .collect();
+    assert!(
+        first.iter().any(|layer| next.contains(layer)),
+        "the new point names a layer saved before: {first:?} {next:?}"
+    );
+    bench.end().await;
+}
+
+/// When a save of a layer is taken for under way, and not ordered again:
+/// never while this worker's report that it saved it is on its way to the
+/// cluster, so that a layer is not saved twice for one point; always ordered
+/// again once the cluster has freed what this worker saved before.
+#[test]
+fn a_save_is_under_way_while_its_report_is_on_its_way_and_not_once_its_places_are_freed() {
+    use super::super::save_under_way;
+    // (first, unanswered, saved, whole, pending) → under way
+    for (first, unanswered, saved, whole, pending, under_way, case) in [
+        (true, false, false, false, false, false, "asked first"),
+        (
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            "asked first, heard saved before",
+        ),
+        (
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            "ordered, not answered",
+        ),
+        (
+            false,
+            false,
+            true,
+            true,
+            false,
+            true,
+            "saved and whole in the cluster",
+        ),
+        (
+            false,
+            false,
+            true,
+            false,
+            true,
+            true,
+            "saved, its report on its way",
+        ),
+        (
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            "saved, its places freed since",
+        ),
+        (
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            "failed, or cut by a restart",
+        ),
+    ] {
+        assert_eq!(
+            save_under_way(first, unanswered, saved, whole, pending),
+            under_way,
+            "{case}"
+        );
+    }
+}

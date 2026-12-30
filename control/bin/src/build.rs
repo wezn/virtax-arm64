@@ -424,6 +424,7 @@ pub async fn raise(api: Api, stop: CancellationToken) {
     let mut said: BTreeMap<String, Instant> = BTreeMap::new();
     let mut said_phantoms: BTreeMap<String, Instant> = BTreeMap::new();
     let mut said_borrowed: BTreeMap<String, Instant> = BTreeMap::new();
+    let mut said_running: BTreeMap<String, Instant> = BTreeMap::new();
     let mut walked_borrowed: Option<(virtax_cluster::Position, Instant)> = None;
     loop {
         tokio::select! {
@@ -472,11 +473,17 @@ pub async fn raise(api: Api, stop: CancellationToken) {
                         &crate::borrowed::borrowed(&state),
                         Instant::now(),
                     );
+                    crate::borrowed::say_running(
+                        &mut said_running,
+                        &crate::borrowed::running_over(&state),
+                        Instant::now(),
+                    );
                     walked_borrowed = Some((at, Instant::now()));
                 }
             }
             false => {
                 said_borrowed.clear();
+                said_running.clear();
                 walked_borrowed = None;
             }
         }
