@@ -110,6 +110,7 @@ class Server(unittest.TestCase):
         return self.reply(sock, seq, expected)
 
     def test_startup_and_cleanup(self):
+        self.refused("--defer-context", "--defer-context")
         self.refused("--pool", "0")
         self.refused("--limit-mib", "0")
         self.refused("--restore", "missing")
@@ -133,6 +134,7 @@ class Server(unittest.TestCase):
             self.control(b"?", ok=False)
             stats = self.control()
             self.assertTrue(stats["name"])
+            self.assertIs(stats["cuda_context"], True)
             self.assertEqual(stats["limit_bytes"], 8 << 30)
             for field in ("allocated_bytes", "mapped_bytes", "shared_bytes", "cow_bytes",
                           "imported_bytes", "launches", "sessions"):
@@ -143,6 +145,45 @@ class Server(unittest.TestCase):
             self.point.rmdir()
             self.control(b"S")
             self.assertEqual(self.point.stat().st_mode & 0o777, 0o600)
+
+    def test_display_context_only_on_open_or_nonempty_restore(self):
+        with self.running("--defer-context", "--limit-mib", "4"), self.connect() as sock:
+            self.assertIs(self.control()["cuda_context"], False)
+            self.call(sock, 1, 2, OPEN, expected=INVALID)
+            self.call(sock, 1, 1, OPEN, b"bad", expected=INVALID)
+            self.call(sock, 1, 0, CLOSE)
+            self.control(b"S")
+            self.assertIs(self.control()["cuda_context"], False)
+        empty = self.point.read_bytes()
+        self.point.write_bytes(empty[:-1])
+        self.refused("--defer-context", "--restore", "gpu.save")
+        self.point.write_bytes(empty)
+        with self.running("--restore", "gpu.save", "--defer-context"), self.connect() as sock:
+            self.assertIs(self.control()["cuda_context"], False)
+            self.control(b"S")
+            self.assertEqual(self.point.read_bytes(), empty)
+            self.call(sock, 1, 1, OPEN)
+            self.assertIs(self.control()["cuda_context"], True)
+            self.control(b"S")
+        # Even an open session with zero allocations has replay state.
+        with self.running("--defer-context", "--restore", "gpu.save"), self.connect() as sock:
+            stats = self.control()
+            self.assertIs(stats["cuda_context"], True)
+            self.assertEqual(stats["sessions"], 1)
+            self.assertEqual(stats["limit_bytes"], 4 * MIB)
+            self.call(sock, 1, 1, OPEN)
+            ptr = self.call(sock, 1, 2, NEW, words(16))
+            self.call(sock, 1, 3, UPLOAD, ptr + b"live")
+            self.control(b"S")
+        with self.running("--defer-context", "--restore", "gpu.save"), self.connect() as sock:
+            self.assertIs(self.control()["cuda_context"], True)
+            self.assertEqual(self.call(sock, 1, 4, DOWNLOAD, ptr + words(4)), b"live")
+            self.call(sock, 1, 5, FREE, ptr)
+            self.call(sock, 1, 6, CLOSE)
+            self.control(b"S")
+        with self.running("--restore", "gpu.save", "--defer-context"):
+            self.assertIs(self.control()["cuda_context"], False)
+            self.assertEqual(self.control()["sessions"], 0)
 
     def test_framing_and_session_lifetime(self):
         with self.running(), self.connect() as sock:

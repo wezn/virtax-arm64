@@ -203,7 +203,9 @@ class Gateway:
         backend = None
         if self.pages is not None:
             backend = self.vgpu.Backend(self.pages)
-            env["VIRTAX_GPU_SOCKET"] = await backend.start(self.home, directory, self.gpu_limit)
+            env["VIRTAX_GPU_SOCKET"] = await backend.start(
+                self.home, directory, self.gpu_limit, defer_context=self.display
+            )
         try:
             with (directory / "vmm.log").open("wb") as log:
                 child = await asyncio.create_subprocess_exec(

@@ -23,11 +23,17 @@ struct Options {
   int pool = -1;
   const char *restore = nullptr;
   u64 limit = DefaultLimit;
+  bool deferContext = false;
 
   Options(int argc, char **argv) {
     bool hasLimit = false;
     for (int i = 1; i < argc; ++i) {
       std::string_view option(argv[i]);
+      if (option == "--defer-context") {
+        valid(!deferContext, "duplicate GPU context option");
+        deferContext = true;
+        continue;
+      }
       valid(++i < argc, "missing GPU option argument");
       if (option == "--pool" && pool == -1) {
         pool = number(argv[i], INT_MAX);
@@ -46,7 +52,8 @@ struct Options {
         valid(limit > 0, "empty GPU quota");
         hasLimit = true;
       } else {
-        throw std::invalid_argument("usage: virtax-gpud [--pool FD] [--restore PATH] [--limit-mib N]");
+        throw std::invalid_argument(
+            "usage: virtax-gpud [--pool FD] [--restore PATH] [--limit-mib N] [--defer-context]");
       }
     }
   }
@@ -94,7 +101,7 @@ bool fatal(CUresult code) {
 
 struct Device {
   CUdevice device;
-  CUcontext context;
+  CUcontext context = nullptr;
   char name[256]{};
   CUresult failure = CUDA_SUCCESS;
 
@@ -102,17 +109,32 @@ struct Device {
     check(cuInit(0));
     check(cuDeviceGet(&device, 0));
     check(cuDeviceGetName(name, sizeof(name), device));
-    check(cuDevicePrimaryCtxRetain(&context, device));
   }
   ~Device() {
-    cuCtxSetCurrent(nullptr);
-    cuDevicePrimaryCtxRelease(device);
+    if (context) {
+      cuCtxSetCurrent(nullptr);
+      cuDevicePrimaryCtxRelease(device);
+    }
+  }
+
+  // VirGL has its own rendering process. A display-only machine can report
+  // stats and checkpoint an empty session table without a CUDA context.
+  template <class Fn> void inspect(Fn fn) {
+    if (context)
+      run(fn);
+    else
+      fn();
   }
 
   // Even a failed operation may have queued work. A poisoned primary
   // context invalidates all sessions, so never capture or reuse it.
   template <class Fn> void run(Fn fn) {
     check(failure);
+    if (!context) {
+      CUcontext acquired;
+      check(cuDevicePrimaryCtxRetain(&acquired, device));
+      context = acquired;
+    }
     check(failure = cuCtxSetCurrent(context));
     try {
       fn();
@@ -183,13 +205,14 @@ struct Backend {
 
   Backend(int dir, const Options &args)
       : directory(dir), pool(args.pool), limit(args.limit) {
-    gpu.run([&] {
-      if (args.restore)
-        restore(args.restore);
-    });
+    if (!args.deferContext)
+      gpu.run([] {});
+    if (args.restore)
+      restore(args.restore);
   }
   ~Backend() {
-    cuCtxSetCurrent(gpu.context);
+    if (gpu.context)
+      cuCtxSetCurrent(gpu.context);
     sessions = {};
   }
 
@@ -228,6 +251,7 @@ struct Backend {
     auto m = totals();
     std::ostringstream json;
     json << R"({"ok":true,"name":)" << quotedJson(gpu.name)
+         << R"(,"cuda_context":)" << (gpu.context ? "true" : "false")
          << R"(,"allocated_bytes":)" << m.allocated << R"(,"mapped_bytes":)" << m.mapped
          << R"(,"limit_bytes":)" << limit << R"(,"shared_bytes":)" << m.shared
          << R"(,"cow_bytes":)" << m.cow << R"(,"imported_bytes":)" << m.imported
@@ -241,16 +265,22 @@ struct Backend {
     limit = in.get(limit);
     valid(limit && limit % MiB == 0, "invalid saved GPU quota");
     launches = in.get();
-    for (u64 n = in.get(MaxSessions); n; --n) {
-      u32 slot = in.get(MaxSessions - 1);
-      u64 id = in.get();
-      valid(id && !sessions[slot] && find(id) == MaxSessions, "invalid GPU session");
-      auto &s = sessions[slot];
-      s = std::make_unique<Session>(id, slot, pool, limit);
-      s->last.restore(in);
-      s->compute.restore(in);
-      valid(fits(), "GPU point exceeds VM quota");
-      s->gl.restore(in);
+    // Any saved session, including one with no mapped pages, must be fully
+    // restored and synchronized before the keeper receives READY.
+    if (u64 n = in.get(MaxSessions)) {
+      gpu.run([&] {
+        for (; n; --n) {
+          u32 slot = in.get(MaxSessions - 1);
+          u64 id = in.get();
+          valid(id && !sessions[slot] && find(id) == MaxSessions, "invalid GPU session");
+          auto &s = sessions[slot];
+          s = std::make_unique<Session>(id, slot, pool, limit);
+          s->last.restore(in);
+          s->compute.restore(in);
+          valid(fits(), "GPU point exceeds VM quota");
+          s->gl.restore(in);
+        }
+      });
     }
     in.end();
   }
@@ -261,7 +291,7 @@ struct Backend {
     valid(temp.n >= 0, "cannot create GPU point");
     try {
       Out out(path);
-      gpu.run([&] {
+      gpu.inspect([&] {
         valid(fits(), "GPU quota exceeded");
         out.put(PointVersion);
         out.put(limit);
@@ -297,7 +327,7 @@ struct Backend {
       }
       valid(command == 'I', "unknown GPU control command");
       std::string json;
-      gpu.run([&] { json = stats(); });
+      gpu.inspect([&] { json = stats(); });
       return json;
     } catch (CUresult e) {
       error = cudaError(e);
