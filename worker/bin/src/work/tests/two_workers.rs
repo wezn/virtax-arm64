@@ -3954,6 +3954,16 @@ async fn the_points_a_worker_of_0_1_24_kept_untaken_are_failed_by_their_names_af
         ))
         .await
         .expect("the capture is asked");
+    // The old worker could only have saved a point it had already seen.
+    // Agreement on the control node can precede the worker's local view.
+    let point = PointId::from("pnt-kept-untaken");
+    tokio::time::timeout(PATIENCE, async {
+        while !bench.sides[0].real.state().points.contains_key(&point) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("worker-0 sees the capture before writing its 0.1.24 record");
     // As 0.1.24 (17d82d22) writes it: `serde_json::to_vec` of the names.
     std::fs::write(
         bench.sides[0].directory.join("untaken.json"),
