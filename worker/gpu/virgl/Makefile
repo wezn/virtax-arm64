@@ -93,3 +93,13 @@ test-piglit: piglit-deps $(BUILD)/tests/bridge all
 
 clean:
 	rm -rf $(BUILD)
+
+# Private Venus development tools. Never linked into the default OpenGL helper.
+VENUS = $(BUILD)/venus-lab
+.PHONY: venus-deps venus-info
+venus-deps: $(VENUS)/.ready
+$(VENUS)/.ready: venus/build.sh
+	bash $< $(VENUS)
+	touch $@
+venus-info: venus-deps
+	bash venus/run.sh $(VENUS) $(VENUS)/usr/bin/vulkaninfo --summary
