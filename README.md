@@ -1,3 +1,23 @@
+# Virtax GPU on ARM64
+
+**Fork a running VM with its GPU state.** This [independent fork](https://github.com/wezn/virtax-arm64) of [Boxd’s Virtax](https://github.com/boxd-sh/virtax) adds a local KVM worker, CUDA guest libraries and a virtual graphics device. Pause a simulation, try several inputs in parallel and keep the original intact.
+
+[Run the demo](worker/gpu/README.md#run-the-demo) · [GPU architecture](worker/gpu/README.md#how-it-works) · [Install the worker](worker/local/README.md#build-from-the-fork) · [Maintain the fork](worker/gpu/MAINTAINING.md)
+
+| Snapshot · frame 73 | Bloom · frame 373 | Storm · frame 373 | Collapse · frame 373 |
+|:---:|:---:|:---:|:---:|
+| ![A glowing seed suspended over water](.github/assets/gpu/source.png) | ![Pink crystals grow around a flower](.github/assets/gpu/bloom.png) | ![Lightning strikes the surface](.github/assets/gpu/storm.png) | ![A black hole draws in the pillars](.github/assets/gpu/collapse.png) |
+
+The [virtual monitor test](worker/gpu/tests/display.md) captured these frames on an NVIDIA GB10. Each clone inherited the same water, light trails and 40,960 particles. After 300 more frames, every pixel matched a separate uninterrupted run with the same commands.
+
+- **CUDA** shares device memory between branches and copies pages on write. [See which operations are supported](worker/gpu/BUILD.md) and [test a live fork](worker/gpu/tests/fork.md).
+- **OpenGL** uses the guest’s own Mesa driver through virtio-gpu and VirGL. [See what a checkpoint preserves](worker/gpu/virgl/README.md#checkpoints).
+- **Vulkan** runs in [experimental Venus guests](worker/gpu/virgl/README.md#disposable-vm-test). These guests support live rendering only.
+
+**Trusted guests only.** GPU workloads reach the host driver. Use a dedicated development machine. The [Virtax license](LICENSE) applies. The platform overview and standard installation below come from upstream. For the GPU build, use the [ARM64 instructions](worker/gpu/README.md).
+
+---
+
 ![Virtax](.github/assets/virtax-logo-light.png#gh-light-mode-only)
 ![Virtax](.github/assets/virtax-logo-dark.png#gh-dark-mode-only)
 
@@ -21,16 +41,6 @@
 </p>
 
 <br>
-
-## ARM64 GPU fork
-
-This fork adds a local ARM64 worker that can snapshot a running VM with CUDA and OpenGL state. Resume several copies from the same point, give each different inputs, and inspect their results in the console. **Use trusted guests only.** They submit native work to the host GPU.
-
-Start with the [GPU worker and virtual monitor](worker/local/README.md#native-gpu-profile-for-trusted-guests) and [guest libraries](worker/gpu/BUILD.md). The CUDA libraries implement a subset of the NVIDIA APIs. For desktop OpenGL, guests use Mesa with a virtual PCI graphics device.
-
-* [One seed, three fates](worker/gpu/tests/display.md) branches a scene with water and particles on the GPU.
-* [CUDA fork test](worker/gpu/tests/fork.md) checks each branch against an uninterrupted run and transfers a snapshot between workers.
-* [PyTorch example](worker/gpu/tests/torch.md) forks between the forward and backward passes.
 
 ## Why
 
