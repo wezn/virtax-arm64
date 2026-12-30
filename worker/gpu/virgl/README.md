@@ -241,8 +241,8 @@ make -C worker/gpu/virgl test-venus
 ```
 
 The first build downloads and extracts Ubuntu packages and a checksum-pinned
-virglrenderer 1.0.0 source archive under `.build/venus-lab`. It compiles a
-private render server with two build jobs. Neither target installs files or
+virglrenderer 1.3.0 source archive under `.build/venus-lab`. It compiles a
+matching private proxy, vtest client endpoint and render server with two jobs. Neither target installs files or
 changes the default helper. Each invocation starts its own temporary server.
 The test deliberately rejects native Vulkan, software rendering and non-NVIDIA
 devices. It renders an RGBA8 coordinate pattern into a 64 × 64 image. A second
@@ -253,8 +253,9 @@ zero when the expected red channel is deliberately wrong.
 ### Current limits
 
 - With driver 580.173.02 on GB10, the packaged server loaded the NVIDIA driver
-  before forking and device creation in the child failed. The private build
-  defers that load to the child. Mesa 25.2.8 reported Vulkan 1.2 via Venus.
+  before forking and device creation in the child failed. The private 1.3.0
+  build uses the upstream `-Dvulkan-preload=false` option. The host vtest
+  client using Ubuntu’s Mesa 25.2.8 reported Vulkan 1.2 via Venus.
 - The vtest server rejected opaque file descriptors for mapped feedback buffers.
   The client disables Mesa fence and query feedback for these tests. It still
   submits real GPU work, waits on a fence and reads the query results.
