@@ -6,12 +6,14 @@ umask 077
 here=$(dirname "$(realpath "$0")")
 cd "$here/../.."
 usage() {
-    echo "Usage: worker/local/install [--gpu [--virgl]] [--prebuilt]"
+    echo "Usage: worker/local/install [--gpu [--virgl]] [--prebuilt] [--stage-only]"
     echo "  --gpu       Install the separate vx-gpu profile with native CUDA support."
     echo "              Use --vgpu networks for trusted guest code only."
     echo "  --virgl     Also install the VirGL helper and guest graphics driver."
     echo "              Networks opt in with --vgpu --virgl."
     echo "  --prebuilt  Use the existing worker, guest, client and console build."
+    echo "  --stage-only  Prepare a fresh test profile under target/ and print its path."
+    echo "                Leave the installed worker, service and CLI untouched."
 }
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
     usage
@@ -22,6 +24,7 @@ service=virtax-local
 command=vx-local
 virgl=
 prebuilt=
+stage_only=
 for option in "$@"; do
     case "$option" in
         --gpu)
@@ -31,6 +34,7 @@ for option in "$@"; do
             ;;
         --virgl) virgl=--virgl ;;
         --prebuilt) prebuilt=1 ;;
+        --stage-only) stage_only=1 ;;
         *) usage >&2; exit 2 ;;
     esac
 done
@@ -50,29 +54,38 @@ fail() { echo "$*" >&2; exit 1; }
 [[ -c /dev/kvm && -c /dev/net/tun && -c /dev/vhost-net ]] || fail "KVM, TUN/TAP and vhost-net are required."
 [[ -d /sys/module/kvm ]] || fail "KVM is not ready."
 getent group kvm >/dev/null || fail "The kvm group is missing."
-[[ ! -L "$home" && ! -L "$unit" ]] || fail "Refusing to install through a symlink."
-if [[ -e "$home" ]]; then
-    [[ -f "$home/.installed-by-virtax-local" && -O "$home" ]] || fail "The target directory already exists and belongs to another installation."
-fi
-if [[ -e "$unit" ]]; then
-    grep -qF "ExecStart=%h/infrastructure/$profile/bin/virtax-worker local " "$unit" || fail "A different $service service already exists."
-fi
-if [[ -e "$link" || -L "$link" ]]; then
-    [[ -L "$link" && $(readlink "$link") == "$bin/$command" ]] || fail "The $command command already exists elsewhere."
-fi
-if systemctl --user is-active --quiet "$service"; then
-    fail "Stop the local service before upgrading. Stop or snapshot running guests first."
+if [[ -n $stage_only ]]; then
+    # Only the finished profile path goes to stdout, even when a build is needed.
+    exec 3>&1 1>&2
+else
+    [[ ! -L "$home" && ! -L "$unit" ]] || fail "Refusing to install through a symlink."
+    if [[ -e "$home" ]]; then
+        [[ -f "$home/.installed-by-virtax-local" && -O "$home" ]] || fail "The target directory already exists and belongs to another installation."
+    fi
+    if [[ -e "$unit" ]]; then
+        grep -qF "ExecStart=%h/infrastructure/$profile/bin/virtax-worker local " "$unit" || fail "A different $service service already exists."
+    fi
+    if [[ -e "$link" || -L "$link" ]]; then
+        [[ -L "$link" && $(readlink "$link") == "$bin/$command" ]] || fail "The $command command already exists elsewhere."
+    fi
+    if systemctl --user is-active --quiet "$service"; then
+        fail "Stop the local service before upgrading. Stop or snapshot running guests first."
+    fi
 fi
 if [[ -z $prebuilt ]]; then "$here/build"; fi
 [[ -s "$spa/local.html" && -d "$spa/assets" ]] || fail "Build the ARM64 console first."
 kernel=/boot/vmlinuz-$(uname -r)
 sudo -n test -r "$kernel" || fail "Noninteractive sudo is required to read the installed kernel and start isolated networks."
-mkdir -p "$home" "$unit_dir" "$HOME/.local/bin"
-chmod 700 "$home"
-touch "$home/.installed-by-virtax-local"
-exec 9>"$home/worker.lock"
-flock -n 9 || fail "The local worker is still active."
-stage=$(mktemp -d "$home/.install.XXXXXX")
+if [[ -n $stage_only ]]; then
+    stage=$(mktemp -d "$PWD/target/virtax-profile.XXXXXXXX")
+else
+    mkdir -p "$home" "$unit_dir" "$HOME/.local/bin"
+    chmod 700 "$home"
+    touch "$home/.installed-by-virtax-local"
+    exec 9>"$home/worker.lock"
+    flock -n 9 || fail "The local worker is still active."
+    stage=$(mktemp -d "$home/.install.XXXXXX")
+fi
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/bin" "$stage/guest" "$stage/console"
 for name in virtax-vmm virtax-worker vx; do
@@ -114,6 +127,11 @@ if [[ -n $virgl ]]; then uname -r > "$stage/guest/virgl"; fi
 uname -r > "$stage/guest/version"
 cp -r "$spa/assets" "$stage/console/"
 cp "$spa/local.html" "$stage/console/index.html"
+if [[ -n $stage_only ]]; then
+    printf '%s\n' "$stage" >&3
+    trap - EXIT
+    exit 0
+fi
 for area in bin guest console; do
     if [[ -d "$home/$area" ]]; then mv "$home/$area" "$stage/previous-$area"; fi
     mv "$stage/$area" "$home/$area"

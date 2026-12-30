@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Exercise the checkout in temporary workers without installing a service.
+set -euo pipefail
+umask 077
+cd "$(dirname "$(realpath "$0")")/../.."
+
+usage() {
+    echo "Usage: worker/local/check-gpu [--prebuilt] [--venus]"
+    echo "  Build and test CUDA forks and virtual displays on an ARM64 GB10 host."
+    echo "  --prebuilt  Reuse the worker/local/build output."
+    echo "  --venus     Also test two live Vulkan guests. Requires the Venus build tools."
+    echo "  See worker/gpu/README.md for host requirements and test outputs."
+}
+
+options=()
+venus=
+for option in "$@"; do
+    case "$option" in
+        -h|--help) usage; exit 0 ;;
+        --prebuilt) options+=(--prebuilt) ;;
+        --venus) venus=1 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+if ! python3 -c 'from PIL import Image' 2>/dev/null; then
+    echo "Install Pillow for python3 (python3-pil on Ubuntu) to check display pixels." >&2
+    exit 1
+fi
+
+profile=$(worker/local/install --gpu --virgl --stage-only "${options[@]}")
+# Only remove a fresh profile made by this checkout's installer.
+[[ $profile == "$PWD"/target/virtax-profile.???????? && -d $profile && ! -L $profile ]] || {
+    echo "Unexpected test profile path. Check worker/local/install." >&2
+    exit 1
+}
+trap 'rm -rf -- "$profile"' EXIT
+out=$(mktemp -d "$PWD/target/gpu-check.XXXXXXXX")
+echo "Writing test results to $out"
+python3 -B worker/local/smoke --home "$profile" --control-only
+python3 -B worker/gpu/tests/display_vm.py --home "$profile" --pictures "$out/display"
+python3 -B worker/gpu/tests/fork_vm.py --home "$profile" --live --transfer --json "$out/cuda.json"
+if [[ -n $venus ]]; then
+    make -C worker/gpu/virgl venus-guest
+    python3 -B worker/gpu/tests/venus_vm.py --home "$profile" --vmm "$profile/bin/virtax-vmm" \
+        --hostmem-mib 2048 --check-sharing
+fi
+echo "GPU checks passed. Open $out/display to see the branches."

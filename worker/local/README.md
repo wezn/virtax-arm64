@@ -261,6 +261,17 @@ Run as an ordinary account with existing noninteractive sudo access. The install
 
 ## Verify and update
 
+To test changes before updating an installed worker, use the [GPU checks](../gpu/README.md#run-the-demo) on a compatible host. `worker/local/check-gpu` builds this checkout, stages the binaries and boots private test VMs. Add `--prebuilt` after `worker/local/build` to reuse its output.
+
+For a single test, `--stage-only` prints the path of a fresh profile under `target/`. Build logs go to standard error. This option still reads the kernel and needs the usual host tools, but leaves the installed profiles, command links and systemd units alone.
+
+```sh
+profile=$(worker/local/install --gpu --virgl --prebuilt --stage-only)
+worker/local/smoke --home "$profile" --control-only
+```
+
+Keep the profile while using it with `--home`. Once the tests exit, the printed directory can be removed. The combined GPU checks handle this cleanup for you.
+
 `worker/local/smoke` runs the installed worker in a temporary catalog on a separate loopback port. Use `--control-only` to check authentication, private socket access, disk and network operations without launching a VM or network namespace. The full test downloads Alpine and checks disk persistence, file transfers, live and paused captures, isolated network clones, CPU timers and guest time. The worker running on port 7412 can stay up during this test. To test the GPU profile's worker add `--home "$HOME/infrastructure/virtax-gpu"`. The smoke test's `--gpu` switch exercises the matrix gateway.
 
 Add `--writes` to capture a machine while it repeatedly writes a file to the data disk and its SHA-256 digest to the boot disk. The test checks that the restored process keeps writing, then pauses the writer in the clone and checks the digest. Use `--cpus 1` through `--cpus 8` to check another CPU count. Optional switches exercise outbound HTTPS and the GPU. To check the dashboard, install Playwright and Chromium in your test environment and add `--console`. Set `VIRTAX_TEST_CHROMIUM` to a Chromium executable to use a specific local browser.
