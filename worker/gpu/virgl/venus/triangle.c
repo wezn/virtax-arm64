@@ -1,7 +1,8 @@
-// Offscreen rasterization without CPU-mapped memory or a display server.
+// Offscreen rasterization. The optional mapped-buffer check is for a VM, not vtest.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <vulkan/vulkan.h>
 #include "vert.h"
 #include "frag.h"
@@ -31,7 +32,81 @@ static VkShaderModule shader(VkDevice dev, const uint32_t *code, size_t size) {
     return module;
 }
 
-int main(void) {
+enum { MiB = 1024 * 1024, Chunk = 64 * MiB, MaxPairs = 9 };
+
+// Keep both sides mapped at the same time. GPU-local images alone do not
+// exercise the host-visible PCI BAR or the lifetime of multiple KVM slots.
+static void mapped_copy(VkDevice dev, const VkPhysicalDeviceMemoryProperties *memory,
+                        VkCommandBuffer cmd, VkQueue queue, VkFence fence, unsigned pairs) {
+    VkBuffer buffers[2 * MaxPairs];
+    VkDeviceMemory allocations[2 * MaxPairs];
+    uint32_t *words[2 * MaxPairs];
+    VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                               .size = Chunk,
+                               .usage =
+                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VkMemoryPropertyFlags flags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    REQUIRE(pairs && pairs <= MaxPairs);
+    for (unsigned i = 0; i < 2 * pairs; ++i) {
+        CHECK(vkCreateBuffer(dev, &info, NULL, &buffers[i]));
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(dev, buffers[i], &req);
+        uint32_t type = UINT32_MAX;
+        for (uint32_t t = 0; t < memory->memoryTypeCount; ++t) {
+            VkMemoryPropertyFlags properties = memory->memoryTypes[t].propertyFlags;
+            if ((req.memoryTypeBits & (1u << t)) && (properties & flags) == flags) {
+                type = t;
+                if (properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+                    break;
+            }
+        }
+        REQUIRE(type != UINT32_MAX && req.size == Chunk);
+        VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                      .allocationSize = req.size,
+                                      .memoryTypeIndex = type};
+        CHECK(vkAllocateMemory(dev, &alloc, NULL, &allocations[i]));
+        CHECK(vkBindBufferMemory(dev, buffers[i], allocations[i], 0));
+        void *mapped;
+        CHECK(vkMapMemory(dev, allocations[i], 0, Chunk, 0, &mapped));
+        words[i] = mapped;
+        for (unsigned j = 0; j < Chunk / sizeof(uint32_t); ++j)
+            words[i][j] = i < pairs ? ((i + 1) << 24) | j : 0;
+    }
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    CHECK(vkBeginCommandBuffer(cmd, &begin));
+    VkBufferCopy range = {.size = Chunk};
+    for (unsigned i = 0; i < pairs; ++i)
+        vkCmdCopyBuffer(cmd, buffers[i], buffers[i + pairs], 1, &range);
+    VkMemoryBarrier host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                            .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host,
+                         0, NULL, 0, NULL);
+    CHECK(vkEndCommandBuffer(cmd));
+    VkSubmitInfo submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+    CHECK(vkQueueSubmit(queue, 1, &submit, fence));
+    CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ULL));
+    for (unsigned i = 0; i < 2 * pairs; ++i) {
+        const unsigned tag = (i % pairs + 1) << 24;
+        for (unsigned j = 0; j < Chunk / sizeof(uint32_t); ++j)
+            REQUIRE(words[i][j] == (tag | j));
+        vkUnmapMemory(dev, allocations[i]);
+        vkDestroyBuffer(dev, buffers[i], NULL);
+        vkFreeMemory(dev, allocations[i], NULL);
+    }
+    printf("Verified %u MiB mapped across %u buffers\n", 2 * pairs * (Chunk / MiB), 2 * pairs);
+}
+
+int main(int argc, char **argv) {
+    unsigned pairs = 0;
+    if (argc == 2 && !strcmp(argv[1], "--mapped"))
+        pairs = 1;
+    else if (argc == 2 && !strcmp(argv[1], "--mapped-large"))
+        pairs = MaxPairs;
+    else
+        REQUIRE(argc == 1);
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                              .apiVersion = VK_API_VERSION_1_2};
     VkInstanceCreateInfo instance_info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -294,6 +369,11 @@ int main(void) {
                                 VK_QUERY_RESULT_WAIT_BIT));
     printf("Matching pixels: %u, clipped: %u, negative control: %u\n", counts[0], counts[1], counts[2]);
     REQUIRE(counts[0] == 64 * 64 && counts[1] == 31 * 13 && counts[2] == 0);
+    if (pairs) {
+        CHECK(vkResetFences(dev, 1, &fence));
+        CHECK(vkResetCommandPool(dev, pool, 0));
+        mapped_copy(dev, &memory, cmd, queue, fence, pairs);
+    }
     vkDestroyFence(dev, fence, NULL);
     vkDestroyCommandPool(dev, pool, NULL);
     vkDestroyQueryPool(dev, query, NULL);

@@ -31,14 +31,18 @@ class PrivateProfile(unittest.TestCase):
             (server / "libvirglrenderer.so.1").touch()
             vmm = root / "test vmm"
             vmm.write_text(
-                '#!/bin/sh\nprintf "%s\\n" "$VIRTAX_VENUS_SERVER" "$VK_DRIVER_FILES" "$@"\n'
+                '#!/bin/sh\nprintf "%s\\n" "$VIRTAX_VENUS_SERVER" "$VK_DRIVER_FILES" '
+                '"$VIRTAX_VENUS_HOSTMEM_MIB" "$@"\n'
             )
             vmm.chmod(0o700)
             home.mkdir()
             vx.Worker(profile, home)
             with patch.object(vx, "HOST_DRIVER", root / "driver.json"):
                 vx.HOST_DRIVER.touch()
-                vx.private_profile(profile, home, vmm, root)
+                for bad in (128, 1536, "2048", "2048\nexit 1", 4096.0):
+                    with self.assertRaisesRegex(vx.Failure, "memory window"):
+                        vx.private_profile(profile, home, vmm, root, bad)
+                vx.private_profile(profile, home, vmm, root, 4096)
             wrapper = home / "bin/virtax-vmm"
             self.assertFalse(wrapper.is_symlink())
             self.assertEqual(
@@ -48,6 +52,7 @@ class PrivateProfile(unittest.TestCase):
                 [
                     str(server / "virgl_render_server"),
                     str(root / "driver.json"),
+                    "4096",
                     "arg with spaces",
                 ],
             )
@@ -59,6 +64,22 @@ class PrivateProfile(unittest.TestCase):
             )
             (copy / "base.ext4").write_bytes(b"changed")
             self.assertEqual((image / "base.ext4").read_bytes(), b"clean base")
+
+    def test_linux_bar_must_match_the_requested_window(self):
+        for mib in vx.HOSTMEM_MIB:
+            start = 16 << 30
+            end = start + (mib << 20) - 1
+            vx.check_window(f"{start:#x} {end:#x} 0x14220c", mib)
+            for resource in ("", "invalid", f"{start:#x} {end:#x} 0x200"):
+                with self.assertRaisesRegex(vx.Failure, "BAR2"):
+                    vx.check_window(resource, mib)
+            for moved, last in [
+                (0, end - start),
+                (start + 4096, end + 4096),
+                (start, end - 1),
+            ]:
+                with self.assertRaisesRegex(vx.Failure, "BAR2"):
+                    vx.check_window(f"{moved:#x} {last:#x} 0x14220c", mib)
 
     def test_explicit_outbound_access_and_cleanup(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -80,7 +101,9 @@ class PrivateProfile(unittest.TestCase):
                 patch.object(vx, "private_profile"),
                 patch.object(vx, "Worker") as worker,
             ):
-                worker.return_value.script.return_value = "0x1af4 0x1050"
+                worker.return_value.script.return_value = (
+                    "0x1af4 0x1050\n0x100000000 0x13fffffff 0x14220c"
+                )
                 worker.return_value.cleanup.return_value = []
                 for egress in (None, slirp):
                     with self.subTest(egress=egress):

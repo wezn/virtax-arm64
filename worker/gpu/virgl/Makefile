@@ -116,9 +116,10 @@ test-venus: $(VENUS)/triangle
 
 .PHONY: venus-guest test-venus-vm
 VMM ?= ../../../target/debug/virtax-vmm
+HOSTMEM_MIB ?= 1024
 venus-guest: $(VENUS)/triangle $(VENUS)/guest/libvulkan_virtio.so
 $(VENUS)/guest/libvulkan_virtio.so: venus/guest.sh
 	bash $< $(VENUS)/guest
 test-venus-vm: venus-guest
 	python3 -B ../tests/test_venus_vm.py
-	python3 ../tests/venus_vm.py --build "$(VENUS)" --vmm "$(VMM)"
+	python3 ../tests/venus_vm.py --build "$(VENUS)" --vmm "$(VMM)" --hostmem-mib "$(HOSTMEM_MIB)"

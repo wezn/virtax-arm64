@@ -25,6 +25,7 @@ IMAGE = "docker.io/library/ubuntu:24.04"
 VM = "venus"
 GUEST = "/opt/venus"
 HOST_DRIVER = Path("/usr/share/vulkan/icd.d/nvidia_icd.json")
+HOSTMEM_MIB = (1024, 2048, 4096, 8192)
 LIB = Path("/lib/aarch64-linux-gnu")
 # A consumer can install its own long-lived program and then create 'start'.
 LAUNCH = """trap 'exit 0' TERM INT
@@ -99,8 +100,12 @@ def runtime(path, build, extra):
                     add(Path(lib))
 
 
-def private_profile(profile, home, vmm, build):
+def private_profile(profile, home, vmm, build, hostmem_mib=1024):
     """Only the throwaway worker launches the experimental VMM."""
+    require(
+        type(hostmem_mib) is int and hostmem_mib in HOSTMEM_MIB,
+        "invalid Venus host memory window",
+    )
     server = build / "renderer/server/virgl_render_server"
     for path in (vmm, server, server.with_name("libvirglrenderer.so.1"), HOST_DRIVER):
         require(path.is_file(), f"missing {path}")
@@ -111,6 +116,7 @@ def private_profile(profile, home, vmm, build):
         output.write(
             "#!/bin/sh\n"
             f"export VIRTAX_VENUS_SERVER={shlex.quote(str(server))}\n"
+            f"export VIRTAX_VENUS_HOSTMEM_MIB={hostmem_mib}\n"
             f"export VK_DRIVER_FILES={shlex.quote(str(HOST_DRIVER))}\n"
             f'exec {shlex.quote(str(vmm))} "$@"\n'
         )
@@ -127,6 +133,20 @@ def private_profile(profile, home, vmm, build):
             break
 
 
+def check_window(resource, hostmem_mib):
+    """Check the actual PCI BAR2 assigned to this GPU by the guest kernel."""
+    try:
+        start, end, flags = (int(value, 16) for value in resource.split())
+    except ValueError as error:
+        raise Failure(f"invalid guest GPU BAR2 resource: {resource!r}") from error
+    size = hostmem_mib << 20
+    equal(end - start + 1, size, "guest GPU BAR2 size")
+    require(start >= 1 << 32 and start % size == 0, "invalid guest GPU BAR2 base")
+    # Linux IORESOURCE_MEM, IORESOURCE_PREFETCH and IORESOURCE_MEM_64.
+    required = 0x200 | 0x2000 | 0x100000
+    require(flags & required == required, "invalid guest GPU BAR2 flags")
+
+
 @contextmanager
 def guest(
     profile=PROFILE,
@@ -136,6 +156,7 @@ def guest(
     cpus=2,
     memory=2048,
     disk=4096,
+    hostmem_mib=1024,
     extra=(),
     internet_via=None,
 ):
@@ -162,7 +183,7 @@ def guest(
         runtime(payload, build, extra)
         worker = Worker(profile, home)
         try:
-            private_profile(profile, home, vmm, build)
+            private_profile(profile, home, vmm, build, hostmem_mib)
             worker.start()
             worker.api(
                 "networks",
@@ -187,8 +208,17 @@ def guest(
                     "command": ["/bin/sh", "-ec", LAUNCH],
                 },
             )
-            nodes = worker.script(VM, DEVICES, "devices", "/dev/dri/renderD128")
-            equal(nodes.split(), ["0x1af4", "0x1050"], "guest PCI GPU")
+            nodes = worker.script(
+                VM,
+                DEVICES + """\nsed -n '3p' "$device/resource" """,
+                "devices",
+                "/dev/dri/renderD128",
+            )
+            fields = nodes.split(maxsplit=2)
+            equal(fields[:2], ["0x1af4", "0x1050"], "guest PCI GPU")
+            require(len(fields) == 3, "missing guest GPU BAR2")
+            check_window(fields[2], hostmem_mib)
+            print(f"Venus host-visible window: {hostmem_mib} MiB", flush=True)
             print("Host VirGL renderer", worker.helper(VM)["renderer"], flush=True)
             worker.script(VM, "mkdir /opt/venus", "stage")
             worker.write(VM, payload, GUEST + "/runtime.tar")
@@ -202,7 +232,7 @@ def guest(
             require(not left, f"private worker cleanup failed: {left}")
 
 
-def check(worker):
+def check(worker, hostmem_mib=1024):
     # A refused snapshot must leave a usable guest and no unusable point.
     try:
         worker.machine("capture", VM, "--name", "denied", timeout=60)
@@ -217,6 +247,7 @@ def check(worker):
     )
     equal(worker.api()["points"], [], "snapshots after refused capture")
     print("Vulkan snapshot rejected, guest still running", flush=True)
+    large = hostmem_mib >= 2048
     output = worker.script(
         VM,
         """cd /opt/venus
@@ -224,11 +255,13 @@ def check(worker):
     timeout -k 1 15 vulkaninfo >info 2>&1 || { tail -20 info >&2; exit 1; }
     grep -E "(apiVersion|deviceName|driverName|driverInfo) " info
     grep -q VK_KHR_swapchain info
-    timeout -k 1 15 triangle
+    timeout -k 1 30 triangle "$1"
+    if test "$1" = --mapped-large; then timeout -k 1 30 triangle "$1"; fi
     timeout -k 1 20 vkcube --wsi xcb --c 30
-' 2>&1""",
+' render "$1" 2>&1""",
         "render",
-        timeout=60,
+        "--mapped-large" if large else "--mapped",
+        timeout=105 if large else 75,
     )
     print(output.strip(), flush=True)
     require(re.search(r"apiVersion\s+= 1\.4\.", output), "missing Vulkan 1.4")
@@ -238,6 +271,12 @@ def check(worker):
         "Matching pixels: 4096, clipped: 403, negative control: 0" in output,
         "bad Vulkan draw",
     )
+    expected = (
+        "1152 MiB mapped across 18 buffers"
+        if large
+        else "128 MiB mapped across 2 buffers"
+    )
+    equal(output.count("Verified " + expected), 2 if large else 1, "mapped copy checks")
     errors = worker.script(
         VM,
         "dmesg | grep -Ei 'virtio[_-]gpu.*(error|fail)|\\*ERROR\\*|BUG:|Oops:' || true",
@@ -252,6 +291,7 @@ def main():
     parser.add_argument("--home", type=Path, default=PROFILE)
     parser.add_argument("--build", type=Path, default=BUILD)
     parser.add_argument("--vmm", type=Path, default=VMM)
+    parser.add_argument("--hostmem-mib", type=int, choices=HOSTMEM_MIB, default=1024)
     args = parser.parse_args()
 
     def interrupted(number, _frame):
@@ -261,8 +301,10 @@ def main():
         signal.signal(signum, interrupted)
     os.umask(0o077)
     try:
-        with guest(args.home, args.vmm, args.build) as worker:
-            check(worker)
+        with guest(
+            args.home, args.vmm, args.build, hostmem_mib=args.hostmem_mib
+        ) as worker:
+            check(worker, args.hostmem_mib)
     except (Failure, OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"FAILED: {error}")
     print("Venus VM test passed and the private worker was removed.")

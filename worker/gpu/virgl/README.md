@@ -279,6 +279,7 @@ ELF development libraries. Use the repository's normal VMM build prerequisites.
 ```sh
 VIRTAX_NO_HOST_MODULE=1 cargo build --locked -p virtax-vmm
 make -C worker/gpu/virgl test-venus-vm
+make -C worker/gpu/virgl test-venus-vm HOSTMEM_MIB=2048
 ```
 
 Use `VMM=/absolute/path/to/virtax-vmm` for a different build. To select another
@@ -287,10 +288,17 @@ installed profile, run `make -C worker/gpu/virgl venus-guest` followed by
 [guest.sh](venus/guest.sh) builds the X11 Venus ICD from checksum-pinned
 Mesa 26.3.3 and venus-protocol 1.1.3 sources without installing packages.
 The guest uses normal Mesa feedback settings. There is no software ICD or
-NVIDIA device in it. The test checks the PCI identity, refuses a snapshot,
+NVIDIA device in it. The test checks the PCI identity and the size and
+alignment of BAR2 in the guest, refuses a snapshot,
 checks that the guest still runs, repeats the shader checks, presents 30
 frames in an XCB window on Xvfb and checks the kernel log. On GB10 with
 driver 580.173.02 this path reported Vulkan 1.4.312.
+
+The default run keeps two 64 MiB buffers mapped during a GPU copy, waits
+for the fence and checks every 32-bit word on both sides. With a window of
+2048 MiB or more, it keeps 18 such buffers mapped at once (1152 MiB) and runs
+the check twice in the same VM to exercise reclamation. This exceeds the
+default window. Device-local textures alone do not exercise this path.
 
 The `guest()` context manager in [venus_vm.py](../tests/venus_vm.py) is also
 used by local application tests. It defaults to 2 CPUs, 2048 MiB RAM, a
@@ -309,13 +317,17 @@ still advertises only VirGL and VirGL2. The normal local worker does not
 forward arbitrary environment variables to the VMM.
 
 * The extra capset is Venus (4). A driver must negotiate context selection
-  and blob resources. A prefetchable 64-bit PCI BAR exposes a 1 GiB virtio
-  host-visible window. The VMM validates page ranges and maps each live
+  and blob resources. A prefetchable 64-bit PCI BAR exposes a virtio
+  host-visible window. The default size is 1024 MiB. Before boot, the wrapper
+  can set `VIRTAX_VENUS_HOSTMEM_MIB` to 1024, 2048, 4096 or 8192 via
+  `--hostmem-mib` or `guest(hostmem_mib=...)`. The same size limits the
+  sum of live blob sizes. The VMM validates page ranges and maps each live
   region into its own KVM slot. Up to 16 Vulkan contexts and 4096 blobs can
   coexist, subject to the total blob size and host KVM slot limit.
 * The render server executes Vulkan commands. Its proxy in the VMM can also
   load the NVIDIA driver to import opaque memory. The device is for trusted
-  local experiments only. The window size does not bound GPU allocations.
+  local experiments only. The window reserves address space. It neither
+  preallocates that amount of RAM nor caps device-local GPU allocations.
 * A fenced submit waits for its own ring's completion before returning.
   Host-visible memory and driver state cannot be captured or replayed yet.
   A Venus device rejects capture and restore, even before its first draw.

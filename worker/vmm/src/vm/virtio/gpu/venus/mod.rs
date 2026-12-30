@@ -6,6 +6,7 @@ mod proxy;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::path::Path;
@@ -46,11 +47,26 @@ use virtio_bindings::virtio_gpu::{
 
 pub(super) const FEATURES: u64 =
     (1 << VIRTIO_GPU_F_RESOURCE_BLOB) | (1 << VIRTIO_GPU_F_CONTEXT_INIT);
-pub(super) const WINDOW_SIZE: u64 = 1 << 30;
+const GIB: u64 = 1 << 30;
 const PAGE: u64 = 4096;
 const MAX_CONTEXTS: usize = 16;
 const MAX_BLOBS: usize = 4096;
 const HEADER: usize = 24;
+
+// Selected by the trusted host before PCI enumeration. This is an address
+// window and an aggregate blob limit, not a reservation of physical VRAM.
+fn window_size(value: Option<&OsStr>) -> Result<u64> {
+    let Some(value) = value else {
+        return Ok(GIB);
+    };
+    match value.to_str() {
+        Some("1024") => Ok(GIB),
+        Some("2048") => Ok(2 * GIB),
+        Some("4096") => Ok(4 * GIB),
+        Some("8192") => Ok(8 * GIB),
+        _ => anyhow::bail!("VIRTAX_VENUS_HOSTMEM_MIB must be 1024, 2048, 4096 or 8192"),
+    }
+}
 
 struct Blob {
     owner: u32,
@@ -64,6 +80,7 @@ pub(super) struct Venus {
     caps: Vec<u32>,
     vm: Arc<VmFd>,
     slots: Range<u32>,
+    pub(super) window_size: u64,
     base: Option<u64>,
     contexts: BTreeSet<u32>,
     blobs: BTreeMap<u32, Blob>,
@@ -144,11 +161,12 @@ fn reply(header: &[u8], code: u32, extra: &[u32]) -> Vec<u8> {
 fn available(
     blobs: &BTreeMap<u32, Blob>,
     slots: Range<u32>,
+    window_size: u64,
     offset: u64,
     size: u64,
 ) -> Option<u32> {
     let end = offset.checked_add(size)?;
-    if !offset.is_multiple_of(PAGE) || size == 0 || !size.is_multiple_of(PAGE) || end > WINDOW_SIZE
+    if !offset.is_multiple_of(PAGE) || size == 0 || !size.is_multiple_of(PAGE) || end > window_size
     {
         return None;
     }
@@ -167,6 +185,7 @@ fn available(
 impl Venus {
     pub fn new(server: &Path, vm: Arc<VmFd>, slots: Range<u32>) -> Result<Self> {
         ensure!(!slots.is_empty(), "no available KVM slots for Venus");
+        let window_size = window_size(std::env::var_os("VIRTAX_VENUS_HOSTMEM_MIB").as_deref())?;
         // SAFETY: sysconf takes only a constant selector.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         ensure!(
@@ -175,12 +194,13 @@ impl Venus {
         );
         let proxy = Proxy::start(server)?;
         let caps = proxy.caps()?;
-        tracing::info!(?slots, "Venus enabled, VM snapshots disabled");
+        tracing::info!(?slots, window_size, "Venus enabled, VM snapshots disabled");
         Ok(Self {
             proxy: ManuallyDrop::new(proxy),
             caps,
             vm,
             slots,
+            window_size,
             base: None,
             contexts: BTreeSet::new(),
             blobs: BTreeMap::new(),
@@ -192,7 +212,7 @@ impl Venus {
 
     pub fn locate(&mut self, base: u64) -> Result<()> {
         ensure!(
-            base.is_multiple_of(WINDOW_SIZE) && base.checked_add(WINDOW_SIZE).is_some(),
+            base.is_multiple_of(self.window_size) && base.checked_add(self.window_size).is_some(),
             "invalid Venus BAR"
         );
         ensure!(
@@ -219,7 +239,13 @@ impl Venus {
             );
             return Ok(None);
         }
-        let Some(slot) = available(&self.blobs, self.slots.clone(), offset, blob.size) else {
+        let Some(slot) = available(
+            &self.blobs,
+            self.slots.clone(),
+            self.window_size,
+            offset,
+            blob.size,
+        ) else {
             tracing::warn!(
                 id,
                 offset,
@@ -311,7 +337,7 @@ impl Venus {
         let Some((flags, memory, size)) = blob_args(data) else {
             return BAD_PARAM;
         };
-        if self.blobs.len() >= MAX_BLOBS || size > WINDOW_SIZE - self.bytes {
+        if self.blobs.len() >= MAX_BLOBS || size > self.window_size - self.bytes {
             return NO_MEMORY;
         }
         if !self.proxy.blob(id, ctx, flags, memory, size) {

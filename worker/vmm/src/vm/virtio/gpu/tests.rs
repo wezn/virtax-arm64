@@ -73,7 +73,7 @@ fn device() -> (Gpu, GuestMemoryMmap, TempDir) {
         renderer: Arc::new(Mutex::new(renderer)),
         endings: tokio::sync::mpsc::unbounded_channel().0,
         worker: None,
-        venus: false,
+        venus_window: None,
     };
     (gpu, memory, dir)
 }
@@ -359,9 +359,11 @@ fn venus_requires_a_new_guest_and_advertises_an_extra_capset_only_when_enabled()
     assert_eq!(gpu.shared_memory(), None);
     let ordinary = gpu.features();
     assert_eq!(ordinary & venus::FEATURES, 0);
-    gpu.venus = true;
+    gpu.venus_window = Some(1 << 30);
     assert_eq!(gpu.features(), ordinary | venus::FEATURES);
     assert_eq!(gpu.shared_memory(), Some((1, 1 << 30)));
+    gpu.venus_window = Some(1 << 32);
+    assert_eq!(gpu.shared_memory(), Some((1, 1 << 32)));
     let mut count = [0; 4];
     gpu.read_config(12, &mut count);
     assert_eq!(u32::from_le_bytes(count), 3);

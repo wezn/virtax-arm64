@@ -75,20 +75,37 @@ fn blobs_use_host_memory_and_have_no_guest_iovecs() {
 }
 
 #[test]
+fn host_visible_window_is_bounded_and_fixed_before_mapping() {
+    assert_eq!(window_size(None).unwrap(), GIB);
+    for multiple in [1_u64, 2, 4, 8] {
+        let mib = (multiple * 1024).to_string();
+        let size = window_size(Some(OsStr::new(&mib))).unwrap();
+        assert_eq!(size, multiple * GIB);
+        let blobs = BTreeMap::new();
+        assert_eq!(available(&blobs, 1..2, size, size - PAGE, PAGE), Some(1));
+        assert_eq!(available(&blobs, 1..2, size, size - PAGE, PAGE * 2), None);
+        assert_eq!(available(&blobs, 1..2, size, 0, size + PAGE), None);
+    }
+    for bad in ["", "0", "512", "1025", "3072", "16384", "-1", "2048M"] {
+        assert!(window_size(Some(OsStr::new(bad))).is_err());
+    }
+}
+
+#[test]
 fn mappings_are_page_aligned_disjoint_and_in_the_bar() {
     let mut blobs = BTreeMap::new();
     for (at, size) in [
         (1, PAGE),
         (0, PAGE - 1),
         (0, 0),
-        (WINDOW_SIZE, PAGE),
-        (WINDOW_SIZE - PAGE, PAGE * 2),
+        (GIB, PAGE),
+        (GIB - PAGE, PAGE * 2),
         (u64::MAX - PAGE + 1, PAGE),
     ] {
-        assert_eq!(available(&blobs, 3..5, at, size), None);
+        assert_eq!(available(&blobs, 3..5, GIB, at, size), None);
     }
-    assert_eq!(available(&blobs, 3..5, 0, WINDOW_SIZE), Some(3));
-    assert_eq!(available(&blobs, 3..5, WINDOW_SIZE - PAGE, PAGE), Some(3));
+    assert_eq!(available(&blobs, 3..5, GIB, 0, GIB), Some(3));
+    assert_eq!(available(&blobs, 3..5, GIB, GIB - PAGE, PAGE), Some(3));
     blobs.insert(
         1,
         Blob {
@@ -98,17 +115,12 @@ fn mappings_are_page_aligned_disjoint_and_in_the_bar() {
             mapping: Some((3, PAGE)),
         },
     );
-    for (at, size) in [
-        (0, PAGE * 2),
-        (PAGE, PAGE),
-        (PAGE * 2, PAGE * 2),
-        (0, WINDOW_SIZE),
-    ] {
-        assert_eq!(available(&blobs, 3..5, at, size), None);
+    for (at, size) in [(0, PAGE * 2), (PAGE, PAGE), (PAGE * 2, PAGE * 2), (0, GIB)] {
+        assert_eq!(available(&blobs, 3..5, GIB, at, size), None);
     }
-    assert_eq!(available(&blobs, 3..5, 0, PAGE), Some(4));
-    assert_eq!(available(&blobs, 3..5, 3 * PAGE, PAGE), Some(4));
-    assert_eq!(available(&blobs, 3..4, 0, PAGE), None);
+    assert_eq!(available(&blobs, 3..5, GIB, 0, PAGE), Some(4));
+    assert_eq!(available(&blobs, 3..5, GIB, 3 * PAGE, PAGE), Some(4));
+    assert_eq!(available(&blobs, 3..4, GIB, 0, PAGE), None);
     blobs.get_mut(&1).unwrap().mapping = None;
-    assert_eq!(available(&blobs, 3..4, PAGE, PAGE), Some(3));
+    assert_eq!(available(&blobs, 3..4, GIB, PAGE, PAGE), Some(3));
 }

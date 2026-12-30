@@ -35,7 +35,7 @@ pub struct Gpu {
     renderer: Arc<Mutex<Renderer>>,
     endings: UnboundedSender<vm::Ending>,
     worker: Option<Worker>,
-    venus: bool,
+    venus_window: Option<u64>,
 }
 
 impl Gpu {
@@ -58,7 +58,7 @@ impl Gpu {
             renderer.venus = Some(venus::Venus::new(server.as_ref(), vm.clone(), first..end)?);
         }
         Ok(Some(Self {
-            venus: renderer.venus.is_some(),
+            venus_window: renderer.venus.as_ref().map(|v| v.window_size),
             renderer: Arc::new(Mutex::new(renderer)),
             endings: endings.clone(),
             worker: None,
@@ -79,11 +79,15 @@ impl Backend for Gpu {
         VERSION_1
             | RING_EVENT_IDX
             | (1 << VIRTIO_GPU_F_VIRGL)
-            | if self.venus { venus::FEATURES } else { 0 }
+            | if self.venus_window.is_some() {
+                venus::FEATURES
+            } else {
+                0
+            }
     }
 
     fn shared_memory(&self) -> Option<(u8, u64)> {
-        self.venus.then_some((1, venus::WINDOW_SIZE))
+        self.venus_window.map(|size| (1, size))
     }
 
     fn locate_shared_memory(&mut self, base: u64) -> anyhow::Result<()> {
@@ -105,7 +109,7 @@ impl Backend for Gpu {
     fn read_config(&self, offset: u64, data: &mut [u8]) {
         data.fill(0);
         let mut config = CONFIG;
-        if self.venus {
+        if self.venus_window.is_some() {
             config[12] = 3;
         }
         if let Some(source) = config.get(offset as usize..) {
@@ -116,7 +120,7 @@ impl Backend for Gpu {
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
         ensure!(self.worker.is_none(), "GPU queues already running");
-        if self.venus {
+        if self.venus_window.is_some() {
             ensure!(
                 activation.features & venus::FEATURES == venus::FEATURES,
                 "Venus requires blob and context support"
@@ -182,7 +186,7 @@ impl Backend for Gpu {
 
     fn restore_more(&mut self, device: &saved::Device) -> anyhow::Result<()> {
         ensure!(
-            !self.venus && device.device_config.starts_with(&CONFIG),
+            self.venus_window.is_none() && device.device_config.starts_with(&CONFIG),
             "incompatible saved GPU configuration"
         );
         lock(&self.renderer).call(Op::Restore, &[])?;

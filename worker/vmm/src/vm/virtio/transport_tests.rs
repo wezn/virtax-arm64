@@ -1138,3 +1138,32 @@ fn shared_memory_has_a_separate_probeable_64_bit_pci_bar() {
     config.write(SHM_BAR, &gib.to_le_bytes());
     assert!(shared_memory_base(&config, &windows, gib).is_err());
 }
+
+#[test]
+fn shared_memory_encodes_the_high_size_word_for_large_bars() {
+    let mut config = Config::new(&Identity {
+        vendor: 0x1af4,
+        device: 0x1050,
+        revision: 1,
+        class: 0x03_8000,
+        subsystem_vendor: 0x1af4,
+        subsystem: 0x40,
+    });
+    let gib = 1_u64 << 30;
+    let windows = Windows(vec![(8 * gib, 16 * gib)]);
+    shared_memory_bar(&mut config, &windows, 1, 8 * gib).unwrap();
+    assert_eq!(
+        shared_memory_base(&config, &windows, 8 * gib).unwrap(),
+        16 * gib
+    );
+    assert_eq!(config.get32(0x4c), 0);
+    assert_eq!(config.get32(0x54), 2);
+    config.write(SHM_BAR, &[0xff; 8]);
+    assert_eq!(config.get32(SHM_BAR), 0xc);
+    assert_eq!(config.get32(SHM_BAR + 4), 0xffff_fffe);
+    config.write(SHM_BAR, &(9 * gib).to_le_bytes());
+    assert_eq!(
+        shared_memory_base(&config, &windows, 8 * gib).unwrap(),
+        8 * gib
+    );
+}
