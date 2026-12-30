@@ -3,6 +3,7 @@
 // The VMM starts this in the machine directory and talks over stdin and stdout.
 // The host's worker uses ./virgl.ctrl. Neither is reachable from the guest.
 #include "device.hpp"
+#include <algorithm>
 #include <csignal>
 #include <cstdio>
 #include <optional>
@@ -53,7 +54,7 @@ void respond(int fd, u32 status, View payload) {
 }
 
 using Clock = std::chrono::steady_clock;
-// Between pictures, so that eager viewers leave the GL thread to the guest.
+// Pace capture starts. Preserve time for guest commands even on a slow readback.
 constexpr auto FrameGap = std::chrono::milliseconds(15);
 constexpr auto FrameWait = std::chrono::seconds(2); // For the GL thread.
 constexpr auto FrameSend = std::chrono::seconds(5); // For the whole picture.
@@ -93,8 +94,9 @@ public:
         throw Fatal("cannot wait for the VMM");
       }
       if (fds[1].revents) {
+        const auto start = Clock::now();
         frames_->serve([&] { return device_.frame(); });
-        next_ = Clock::now() + FrameGap;
+        next_ = std::max(start + FrameGap, Clock::now() + std::chrono::milliseconds(4));
       }
       if (fds[0].revents)
         return;

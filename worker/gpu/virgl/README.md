@@ -124,7 +124,9 @@ size is 0x0 while the guest shows nothing. `flushes` counts the guest's updates 
 the visible buffer since the program started.
 
 The GL thread takes a picture between two commands, for all waiting viewers at
-once and at most every 15 ms. It gives up if the GPU needs more than 250 ms to
+once. Picture starts are at least 15 ms apart, including readback time. After
+a slow readback the guest still gets at least 4 ms before the next picture
+can start. The renderer gives up if the GPU needs more than 250 ms to
 finish earlier work.
 Viewers have their own threads. They wait up to 2 seconds for a picture and
 must read it within 5. There can be four at a time.
