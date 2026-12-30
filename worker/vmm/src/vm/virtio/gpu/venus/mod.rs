@@ -87,6 +87,7 @@ pub(super) struct Venus {
     gl_contexts: BTreeSet<u32>,
     gl_resources: BTreeSet<u32>,
     bytes: u64,
+    reported_limit: bool,
 }
 
 fn word(data: &[u8], offset: usize) -> u32 {
@@ -182,6 +183,10 @@ fn available(
     slots.into_iter().find(|slot| !used.contains(slot))
 }
 
+fn fits_blob_budget(count: usize, bytes: u64, size: u64, window: u64) -> bool {
+    count < MAX_BLOBS && bytes.checked_add(size).is_some_and(|total| total <= window)
+}
+
 impl Venus {
     pub fn new(server: &Path, vm: Arc<VmFd>, slots: Range<u32>) -> Result<Self> {
         ensure!(!slots.is_empty(), "no available KVM slots for Venus");
@@ -207,6 +212,7 @@ impl Venus {
             gl_contexts: BTreeSet::new(),
             gl_resources: BTreeSet::new(),
             bytes: 0,
+            reported_limit: false,
         })
     }
 
@@ -324,6 +330,7 @@ impl Venus {
         self.gl_contexts.clear();
         self.gl_resources.clear();
         self.base = None;
+        self.reported_limit = false;
         Ok(())
     }
 
@@ -337,7 +344,22 @@ impl Venus {
         let Some((flags, memory, size)) = blob_args(data) else {
             return BAD_PARAM;
         };
-        if self.blobs.len() >= MAX_BLOBS || size > self.window_size - self.bytes {
+        if !fits_blob_budget(self.blobs.len(), self.bytes, size, self.window_size) {
+            // The guest sees a generic out-of-device-memory error. Record the
+            // actual limit once per device reset, even if the client retries.
+            if !self.reported_limit {
+                tracing::warn!(
+                    ctx,
+                    id,
+                    requested_bytes = size,
+                    live_bytes = self.bytes,
+                    window_bytes = self.window_size,
+                    live_blobs = self.blobs.len(),
+                    max_blobs = MAX_BLOBS,
+                    "Venus host blob limit reached"
+                );
+                self.reported_limit = true;
+            }
             return NO_MEMORY;
         }
         if !self.proxy.blob(id, ctx, flags, memory, size) {

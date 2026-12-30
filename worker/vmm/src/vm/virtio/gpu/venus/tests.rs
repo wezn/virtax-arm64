@@ -92,6 +92,23 @@ fn host_visible_window_is_bounded_and_fixed_before_mapping() {
 }
 
 #[test]
+fn a_new_blob_must_fit_both_the_count_and_byte_limits() {
+    for window in [GIB, 2 * GIB, 4 * GIB, 8 * GIB] {
+        assert!(fits_blob_budget(0, 0, window, window));
+        assert!(fits_blob_budget(MAX_BLOBS - 1, window - PAGE, PAGE, window));
+        assert!(!fits_blob_budget(
+            MAX_BLOBS,
+            PAGE * MAX_BLOBS as u64,
+            PAGE,
+            window
+        ));
+        assert!(!fits_blob_budget(1, window, PAGE, window));
+        assert!(!fits_blob_budget(1, window - PAGE, PAGE * 2, window));
+        assert!(!fits_blob_budget(1, PAGE, u64::MAX - PAGE + 1, window));
+    }
+}
+
+#[test]
 fn mappings_are_page_aligned_disjoint_and_in_the_bar() {
     let mut blobs = BTreeMap::new();
     for (at, size) in [

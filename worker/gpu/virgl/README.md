@@ -339,6 +339,10 @@ forward arbitrary environment variables to the VMM.
   sum of live blob sizes. The VMM validates page ranges and maps each live
   region into its own KVM slot. Up to 16 Vulkan contexts and 4096 blobs can
   coexist, subject to the total blob size and host KVM slot limit.
+  A rejected blob can appear to the client as `vkMapMemory` returning
+  `VK_ERROR_OUT_OF_DEVICE_MEMORY`. The VMM logs `Venus host blob limit reached`
+  once per device reset, with the requested size, live bytes and both limits.
+  A new VM with a larger window can help when the byte limit was reached.
 * The render server executes Vulkan commands. Its proxy in the VMM can also
   load the NVIDIA driver to import opaque memory. The device is for trusted
   local experiments only. The window reserves address space. It neither
