@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <sys/un.h>
 #include <thread>
@@ -55,7 +56,12 @@ void respond(int fd, u32 status, View payload) {
 
 using Clock = std::chrono::steady_clock;
 // Pace capture starts. Preserve time for guest commands even on a slow readback.
-constexpr auto FrameGap = std::chrono::milliseconds(15);
+std::chrono::milliseconds frameGap() {
+  // Only a host-selected Gamecast helper may capture a 120 Hz monitor.
+  // Keep the 4 ms minimum for guest work after every readback in both modes.
+  const char *gamecast = std::getenv("VIRTAX_GAMECAST");
+  return std::chrono::milliseconds(gamecast && std::string_view(gamecast) == "1" ? 6 : 15);
+}
 constexpr auto FrameWait = std::chrono::seconds(2); // For the GL thread.
 constexpr auto FrameSend = std::chrono::seconds(5); // For the whole picture.
 
@@ -96,7 +102,7 @@ public:
       if (fds[1].revents) {
         const auto start = Clock::now();
         frames_->serve([&] { return device_.frame(); });
-        next_ = std::max(start + FrameGap, Clock::now() + std::chrono::milliseconds(4));
+        next_ = std::max(start + gap_, Clock::now() + std::chrono::milliseconds(4));
       }
       if (fds[0].revents)
         return;
@@ -165,6 +171,7 @@ private:
     }
   }
   Device &device_;
+  const std::chrono::milliseconds gap_ = frameGap();
   Clock::time_point next_{}; // The earliest time for a picture. GL thread only.
   std::shared_ptr<Frames> frames_ = std::make_shared<Frames>(); // Shared with viewers.
   FD fd_{socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};

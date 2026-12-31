@@ -1,4 +1,5 @@
 mod connections;
+mod gamecast;
 mod gpu;
 mod packet;
 
@@ -56,6 +57,7 @@ pub struct Vsock {
     shared: Arc<Shared>,
     worker: Option<Worker>,
     gpu: Option<tokio::sync::mpsc::Sender<Stream>>,
+    _gamecast: Option<gamecast::Bridge>,
 }
 
 impl Vsock {
@@ -67,13 +69,17 @@ impl Vsock {
         if gpu.is_some() {
             connections.enable_gpu();
         }
+        let shared = Arc::new(Shared {
+            connections: Mutex::new(connections),
+            wake: EventFd::new(EFD_NONBLOCK)?,
+            listened: std::sync::atomic::AtomicBool::new(false),
+        });
         Ok(Self {
             gpu,
-            shared: Arc::new(Shared {
-                connections: Mutex::new(connections),
-                wake: EventFd::new(EFD_NONBLOCK)?,
-                listened: std::sync::atomic::AtomicBool::new(false),
-            }),
+            _gamecast: gamecast::Bridge::configured(Connector {
+                shared: shared.clone(),
+            })?,
+            shared,
             worker: None,
         })
     }

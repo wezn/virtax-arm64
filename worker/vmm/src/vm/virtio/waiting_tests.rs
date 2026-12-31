@@ -220,7 +220,8 @@ fn block() -> Box<dyn Backend> {
     let file = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
     file.set_len(64 << 20).unwrap();
     Box::new(
-        super::block::Block::new(&virtax_machine::BlockName::from("waiting"), file, 1).unwrap(),
+        super::block::Block::new(&virtax_machine::BlockName::from("waiting"), file, 1, None)
+            .unwrap(),
     )
 }
 

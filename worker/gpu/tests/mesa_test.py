@@ -20,6 +20,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 import mesa_stage  # noqa: E402
@@ -173,6 +174,50 @@ class Rehearsal(Scenario):
     def identify(self, branch, identity):
         self.identity = identity
         branch.ask("step 10")
+
+
+class WorkerStartup(unittest.TestCase):
+    def start(self, ready_after):
+        # The private catalog is real. Simulate the daemon and clock so
+        # scheduling jitter cannot affect the startup or timeout checks.
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            installed = home / "profile"
+            (installed / "bin").mkdir(parents=True)
+            worker = mesa_vm.Worker(installed, home)
+            elapsed = 0
+
+            def wait(seconds):
+                nonlocal elapsed
+                self.intervals.append(seconds)
+                elapsed += seconds
+                if elapsed >= ready_after:
+                    (home / "token").write_text("test")
+                    (home / "url").write_text("http://127.0.0.1:1234")
+                    (home / "control.sock").touch()
+
+            self.intervals = []
+            with patch.object(mesa_vm, "time") as clock, patch.object(subprocess, "Popen") as launch:
+                clock.monotonic.side_effect = lambda: elapsed
+                clock.sleep.side_effect = wait
+                launch.return_value.poll.return_value = None
+                try:
+                    worker.start()
+                    self.assertEqual(worker.url, "http://127.0.0.1:1234/api/v1/")
+                finally:
+                    worker.log.close()
+            return elapsed
+
+    def test_a_fast_worker_does_not_wait_a_full_poll_interval(self):
+        self.assertLess(self.start(0.008), 0.020)
+
+    def test_a_slow_worker_backs_off_and_keeps_its_timeout(self):
+        self.assertLess(self.start(0.17), 0.23)
+        self.assertGreater(self.intervals[-1], self.intervals[0])
+        with self.assertRaisesRegex(Failure, "worker did not start"):
+            self.start(20)
+        self.assertAlmostEqual(sum(self.intervals), 10, delta=0.051)
+        self.assertLess(len(self.intervals), 240)
 
 
 class Script(unittest.TestCase):

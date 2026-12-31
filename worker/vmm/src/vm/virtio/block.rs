@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::os::fd::AsRawFd;
+use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -12,6 +13,7 @@ use super::{
     Activation, Active, Backend, Ending, Interrupt, Position, Positions, RING_EVENT_IDX,
     RING_INDIRECT_DESC, VERSION_1,
 };
+use disk::Disk;
 
 const SECTOR: u64 = 512;
 const QUEUE_SIZE: u16 = 256;
@@ -22,6 +24,8 @@ const MQ: u64 = 1 << 12;
 const ID_BYTES: usize = 20;
 /// The bytes of a request's header: its kind, a reserved word, its sector.
 const HEADER: u32 = 16;
+
+mod disk;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Request {
@@ -59,22 +63,28 @@ struct Worker {
 
 pub struct Block {
     id: [u8; ID_BYTES],
-    file: Arc<File>,
+    disk: Arc<Disk>,
     sectors: u64,
     queues: u16,
     workers: Vec<Worker>,
 }
 
 impl Block {
-    pub fn new(name: &BlockName, file: File, queues: u16) -> std::io::Result<Self> {
-        let sectors = file.metadata()?.len() / SECTOR;
+    pub fn new(
+        name: &BlockName,
+        file: File,
+        queues: u16,
+        gamecast_base: Option<&Path>,
+    ) -> std::io::Result<Self> {
+        let disk = Disk::open(name.as_str(), file, gamecast_base)?;
+        let sectors = disk.len()? / SECTOR;
         let mut id = [0; ID_BYTES];
         let bytes = name.as_str().as_bytes();
         let length = bytes.len().min(ID_BYTES);
         id[..length].copy_from_slice(&bytes[..length]);
         Ok(Self {
             id,
-            file: Arc::new(file),
+            disk: Arc::new(disk),
             sectors,
             queues: queues.max(1),
             workers: Vec::new(),
@@ -103,6 +113,10 @@ impl Backend for Block {
         QUEUE_SIZE
     }
 
+    fn volatile_disk(&self) -> bool {
+        matches!(&*self.disk, Disk::Private(_))
+    }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
         let mut config = [0u8; 0x24];
         config[0..8].copy_from_slice(&self.sectors.to_le_bytes());
@@ -127,7 +141,7 @@ impl Backend for Block {
             let stop = Stop::new()?;
             let serving = Serving {
                 memory: activation.memory.clone(),
-                file: self.file.clone(),
+                disk: self.disk.clone(),
                 sectors: self.sectors,
                 id: self.id,
                 stop: stop.clone(),
@@ -178,7 +192,7 @@ impl Drop for Block {
 
 struct Serving {
     memory: GuestMemoryMmap,
-    file: Arc<File>,
+    disk: Arc<Disk>,
     sectors: u64,
     id: [u8; ID_BYTES],
     stop: Stop,
@@ -243,7 +257,7 @@ impl Serving {
                     );
                     return Ok(());
                 };
-                let written = handle(memory, &self.file, self.sectors, &self.id, &descriptors);
+                let written = handle(memory, &self.disk, self.sectors, &self.id, &descriptors);
                 queue.add_used(memory, head, written)?;
             }
             if self.stop.is_set() {
@@ -266,7 +280,7 @@ fn notify(interrupt: &Interrupt) {
 
 fn handle(
     memory: &GuestMemoryMmap,
-    file: &File,
+    file: &Disk,
     sectors: u64,
     id: &[u8; ID_BYTES],
     descriptors: &[virtio_queue::desc::split::Descriptor],
@@ -336,7 +350,7 @@ enum Direction {
 
 fn transfer(
     memory: &GuestMemoryMmap,
-    file: &File,
+    file: &Disk,
     sectors: u64,
     sector: u64,
     data: &[virtio_queue::desc::split::Descriptor],
@@ -374,20 +388,7 @@ fn transfer(
             let slice = memory
                 .get_slice(address, length - done)
                 .map_err(|_| Status::Failed)?;
-            let pointer = slice.ptr_guard_mut().as_ptr();
-            let offset = libc::off_t::try_from(position).map_err(|_| Status::Failed)?;
-            // SAFETY: pointer and slice.len() describe guest memory that stays mapped while the machine's memory is held by this worker.
-            let moved = unsafe {
-                match direction {
-                    Direction::In => {
-                        libc::pread(file.as_raw_fd(), pointer.cast(), slice.len(), offset)
-                    }
-                    Direction::Out => {
-                        libc::pwrite(file.as_raw_fd(), pointer.cast(), slice.len(), offset)
-                    }
-                }
-            };
-            let moved = usize::try_from(moved).map_err(|_| Status::Failed)?;
+            let moved = file.transfer(position, slice, direction)?;
             if moved == 0 {
                 return Err(Status::Failed);
             }

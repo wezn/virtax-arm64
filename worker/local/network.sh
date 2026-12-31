@@ -1,7 +1,7 @@
 # Embedded by the worker. Invoked by unshare --net with positional arguments.
 # No changes to the host's network namespace. Drop privileges before running
 # the gateway or any VMM. All the taps disappear with this namespace.
-set -eu
+set -euo pipefail
 uid=$1
 index=$2
 home=$3
@@ -11,15 +11,21 @@ network=$4
 prefix=10.77.$index
 /usr/sbin/ip link set lo up
 echo 1 >/proc/sys/net/ipv4/ip_forward
+# All taps belong to this fresh namespace. A single ip batch configures
+# them in order and stops at the first failure, before the gateway runs.
+taps=()
 for i in {2..17}; do
-    /usr/sbin/ip tuntap add dev "vxt$i" mode tap user "$uid" multi_queue vnet_hdr
     # Hosts can inherit arp_ignore=1 from their initial namespace. Each
     # point-to-point tap must answer ARP for the gateway on its own link.
-    mac=$(printf '02:77:01:00:%02x:%02x' "$index" "$i")
-    /usr/sbin/ip link set "vxt$i" address "$mac" up
-    /usr/sbin/ip addr add "$prefix.1/32" dev "vxt$i"
+    printf -v mac '02:77:01:00:%02x:%02x' "$index" "$i"
+    taps+=("tuntap add dev vxt$i mode tap user $uid multi_queue vnet_hdr"
+           "link set vxt$i address $mac up"
+           "addr add $prefix.1/32 dev vxt$i"
+           "route add $prefix.$i/32 dev vxt$i src $prefix.1")
+done
+printf '%s\n' "${taps[@]}" | /usr/sbin/ip -batch -
+for i in {2..17}; do
     echo 1 >"/proc/sys/net/ipv4/conf/vxt$i/rp_filter"
-    /usr/sbin/ip route add "$prefix.$i/32" dev "vxt$i" src "$prefix.1"
 done
 if [[ $5 == internet ]]; then
     # This interface is paired with an unprivileged userspace network stack.

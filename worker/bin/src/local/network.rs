@@ -6,7 +6,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
     process::Command,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 
 const SETUP: &str = include_str!("../../../local/network.sh");
@@ -129,7 +129,8 @@ impl Catalog {
             .stdout(log.try_clone()?)
             .stderr(log)
             .spawn()?;
-        for _ in 0..100 {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(5) {
             if self.gateway(net, json!({})).await.is_ok() {
                 tokio::spawn(async move {
                     let _ = child.wait().await;
@@ -145,7 +146,10 @@ impl Catalog {
                     path.join("gateway.log").display()
                 );
             }
-            sleep(Duration::from_millis(50)).await;
+            // A one-off game creates a fresh network on each launch.
+            // Check early while its local gateway normally comes up.
+            let early = net.display && started.elapsed() < Duration::from_millis(500);
+            sleep(Duration::from_millis(if early { 5 } else { 50 })).await;
         }
         let _ = child.kill().await;
         bail!("timed out creating private network")

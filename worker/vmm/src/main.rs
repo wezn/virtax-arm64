@@ -18,6 +18,9 @@ struct Flags {
     /// Local mode only. An exclusive, pre-sized regular file for this machine's RAM.
     #[arg(long)]
     ram_file: Option<PathBuf>,
+    /// Private Venus games only. Map a sealed boot template for this one VM.
+    #[arg(long, requires = "ram_file")]
+    gamecast_base: Option<PathBuf>,
     #[arg(long, default_value = virtax_storage::BLOCKS)]
     storage: PathBuf,
     #[arg(long, default_value = virtax_vmm::assets::CACHE)]
@@ -83,7 +86,20 @@ async fn run(
         Ok(stop) => stop,
         Err(error) => return (Err(error.into()), Closing::Closed),
     };
-    let storage = Storage::new(&flags.storage, tokio::runtime::Handle::current());
+    let mut storage = Storage::new(&flags.storage, tokio::runtime::Handle::current());
+    if let Some(path) = flags.gamecast_base {
+        if std::env::var_os("VIRTAX_GAMECAST").is_none_or(|v| v != "1")
+            || std::env::var_os("VIRTAX_VENUS_SERVER").is_none()
+        {
+            return (
+                Err(anyhow::anyhow!(
+                    "a private boot disk needs a local Venus game"
+                )),
+                Closing::Closed,
+            );
+        }
+        storage = storage.with_gamecast_base(path);
+    }
     let orders = Orders::configured(
         storage,
         flags.assets,

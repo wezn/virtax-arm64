@@ -30,6 +30,8 @@ pub struct Storage {
     attach_bound: Duration,
     /// The machine this vmm runs, said at every attach.
     machine: Option<MachineId>,
+    /// A host-selected, read-only image for a disposable local game VM.
+    pub(crate) gamecast_base: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -115,7 +117,14 @@ impl Storage {
             detach_bound: DETACH_BOUND,
             attach_bound: ATTACH_BOUND,
             machine: None,
+            gamecast_base: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_gamecast_base(mut self, path: PathBuf) -> Self {
+        self.gamecast_base = Some(path);
+        self
     }
 
     /// The same storage server, for the vmm of `machine`: each attach says it.

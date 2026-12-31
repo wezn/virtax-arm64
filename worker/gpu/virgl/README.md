@@ -124,8 +124,10 @@ size is 0x0 while the guest shows nothing. `flushes` counts the guest's updates 
 the visible buffer since the program started.
 
 The GL thread takes a picture between two commands, for all waiting viewers at
-once. Picture starts are at least 15 ms apart, including readback time. After
-a slow readback the guest still gets at least 4 ms before the next picture
+once. By default, picture starts are at least 15 ms apart, including readback
+time. A private high-refresh Gamecast worker can set `VIRTAX_GAMECAST=1` in
+the monitor helper's environment to reduce that interval to 6 ms for a
+120 Hz game. In both modes the guest gets at least 4 ms before the next picture
 can start. The renderer gives up if the GPU needs more than 250 ms to
 finish earlier work.
 Viewers have their own threads. They wait up to 2 seconds for a picture and
@@ -330,6 +332,35 @@ path of the private `virgl_render_server`. Its matching
 `libvirglrenderer.so.1` must be next to it. Without the setting, the device
 still advertises only VirGL and VirGL2. The normal local worker does not
 forward arbitrary environment variables to the VMM.
+
+For the optional Gamecast video channel, the private wrapper also sets
+`VIRTAX_GAMECAST=1`. The [vsock bridge](../../vmm/src/vm/virtio/vsock/gamecast.rs)
+requires an absolute, private `VIRTAX_VIRGL_DIR`. It binds a mode 0600
+`gamecast.sock` there for the lifetime of this device. One host encoder at
+a time can stream from the VM. While it runs, one waiting encoder can
+initialize from a black frame made on the host. The second encoder waits
+for the first to disconnect before reaching the VM. Video goes to port 4731 on
+**this** guest over virtio-vsock. The guest video relay checks the host CID
+and grants a single raw frame for each credit from the encoder. Input and
+audio still use the ordinary machine tunnel. Leaving the setting unset
+creates no extra listener or thread. This is for trusted local games.
+
+The same private wrapper can add `--gamecast-base /absolute/path/volume.ext4`
+when it starts a local player VMM with `--ram-file`. This requires both
+Gamecast and Venus. The launcher first boots a separate offline builder,
+stops it, detaches its disk and publishes the image as mode 0400. The
+player's catalog contains its own copy of a 512-byte ticket. The ticket is
+`VIRTAX-GAMECAST-1\n<dev>:<ino>:<size>:<mtime seconds>:<mtime nanoseconds>\n`
+in decimal ASCII padded with zeros. All fields must match the opened image.
+Only the wrapper supplies the path. Publish replacements by atomic rename
+and never modify or truncate an image in use.
+
+The [block device](../../vmm/src/vm/virtio/block/disk.rs) opens the image
+read-only and maps it privately. Each VM sees its own writes across queues,
+device resets and pause/resume. Stopping the VMM discards all writes,
+including flushed ones. Capture is disabled and the ticket contains no
+player data to restore. This mode is for disposable game boots. Other
+local disks and storage-server volumes keep their usual behavior.
 
 * The extra capset is Venus (4). A driver must negotiate context selection
   and blob resources. A prefetchable 64-bit PCI BAR exposes a virtio

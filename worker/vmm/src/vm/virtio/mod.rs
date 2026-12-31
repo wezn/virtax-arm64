@@ -194,6 +194,10 @@ pub trait Backend: Send {
     fn shared_memory(&self) -> Option<(u8, u64)> {
         None
     }
+    /// Capturing RAM without the private writes would yield an inconsistent disk.
+    fn volatile_disk(&self) -> bool {
+        false
+    }
     fn locate_shared_memory(&mut self, _base: u64) -> anyhow::Result<()> {
         anyhow::bail!("unexpected shared memory window")
     }
@@ -1012,6 +1016,11 @@ impl Transport {
     }
 
     pub fn save(&mut self) -> anyhow::Result<saved::Device> {
+        anyhow::ensure!(
+            !self.backend.volatile_disk(),
+            "cannot snapshot {} with a private game disk",
+            self.label.shown()
+        );
         anyhow::ensure!(
             self.backend.shared_memory().is_none(),
             "cannot snapshot {} with live host-visible GPU mappings",

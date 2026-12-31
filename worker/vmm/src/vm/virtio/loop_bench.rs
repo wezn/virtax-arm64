@@ -200,7 +200,7 @@ fn how_fast_the_vmm_s_block_serves_a_full_ring() {
         memory.write_obj(0u64, GuestAddress(header + 8)).unwrap();
     });
     let block =
-        super::block::Block::new(&virtax_machine::BlockName::from("bench"), file, 1).unwrap();
+        super::block::Block::new(&virtax_machine::BlockName::from("bench"), file, 1, None).unwrap();
     measure(
         "block",
         Box::new(block),

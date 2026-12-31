@@ -283,7 +283,8 @@ pub(super) async fn stats(machine: &Path) -> Result<Value> {
 /// The VMM starts the VirGL helper together with the PCI device. Without an
 /// answer the guest would run without the graphics device it was promised.
 pub(super) async fn virgl_ready(machine: &Path, display: bool) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(5);
     loop {
         match request(machine, Part::Virgl, b"I", Duration::from_secs(2)).await {
             Ok(info) => {
@@ -295,6 +296,11 @@ pub(super) async fn virgl_ready(machine: &Path, display: bool) -> Result<()> {
             }
             Err(e) if Instant::now() >= deadline => {
                 return Err(e.context("the VirGL device did not start"));
+            }
+            // The guest is held until the monitor answers. Poll more often
+            // during normal startup, backing off on a slow driver load.
+            Err(_) if display && started.elapsed() < Duration::from_millis(500) => {
+                sleep(Duration::from_millis(5)).await;
             }
             Err(_) => sleep(Duration::from_millis(50)).await,
         }

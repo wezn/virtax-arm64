@@ -228,6 +228,11 @@ impl Catalog {
                 Err(_) if started.elapsed() > Duration::from_secs(12) => {
                     bail!("guest init timed out")
                 }
+                // On an interactive boot, vsock usually comes up within the
+                // first second. Avoid adding a full 150 ms to that path.
+                _ if net.display && started.elapsed() < Duration::from_secs(1) => {
+                    sleep(Duration::from_millis(15)).await;
+                }
                 _ => sleep(Duration::from_millis(150)).await,
             }
         }

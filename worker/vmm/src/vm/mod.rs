@@ -510,7 +510,12 @@ impl Maker {
                     .write(true)
                     .open(path.as_path())
                     .with_context(|| format!("cannot open {path} for the block {}", block.name))?;
-                Box::new(virtio::block::Block::new(&block.name, file, self.queues())?)
+                Box::new(virtio::block::Block::new(
+                    &block.name,
+                    file,
+                    self.queues(),
+                    storage.gamecast_base.as_deref(),
+                )?)
             }
             (None, Some(queues)) => Box::new(
                 virtio::vhost_user::VhostUserBlock::pending(

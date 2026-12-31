@@ -181,14 +181,20 @@ class Worker:
             stdout=self.log,
             stderr=self.log,
             env={**os.environ, "TOKIO_WORKER_THREADS": "4"},
+            # Keep machine directories private even when a library imports
+            # this helper without running the command-line entry point.
+            umask=0o077,
             # Ctrl-C must reach this script alone, so that it can clean up.
             start_new_session=True,
         )
-        for _ in range(200):
+        # A fresh local worker often binds in a few milliseconds. Keep the
+        # same startup budget, and back off if it needs the full interval.
+        started = time.monotonic()
+        while time.monotonic() - started < 10:
             require(self.process.poll() is None, "the private worker exited during startup")
             if (self.home / "control.sock").exists():
                 break
-            time.sleep(0.05)
+            time.sleep(0.005 if time.monotonic() - started < 0.1 else 0.05)
         else:
             raise Failure("the private worker did not start")
         self.url = (self.home / "url").read_text().strip() + "/api/v1/"
