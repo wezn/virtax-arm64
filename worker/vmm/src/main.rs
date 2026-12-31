@@ -21,6 +21,9 @@ struct Flags {
     /// Private Venus games only. Map a sealed boot template for this one VM.
     #[arg(long, requires = "ram_file")]
     gamecast_base: Option<PathBuf>,
+    /// The same private mapping for the machine's data disk. Holds one game's files.
+    #[arg(long, requires = "gamecast_base")]
+    gamecast_data: Option<PathBuf>,
     #[arg(long, default_value = virtax_storage::BLOCKS)]
     storage: PathBuf,
     #[arg(long, default_value = virtax_vmm::assets::CACHE)]
@@ -98,7 +101,7 @@ async fn run(
                 Closing::Closed,
             );
         }
-        storage = storage.with_gamecast_base(path);
+        storage = storage.with_gamecast_images(path, flags.gamecast_data);
     }
     let orders = Orders::configured(
         storage,

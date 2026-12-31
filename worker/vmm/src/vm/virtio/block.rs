@@ -74,9 +74,9 @@ impl Block {
         name: &BlockName,
         file: File,
         queues: u16,
-        gamecast_base: Option<&Path>,
+        image: Option<&Path>,
     ) -> std::io::Result<Self> {
-        let disk = Disk::open(name.as_str(), file, gamecast_base)?;
+        let disk = Disk::open(file, image)?;
         let sectors = disk.len()? / SECTOR;
         let mut id = [0; ID_BYTES];
         let bytes = name.as_str().as_bytes();

@@ -514,7 +514,7 @@ impl Maker {
                     &block.name,
                     file,
                     self.queues(),
-                    storage.gamecast_base.as_deref(),
+                    storage.gamecast_image(&block.name),
                 )?)
             }
             (None, Some(queues)) => Box::new(

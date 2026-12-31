@@ -1,6 +1,6 @@
 //! Local block storage. A game worker can copy a one-sector ticket instead of
-//! duplicating a multi-GiB boot image for each player. Only the host CLI can
-//! select an image. No path is ever taken from the machine or its disk.
+//! duplicating a multi-GiB boot or game image for each player. Only the host
+//! CLI can select an image. No path is ever taken from the machine or its disk.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -23,13 +23,13 @@ pub(super) enum Disk {
 }
 
 impl Disk {
-    pub(super) fn open(name: &str, file: File, base: Option<&Path>) -> io::Result<Self> {
-        let Some(path) = base.filter(|_| name == "boot") else {
+    pub(super) fn open(file: File, image: Option<&Path>) -> io::Result<Self> {
+        let Some(path) = image else {
             return Ok(Self::File(file));
         };
         let ticket = file.metadata()?;
         if !path.is_absolute() || !ticket.is_file() || ticket.len() != SECTOR {
-            return Err(io::Error::other("expected a private game boot ticket"));
+            return Err(io::Error::other("expected a private game disk ticket"));
         }
         let source = OpenOptions::new()
             .read(true)
@@ -43,7 +43,7 @@ impl Disk {
             || meta.len() % SECTOR != 0
             || meta.len() > 64 << 30
         {
-            return Err(io::Error::other("expected a read-only game template"));
+            return Err(io::Error::other("expected a read-only game image"));
         }
         // Rebuilding atomically replaces the image. Never attach a newer
         // runtime to a worker still using the previous configuration.
@@ -59,7 +59,7 @@ impl Disk {
         file.read_exact_at(&mut bytes, 0)?;
         if !bytes.starts_with(stamp.as_bytes()) || bytes[stamp.len()..].iter().any(|&b| b != 0) {
             return Err(io::Error::other(
-                "game template does not match the boot ticket",
+                "game image does not match the disk ticket",
             ));
         }
         let mapping = MmapRegion::build(

@@ -362,6 +362,14 @@ including flushed ones. Capture is disabled and the ticket contains no
 player data to restore. This mode is for disposable game boots. Other
 local disks and storage-server volumes keep their usual behavior.
 
+Adding `--gamecast-data /absolute/path/volume.ext4` applies the same rules
+to the machine's data disk, which the guest mounts at `/data`. The launcher
+uses it for one imported game's files. Their pages stay in the host's page
+cache and are shared by every VM of that game. A VM keeps only the pages it
+writes, in host memory, up to the free space of the file system in the image.
+The data disk needs its own ticket in the catalog. Without the option a data
+disk is an ordinary file.
+
 * The extra capset is Venus (4). A driver must negotiate context selection
   and blob resources. A prefetchable 64-bit PCI BAR exposes a virtio
   host-visible window. The default size is 1024 MiB. Before boot, the wrapper

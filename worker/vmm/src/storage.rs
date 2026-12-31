@@ -30,8 +30,9 @@ pub struct Storage {
     attach_bound: Duration,
     /// The machine this vmm runs, said at every attach.
     machine: Option<MachineId>,
-    /// A host-selected, read-only image for a disposable local game VM.
-    pub(crate) gamecast_base: Option<PathBuf>,
+    /// Host-selected, read-only images for a disposable local game VM.
+    gamecast_base: Option<PathBuf>,
+    gamecast_data: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -118,13 +119,25 @@ impl Storage {
             attach_bound: ATTACH_BOUND,
             machine: None,
             gamecast_base: None,
+            gamecast_data: None,
         }
     }
 
     #[must_use]
-    pub fn with_gamecast_base(mut self, path: PathBuf) -> Self {
-        self.gamecast_base = Some(path);
+    pub fn with_gamecast_images(mut self, base: PathBuf, data: Option<PathBuf>) -> Self {
+        self.gamecast_base = Some(base);
+        self.gamecast_data = data;
         self
+    }
+
+    /// The image behind one block of a game VM. Any other block, and every
+    /// block of an ordinary machine, keeps its own file.
+    pub(crate) fn gamecast_image(&self, block: &BlockName) -> Option<&Path> {
+        match block.as_str() {
+            "boot" => self.gamecast_base.as_deref(),
+            "data" => self.gamecast_data.as_deref(),
+            _ => None,
+        }
     }
 
     /// The same storage server, for the vmm of `machine`: each attach says it.
@@ -320,6 +333,27 @@ mod tests {
         drop(lease);
         assert_eq!(*server.named.lock().expect("not poisoned"), vec![42]);
         stop.cancel();
+    }
+
+    #[test]
+    fn a_game_image_backs_only_its_own_block() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let storage = Storage::new(Path::new("/run/blocks"), runtime.handle().clone());
+        let image = |storage: &Storage, block| {
+            let path = storage.gamecast_image(&BlockName::from(block));
+            path.map(Path::to_path_buf)
+        };
+        assert_eq!(image(&storage, "boot"), None);
+        assert_eq!(image(&storage, "data"), None);
+        let boot = storage
+            .clone()
+            .with_gamecast_images("/games/boot".into(), None);
+        assert_eq!(image(&boot, "boot"), Some("/games/boot".into()));
+        assert_eq!(image(&boot, "data"), None);
+        let both = storage.with_gamecast_images("/games/boot".into(), Some("/games/data".into()));
+        assert_eq!(image(&both, "boot"), Some("/games/boot".into()));
+        assert_eq!(image(&both, "data"), Some("/games/data".into()));
+        assert_eq!(image(&both, "other"), None);
     }
 
     #[test]

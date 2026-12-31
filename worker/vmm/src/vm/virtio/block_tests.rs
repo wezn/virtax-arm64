@@ -129,20 +129,12 @@ fn a_game_disk_is_shared_by_its_queues_and_private_to_one_vm() {
 }
 
 #[test]
-fn a_game_ticket_never_redirects_a_regular_or_data_disk() {
+fn a_game_ticket_never_redirects_a_regular_disk() {
     let (base, ticket) = game_disk();
     let boot = BlockName::from("boot");
     let ordinary = Block::new(&boot, ticket.try_clone().unwrap(), 1, None).unwrap();
     assert!(!ordinary.volatile_disk());
     assert_eq!(ordinary.sectors, 1);
-    let data = Block::new(
-        &BlockName::from("data"),
-        ticket.try_clone().unwrap(),
-        1,
-        Some(base.path()),
-    )
-    .unwrap();
-    assert!(!data.volatile_disk());
     let open = |file, path: &Path| Block::new(&boot, file, 1, Some(path));
     assert!(open(File::open(base.path()).unwrap(), base.path()).is_err());
     let (other, _) = game_disk();
