@@ -370,6 +370,19 @@ writes, in host memory, up to the free space of the file system in the image.
 The data disk needs its own ticket in the catalog. Without the option a data
 disk is an ordinary file.
 
+For disposable **VirGL display restores**, a private worker can instead use
+`--virgl-checkpoint-base /absolute/path/boot.ext4`. Supply the sealed boot
+image of the same unplayed checkpoint and put its one-sector ticket in
+the worker's private copy of the point before cloning. The VMM requires
+the local gateway's `--ram-file`, VirGL helper and directory, virtual
+monitor marker and pending restore state. The option excludes both
+Gamecast disk flags. It applies only to the boot disk.
+
+Each clone still needs its own RAM, GPU state and catalog. The ticket and
+private writes have the same lifetime and validation rules as above.
+Never use this for a persistent disk. For an ordinary copy, omit the flag
+and stage the full boot image in a new worker.
+
 * The extra capset is Venus (4). A driver must negotiate context selection
   and blob resources. A prefetchable 64-bit PCI BAR exposes a virtio
   host-visible window. The default size is 1024 MiB. Before boot, the wrapper
