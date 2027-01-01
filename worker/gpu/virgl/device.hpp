@@ -65,8 +65,8 @@ public:
   // Rebuilds the state in ./virgl.restore. Guest RAM stays as it is. After an
   // exception the device is empty.
   void restore();
-  // What the monitor shows, as a binary PPM file, or a JSON object with an error.
-  std::string frame();
+  // What the monitor shows, or a JSON object with an error.
+  void frame(Picture &out);
   bool monitor() const { return monitor_; }
 
 private:

@@ -101,7 +101,7 @@ public:
       }
       if (fds[1].revents) {
         const auto start = Clock::now();
-        frames_->serve([&] { return device_.frame(); });
+        frames_->serve([&](Picture &picture) { device_.frame(picture); });
         next_ = std::max(start + gap_, Clock::now() + std::chrono::milliseconds(4));
       }
       if (fds[0].revents)
@@ -128,8 +128,8 @@ private:
       char command = 0;
       if (!receiveAll(peer.n, &command, 1))
         continue;
-      if (command == 'P' && device_.monitor()) {
-        show(std::move(peer));
+      if ((command == 'P' || command == 'N') && device_.monitor()) {
+        show(std::move(peer), command == 'N');
         continue;
       }
       auto reply = answer(command);
@@ -137,19 +137,22 @@ private:
     }
   }
   // A viewer that is slow to read must not hold up other commands.
-  void show(FD peer) {
+  void show(FD peer, bool encoder) {
     if (!frames_->enter()) {
       auto reply = failure("too many viewers");
       sendAll(peer.n, reply.data(), reply.size());
       return;
     }
     try {
-      std::thread([frames = frames_, peer = std::move(peer)] {
+      std::thread([frames = frames_, peer = std::move(peer), encoder] {
         try {
           auto picture = frames->next(FrameWait);
-          if (!picture)
-            picture = std::make_shared<const std::string>(failure("the renderer is busy"));
-          sendWithin(peer.n, *picture, FrameSend);
+          auto reply = !picture                 ? failure("the renderer is busy")
+                       : !picture->error.empty() ? picture->error
+                       : encoder ? video(*picture).value_or(failure("the picture has an odd size"))
+                                 : ppm(*picture);
+          picture.reset(); // The next one can use its memory during a slow send.
+          sendWithin(peer.n, reply, FrameSend);
         } catch (const std::exception &) {
         }
         frames->leave();
@@ -165,6 +168,7 @@ private:
     case 'S':
       return device_.save();
     case 'P':
+    case 'N':
       return failure("the display is not enabled");
     default:
       return failure("unknown command");

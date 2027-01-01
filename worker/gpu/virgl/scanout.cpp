@@ -75,38 +75,34 @@ void Device::flush(u32 id, const virtio_gpu_rect &r) {
 
 // This leaves the guest's pages, the journal and the guest's contexts alone, and
 // so needs no lock against save(), which only reads.
-std::string Device::frame() try {
+void Device::frame(Picture &out) try {
+  auto fail = [&](std::string_view why) { out.error = failure(why); };
+  out.error.clear();
   if (!monitor_)
-    return failure("the display is not enabled");
+    return fail("the display is not enabled");
   const auto s = scanout_;
   if (!s.resource)
-    return failure("the display is disconnected");
-  auto out = "P6\n" + std::to_string(s.width) + " " + std::to_string(s.height) + "\n255\n";
-  const u64 count = u64(s.width) * s.height, header = out.size();
-  if (count * 3 > MaxFrame - header)
-    return failure("the picture is larger than 8 MiB");
+    return fail("the display is disconnected");
+  const u64 count = u64(s.width) * s.height;
+  if (count * 3 > MaxFrame - 32) // Leaves room for a header.
+    return fail("the picture is larger than 8 MiB");
   // Reading pixels waits for the GPU without a limit of its own.
   if (!settle(GpuPatience))
-    return failure("the GPU is busy");
-  Bytes image(count * 4);
-  iovec all{image.data(), image.size()};
+    return fail("the GPU is busy");
+  out.pixels.resize(count * 4);
+  iovec all{out.pixels.data(), out.pixels.size()};
   Box box{s.x, s.y, 0, s.width, s.height, 1};
   // Rows arrive in the guest's order, the top one first. The renderer accounts
   // for Y_0_TOP, which dumb buffers have and Mesa's do not.
   int error = virgl_renderer_transfer_read_iov(s.resource, 0, 0, s.width * 4, 0, &box, 0, &all, 1);
   virgl_renderer_force_ctx_0();
   if (error)
-    return failure("cannot read the picture");
+    return fail("cannot read the picture");
   const auto p = *pixel(resource(s.resource).args.format);
-  out.resize(header + count * 3);
-  auto to = out.data() + header;
-  for (auto from = image.data(), end = from + image.size(); from != end; from += 4) {
-    *to++ = char(from[p.r]);
-    *to++ = char(from[p.g]);
-    *to++ = char(from[p.b]);
-  }
-  return out;
+  out.width = s.width;
+  out.height = s.height;
+  out.at = {p.r, p.g, p.b};
 } catch (const std::bad_alloc &) {
-  return failure("out of memory");
+  out.error = failure("out of memory");
 }
 } // namespace vx::virgl
