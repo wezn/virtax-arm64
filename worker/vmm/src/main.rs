@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -24,10 +24,31 @@ struct Flags {
     /// The same private mapping for the machine's data disk. Holds one game's files.
     #[arg(long, requires = "gamecast_base")]
     gamecast_data: Option<PathBuf>,
+    /// Local VirGL display restores only. Map the checkpoint's read-only boot disk privately.
+    #[arg(long, requires = "ram_file", conflicts_with_all = ["gamecast_base", "gamecast_data"])]
+    virgl_checkpoint_base: Option<PathBuf>,
     #[arg(long, default_value = virtax_storage::BLOCKS)]
     storage: PathBuf,
     #[arg(long, default_value = virtax_vmm::assets::CACHE)]
     assets: PathBuf,
+}
+
+/// The local gateway supplies these paths for the machine it is restoring.
+/// A regular boot, a headless worker, and a remote volume cannot select this mode.
+fn display_restore(ram: Option<&Path>, directory: Option<&Path>, helper: Option<&Path>) -> bool {
+    let (Some(ram), Some(dir), Some(helper)) = (ram, directory, helper) else {
+        return false;
+    };
+    dir.is_absolute()
+        && helper.is_absolute()
+        && ram == dir.join("ram.raw")
+        && ["ram.raw", "pending.bin", "virgl.restore", "virgl.display"]
+            .iter()
+            .all(|file| {
+                dir.join(file).symlink_metadata().is_ok_and(|entry| {
+                    entry.is_file() && (*file == "virgl.display" || entry.len() > 0)
+                })
+            })
 }
 
 /// For tests: how long the closing waits before it closes the telemetry (VIRTAX_VMM_TEST_CLOSE_DELAY_MS), so that
@@ -102,6 +123,24 @@ async fn run(
             );
         }
         storage = storage.with_gamecast_images(path, flags.gamecast_data);
+    } else if let Some(path) = flags.virgl_checkpoint_base {
+        let directory = std::env::var_os("VIRTAX_VIRGL_DIR").map(PathBuf::from);
+        let helper = std::env::var_os("VIRTAX_VIRGL_BIN").map(PathBuf::from);
+        if !display_restore(
+            flags.ram_file.as_deref(),
+            directory.as_deref(),
+            helper.as_deref(),
+        ) {
+            return (
+                Err(anyhow::anyhow!(
+                    "a private checkpoint disk needs a local VirGL display restore"
+                )),
+                Closing::Closed,
+            );
+        }
+        // Reuse the same one-sector identity check and MAP_PRIVATE device as
+        // Venus. No other disk or saved guest memory is shared.
+        storage = storage.with_gamecast_images(path, None);
     }
     let orders = Orders::configured(
         storage,
@@ -152,4 +191,60 @@ async fn run(
     };
     orders.finish().await;
     (served.map_err(Into::into), closed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_private_checkpoint_disk_requires_local_ram_and_excludes_the_venus_flags() {
+        let base = [
+            "virtax-vmm",
+            "--orders",
+            "vmm.sock",
+            "--virgl-checkpoint-base",
+            "/clean/boot.ext4",
+        ];
+        assert!(Flags::try_parse_from(base).is_err());
+        let local = base.into_iter().chain(["--ram-file", "/local/ram.raw"]);
+        assert!(Flags::try_parse_from(local.clone()).is_ok());
+        for flag in ["--gamecast-base", "--gamecast-data"] {
+            assert!(Flags::try_parse_from(local.clone().chain([flag, "/other"])).is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_display_restore_with_its_own_ram_can_use_a_checkpoint_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let ram = dir.join("ram.raw");
+        let helper = Path::new("/private/virtax-virgl");
+        let ready = || display_restore(Some(&ram), Some(dir), Some(helper));
+        assert!(!ready());
+        std::fs::write(dir.join("virgl.display"), []).unwrap();
+        assert!(!ready());
+        std::fs::write(dir.join("pending.bin"), [1]).unwrap();
+        assert!(!ready());
+        std::fs::write(&ram, [2]).unwrap();
+        std::fs::write(dir.join("virgl.restore"), [3]).unwrap();
+        assert!(ready());
+        assert!(!display_restore(
+            Some(&ram),
+            Some(dir),
+            Some(Path::new("relative"))
+        ));
+        assert!(!display_restore(Some(&ram), Some(dir), None));
+        assert!(!display_restore(None, Some(dir), Some(helper)));
+        assert!(!display_restore(Some(&ram), None, Some(helper)));
+        assert!(!display_restore(
+            Some(Path::new("/other/ram.raw")),
+            Some(dir),
+            Some(helper)
+        ));
+        std::fs::remove_file(dir.join("virgl.display")).unwrap();
+        assert!(!ready());
+        std::os::unix::fs::symlink(&ram, dir.join("virgl.display")).unwrap();
+        assert!(!ready());
+    }
 }
