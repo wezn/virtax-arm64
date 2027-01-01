@@ -110,7 +110,7 @@ VMM. The other contexts continue. Reset clears everything.
 An empty regular file `virgl.display` in the machine directory, owned by the
 helper's user and with no access for others, connects one monitor of 1280x720.
 The program looks for it once, at Hello, which fails if the file is anything
-else. The guest may choose another mode.
+else. The guest may choose another mode, such as 1920x1080.
 
 `P` on `virgl.ctrl` returns what the monitor shows as a binary PPM file (`P6`) of
 at most 8 MiB, or a JSON object with `"ok":false` and an error. The picture is the
@@ -118,6 +118,13 @@ guest's framebuffer, with the top row first and without alpha. It is read
 from the live resource when a viewer asks, not copied at every flush. A guest that
 draws into its visible buffer can therefore be caught halfway, as on a real
 monitor. Reading leaves guest memory and the journal alone.
+
+`N` returns the same picture for a video encoder: `NV12 <width> <height>\n`, every
+pixel's luma, then one pair of blue and red for each 2x2 block. The matrix is
+BT.601 with limited range, and each pair averages its four pixels. This is half
+the size of the PPM file, and the encoder needs no conversion of its own. Width
+and height must be even. The [conversion](picture.hpp) runs on the viewer's thread,
+so it delays neither the guest nor other viewers.
 
 `I` reports `"display":{"enabled":true,"width":1280,"height":720,"flushes":N}`. The
 size is 0x0 while the guest shows nothing. `flushes` counts the guest's updates of
@@ -209,7 +216,7 @@ but no VM.
 | --- | --- |
 | `test-protocol` | Hello and framing errors, malformed requests of every kind, limits, reset, and transfers on the GPU. Those cover all offered formats and every texture target, with offsets and strides, and compare all bytes including the padding. |
 | `test-checkpoint` | Uploads, staging copies, host-side buffers and disabled contexts through three restores, unchanged RAM, journal pruning and exhaustion, and refusal of damaged, foreign or diverging files. |
-| `test-display` | The marker file, pictures in all formats and both orientations, slow and simultaneous viewers, unchanged RAM and journal, and the visible buffer through checkpoints. |
+| `test-display` | The marker file, pictures in all formats and both orientations, their video form against the definition of BT.601, slow and simultaneous viewers, unchanged RAM and journal, and the visible buffer through checkpoints. |
 | `test-scene` | [An OpenGL 4.3 application](tests/scene.cpp) runs on NVIDIA's driver and on Mesa's virgl driver. All frames must agree within 8 of 255 levels. |
 | `test-replay` | The scene again, killed and restored every seven command streams. All frames must be identical to the uninterrupted run. |
 | `test-install` | Runs the protocol test on an installed copy. |

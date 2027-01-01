@@ -142,6 +142,32 @@ std::string expected(const Image &i, u32 x, u32 y, u32 w, u32 h) {
   return out;
 }
 std::string expected(const Image &i) { return expected(i, 0, 0, i.width, i.height); }
+// The same picture for a video encoder, from the definition of BT.601. Rounding
+// in the helper's 8-bit arithmetic may move a sample by one step.
+void encoded(const std::string &reply, const std::string &picture, u32 w, u32 h,
+             const std::string &what) {
+  const auto title = "NV12 " + std::to_string(w) + " " + std::to_string(h) + "\n";
+  check(reply.starts_with(title) && reply.size() == title.size() + w * h * 3 / 2, "size of" + what);
+  auto rgb = [&, start = ppm(w, h).size()](u32 x, u32 y, u32 c) {
+    return double(Byte(picture[start + (y * w + x) * 3 + c]));
+  };
+  auto near = [&](size_t at, double value) {
+    check(std::abs(Byte(reply[title.size() + at]) - value) <= 1.5,
+          "sample " + std::to_string(at) + " of" + what);
+  };
+  for (u32 y = 0; y < h; ++y)
+    for (u32 x = 0; x < w; ++x)
+      near(y * w + x,
+           16 + (65.481 * rgb(x, y, 0) + 128.553 * rgb(x, y, 1) + 24.966 * rgb(x, y, 2)) / 255);
+  for (u32 y = 0; y < h; y += 2)
+    for (u32 x = 0; x < w; x += 2) {
+      double c[3];
+      for (u32 k = 0; k < 3; ++k)
+        c[k] = (rgb(x, y, k) + rgb(x + 1, y, k) + rgb(x, y + 1, k) + rgb(x + 1, y + 1, k)) / 4;
+      near(w * h + y / 2 * w + x, 128 + (112 * c[2] - 74.203 * c[1] - 37.797 * c[0]) / 255);
+      near(w * h + y / 2 * w + x + 1, 128 + (112 * c[0] - 93.786 * c[1] - 18.214 * c[2]) / 255);
+    }
+}
 
 void marker(const std::string &binary, const std::string &directory) {
   Guest guest(binary, directory, MiB);
@@ -210,6 +236,7 @@ void pictures(Machine &m) {
       check(g.helper->control('P') == expected(i), "picture" + what);
       m.show(1, 7, 5, 40, 20);
       check(g.helper->control('P') == expected(i, 7, 5, 40, 20), "part of a picture" + what);
+      encoded(g.helper->control('N'), expected(i, 7, 5, 40, 20), 40, 20, " video" + what);
       m.shows(40, 20);
       check(m.number("journal_records") == records && m.number("journal_bytes") == bytes,
             "a picture is in the journal");
@@ -223,6 +250,10 @@ void pictures(Machine &m) {
   auto a = m.image(1, BGRX8, 1280, 720, YTop), b = m.image(2, BGRX8, 1280, 720, 0);
   m.show(a);
   check(g.helper->control('P') == expected(a), "a full picture");
+  encoded(g.helper->control('N'), expected(a), 1280, 720, " a full video picture");
+  m.show(1, 0, 0, 1279, 720);
+  check(g.helper->control('N').find("odd size") != std::string::npos, "video needs an even size");
+  m.show(a);
   m.shows(1280, 720);
   auto flushes = m.number("flushes");
   a.data = noise(a.data.size());
@@ -286,6 +317,7 @@ void pictures(Machine &m) {
   m.dark("larger than 8 MiB");
   m.show(1, 0, 0, 1920, 1080);
   check(g.helper->control('P').size() == ppm(1920, 1080).size() + 1920 * 1080 * 3, "1080p");
+  check(g.helper->control('N').size() == 15 + 1920 * 1080 * 3 / 2, "1080p video");
   check(!g.helper->call(3).status, "reset");
 }
 

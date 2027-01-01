@@ -2,6 +2,7 @@
 // The optional monitor: which resource it shows, and how viewers get a picture
 // of it without touching the GL thread.
 #include "../host/checkpoint.hpp"
+#include "picture.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -11,10 +12,10 @@
 #include <poll.h>
 #include <string>
 #include <sys/eventfd.h>
+#include <vector>
 
 namespace vx::virgl {
 constexpr u32 MonitorWidth = 1280, MonitorHeight = 720;
-constexpr u64 MaxFrame = 8 * u64(MiB); // Of one PPM file, with its header.
 
 // Part of a resource. Without a resource the monitor is off.
 struct Scanout {
@@ -29,7 +30,7 @@ bool monitorRequested();
 // own. Requests that arrive together share one picture.
 class Frames {
 public:
-  using Picture = std::shared_ptr<const std::string>;
+  using Shot = std::shared_ptr<const Picture>;
   static constexpr int MaxViewers = 4;
 
   Frames() { valid(wake_.n >= 0, "cannot create an eventfd"); }
@@ -47,7 +48,7 @@ public:
   void leave() { --viewers_; }
 
   // Null if the GL thread does not get to it in time.
-  Picture next(std::chrono::milliseconds limit) {
+  Shot next(std::chrono::milliseconds limit) {
     std::unique_lock lock(mutex_);
     const u64 ticket = ++wanted_;
     eventfd_write(wake_.n, 1);
@@ -56,7 +57,7 @@ public:
     return latest_;
   }
 
-  // Runs on the GL thread. draw() returns the reply for all waiting viewers.
+  // Runs on the GL thread. draw() fills the picture for all waiting viewers.
   template <class F> void serve(F draw) {
     u64 ticket;
     {
@@ -65,7 +66,14 @@ public:
       eventfd_read(wake_.n, &count);
       ticket = wanted_;
     }
-    auto picture = std::make_shared<const std::string>(draw());
+    // Fresh memory for every picture costs more than reading it. Once the last
+    // viewer is done with one, use its memory again.
+    auto it = std::find_if(pool_.begin(), pool_.end(), [](auto &p) { return p.use_count() == 1; });
+    if (it == pool_.end())
+      it = pool_.insert(it, std::make_shared<Picture>());
+    std::atomic_thread_fence(std::memory_order_acquire);
+    auto picture = *it;
+    draw(*picture);
     std::lock_guard lock(mutex_);
     latest_ = std::move(picture);
     served_ = ticket;
@@ -78,7 +86,8 @@ private:
   std::mutex mutex_;
   std::condition_variable ready_;
   u64 wanted_ = 0, served_ = 0;
-  Picture latest_;
+  Shot latest_;
+  std::vector<std::shared_ptr<Picture>> pool_; // GL thread only.
 };
 
 // False if the peer does not take everything within the limit in total.

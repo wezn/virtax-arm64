@@ -8,7 +8,7 @@ CXXFLAGS ?= -O2 -g
 CXXFLAGS += -std=c++20 -Wall -Wextra -Wpedantic -pthread
 LDLIBS = $(VIRGL) -l:libEGL.so.1 -lcrypto -pthread
 SOURCES = main.cpp device.cpp checkpoint.cpp display.cpp layout.cpp scanout.cpp
-HEADERS = device.hpp display.hpp journal.hpp layout.hpp memory.hpp scanout.hpp stream.hpp formats.inc \
+HEADERS = device.hpp display.hpp journal.hpp layout.hpp memory.hpp picture.hpp scanout.hpp stream.hpp formats.inc \
 	../wire.hpp ../host/checkpoint.hpp
 
 .PHONY: all deps install clean
