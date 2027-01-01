@@ -127,11 +127,22 @@ class PrivateProfile(unittest.TestCase):
                     "0x1af4 0x1050\n0x100000000 0x13fffffff 0x14220c"
                 )
                 worker.return_value.cleanup.return_value = []
-                for egress in (None, slirp):
-                    with self.subTest(egress=egress):
+                for egress, options in (
+                    (None, {}),
+                    (None, {"scratch": root}),
+                    (slirp, {}),
+                ):
+                    with self.subTest(egress=egress, options=options):
                         worker.reset_mock()
-                        with vx.guest(root, internet_via=egress) as instance:
+                        with vx.guest(root, internet_via=egress, **options) as instance:
                             home = worker.call_args.args[1]
+                            self.assertEqual(
+                                home.parent.parent, options.get("scratch", Path("/tmp"))
+                            )
+                            self.assertEqual(home.parent.stat().st_mode & 0o777, 0o700)
+                            self.assertEqual(
+                                vx.runtime.call_args.args[0].parent, home.parent
+                            )
                             self.assertEqual(
                                 (home / "slirp").exists(), egress is not None
                             )
@@ -139,7 +150,13 @@ class PrivateProfile(unittest.TestCase):
                             self.assertIs(network["internet"], egress is not None)
                         instance.cleanup.assert_called_once()
                         self.assertFalse(home.exists())
+                        self.assertFalse(home.parent.exists())
                         self.assertTrue((slirp / "slirp4netns").is_file())
+                with (
+                    self.assertRaises(FileNotFoundError),
+                    vx.guest(root, scratch=root / "missing"),
+                ):
+                    self.fail("fell back to unbounded scratch storage")
                 with (
                     self.assertRaisesRegex(vx.Failure, "missing"),
                     vx.guest(root, internet_via=root / "missing"),

@@ -160,6 +160,7 @@ def guest(
     hostmem_mib=1024,
     extra=(),
     internet_via=None,
+    scratch="/tmp",
 ):
     """Boot an isolated GPU guest. Only an explicit slirp directory enables egress."""
     require(
@@ -172,7 +173,9 @@ def guest(
     )
     require(available >= memory + 4096, f"only {available} MiB of available host RAM")
     profile, vmm, build = profile.resolve(), vmm.resolve(), build.resolve()
-    with tempfile.TemporaryDirectory(prefix="vx-vk-", dir="/tmp") as temp:
+    # A supervising service can own the parent and reclaim the entire
+    # catalog even if a hard memory or time limit kills this process.
+    with tempfile.TemporaryDirectory(prefix="vx-vk-", dir=scratch) as temp:
         home = Path(temp) / "local"
         home.mkdir(mode=0o700)
         if internet_via is not None:

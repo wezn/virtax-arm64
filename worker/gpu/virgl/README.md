@@ -332,6 +332,13 @@ set `disk` in MiB or supply `internet_via` as a path to an existing trusted
 enables the worker's outbound IPv4 mode for that temporary network only.
 The normal GPU test always runs offline.
 
+For a supervised offline build, pass `scratch=Path(os.environ["RUNTIME_DIRECTORY"])`
+to put the temporary catalog, disks and staging archive together under the
+service's private directory. The default parent is `/tmp`. Use a short path
+for Unix sockets and a filesystem that permits execution of the private
+wrappers. The caller can then reclaim the whole directory after stopping
+the service and all its children, even if the builder was killed.
+
 ### VMM contract and limitations
 
 Only the temporary VMM wrapper sets `VIRTAX_VENUS_SERVER` to the absolute
